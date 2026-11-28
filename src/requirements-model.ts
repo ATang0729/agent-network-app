@@ -15,7 +15,26 @@ export interface ChecklistItem { id: string; text: string; done: boolean }
 
 /** 项目(军团项目 / TMAI …)。按网络隔离;归档的不再能选,但旧卡片的引用保留。 */
 /** canEdit === false:「仅相关任务」的成员对这个项目只有查看授权(hub 只对 scoped 调用者给 viewer_can),不能把任务建进 / 挪进去。省略 = 能。 */
-export interface RequirementProject { id: string; name: string; color: string; sort: number; archived: boolean; canEdit?: boolean; /** 父项目(#2098);undefined = 这个 Hub 还没有层级。 */ parentId?: string | null }
+export interface RequirementProject {
+  id: string;
+  name: string;
+  color: string;
+  sort: number;
+  archived: boolean;
+  canEdit?: boolean;
+  /** 父项目(#2098);undefined = 这个 Hub 还没有层级。 */
+  parentId?: string | null;
+  /** 项目一句话大目标（≤200 字）；undefined = 老 Hub 尚未提供项目文档字段。 */
+  goal?: string | null;
+  /** 项目是否已有大方向文档正文。 */
+  hasDoc?: boolean;
+  /** 项目完整 Markdown 文档（单项目 GET / PATCH 后返回）。 */
+  doc?: string | null;
+  /** 目标或文档最近更新时间（ISO）。 */
+  docUpdatedAt?: string | null;
+  /** 若有父项目且父项目写了大目标，单项目 GET 带回供继承展示。 */
+  parentGoal?: string | null;
+}
 
 /** 「结果已补回（迟到）· 任务状态仍为「X」」——放在纯 .ts:UI 守卫只扫 .tsx。
  *  🔴 有迟到结果不代表任务成功,这句必须同时说出 status。 */

@@ -328,9 +328,10 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
   const forkRowList = useMemo(() => forkRows(forkCandidates, gate), [forkCandidates, gate]);
   const directoryRowList = useMemo(() => directoryRows(snapshot, gate), [snapshot, gate]);
   // #4495 —— 按**各自**的能力门控：缺哪个就只关那一类入口，给真实原因（不是一句「不支持」）。
+  // clone 模式（如 agy）走通用 clone_node，不依赖 OpenCode V2 的 source_fork_transport/delivery。
   const gatedForkRows = useMemo(() => (caps.fork.ok
     ? forkRowList
-    : forkRowList.map(row => (row.disabledReason ? row : { ...row, disabledReason: t(caps.fork.reasonKey ?? 'sourcePalette.cap.fork') }))), [forkRowList, caps.fork.ok, caps.fork.reasonKey]);
+    : forkRowList.map(row => (row.disabledReason || row.forkMode === 'clone' ? row : { ...row, disabledReason: t(caps.fork.reasonKey ?? 'sourcePalette.cap.fork') }))), [forkRowList, caps.fork.ok, caps.fork.reasonKey]);
   const gatedDirectoryRows = useMemo(() => directoryRowList.map(row => {
     if (row.disabledReason) return row;
     if (row.kind === 'session' && !caps.attach.ok) return { ...row, disabledReason: t(caps.attach.reasonKey ?? 'sourcePalette.cap.attach') };
@@ -463,12 +464,13 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
     setErrorText(null);
     setNotice(null);
     try {
-      if (submission.target === 'fork' && forkFolder === 'new') {
-        // 新目录走 clone_node：daemon 从磁盘读源配置，不读会话证据，所以不必等源节点空闲。
+      if (submission.target === 'fork' && (forkFolder === 'new' || selectedRow.forkMode === 'clone')) {
+        // 新目录，以及 agy 等 clone 模式的同目录：都走 clone_node + 对话交接消息，不读 OpenCode ses_ 会话证据。
         const done = await runForkToNewFolder(cfg, {
           sourceNodeId: selectedRow.sourceNodeId ?? sourceNodeId,
           sourceAlias: selectedRow.title,
           name: childName,
+          workdirPolicy: forkFolder === 'same' ? 'share_source' : 'new_empty',
           live: () => liveRef.current,
           onStep: step => { if (liveRef.current) setNotice(forkNewFolderStepLabel(step)); },
         });
@@ -556,8 +558,9 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
           <Ionicons name="close" size={18} color={colors.textSecondary} />
         </Pressable>
       </View>
-      {/* 2026-11-27（admin 截图，同 #1759）：fork 源本身不可用时读不到 daemon 能力是这个原因造成的，不是 Hub 版本旧。 */}
-      {caps.hubNoticeKey && !(forkOnly && forkSourceError) ? (
+      {/* 2026-11-27（admin 截图，同 #1759）：fork 源本身不可用时读不到 daemon 能力是这个原因造成的，不是 Hub 版本旧。
+          agy 等 clone 模式走 clone_node，不依赖 OpenCode V2 source capability，也不应误弹「Hub 版本旧」。 */}
+      {caps.hubNoticeKey && !(forkOnly && (forkSourceError || selectedRow?.forkMode === 'clone')) ? (
         <Text style={[styles.headerSub, { color: colors.textSecondary }]} numberOfLines={2} testID="source-capability-hub-notice">{t(caps.hubNoticeKey)}</Text>
       ) : null}
       {/* Fork 当前节点（admin 11-11「有点丑」）：不摆 network / node id、mode= 这类内部字段，改成一句人话；
@@ -714,7 +717,11 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
                         <Text style={{ color: on ? colors.text : colors.textSecondary, fontSize: typeScale.small, fontWeight: on ? weight.strong : weight.regular }} numberOfLines={1}>
                           {t(`sourcePalette.forkFolder.${folder}`)}
                         </Text>
-                        <Text style={{ color: colors.textMuted, fontSize: ds(11) }} numberOfLines={1}>{t(`sourcePalette.forkFolder.${folder}Hint`)}</Text>
+                        <Text style={{ color: colors.textMuted, fontSize: ds(11) }} numberOfLines={1}>
+                          {folder === 'same' && selectedRow?.forkMode === 'clone'
+                            ? t('sourcePalette.forkFolder.sameCloneHint')
+                            : t(`sourcePalette.forkFolder.${folder}Hint`)}
+                        </Text>
                       </Pressable>
                     );
                   })}

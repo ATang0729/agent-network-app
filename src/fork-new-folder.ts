@@ -11,16 +11,20 @@ import { nodeProviderDaemon } from './node-provider-target';
 export type ForkFolder = 'new' | 'same';
 
 export type ForkNewFolderStep =
-  | { kind: 'submitting' }
-  | { kind: 'creating'; requestId: string }
+  | { kind: 'submitting'; workdirPolicy?: 'new_empty' | 'share_source' }
+  | { kind: 'creating'; requestId: string; workdirPolicy?: 'new_empty' | 'share_source' }
   | { kind: 'waiting_online'; alias: string }
   | { kind: 'handoff_sent'; alias: string }
   | { kind: 'handoff_failed'; alias: string; error: string };
 
 export function forkNewFolderStepLabel(step: ForkNewFolderStep): string {
   switch (step.kind) {
-    case 'submitting': return '正在提交：在源目录旁边新建目录…';
-    case 'creating': return 'daemon 正在建目录、写配置、拉起新节点…';
+    case 'submitting': return step.workdirPolicy === 'share_source'
+      ? '正在提交：在同目录克隆新节点…'
+      : '正在提交：在源目录旁边新建目录…';
+    case 'creating': return step.workdirPolicy === 'share_source'
+      ? 'daemon 正在写配置、在同目录拉起新节点…'
+      : 'daemon 正在建目录、写配置、拉起新节点…';
     case 'waiting_online': return `等「${step.alias}」上线…`;
     case 'handoff_sent': return `「${step.alias}」已上线，已把源节点最近的对话交接过去`;
     case 'handoff_failed': return `「${step.alias}」已建好，但交接消息没发出去：${step.error}`;
@@ -43,10 +47,13 @@ export function forkFolderHint(folder: ForkFolder, sourcePath: string | null | u
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…（已截断）` : s);
 
 /** Pure. 源节点最近的对话（旧 → 新）压成一条交接消息；总长有上限，最老的先丢。 */
-export function buildForkHandoff(input: { sourceAlias: string; tasks: readonly HubTask[]; maxChars?: number; perItem?: number }): string {
+export function buildForkHandoff(input: { sourceAlias: string; tasks: readonly HubTask[]; maxChars?: number; perItem?: number; workdirPolicy?: 'new_empty' | 'share_source' }): string {
   const max = input.maxChars ?? 8000;
   const per = input.perItem ?? 700;
-  const head = `你是从「${input.sourceAlias}」fork 出来的新节点，在自己的新目录里独立工作（目录里的 AGENTS.md 来自源节点）。\n`
+  const place = input.workdirPolicy === 'share_source'
+    ? '与源节点共用同一个工作目录，独立新会话工作'
+    : '在自己的新目录里独立工作（目录里的 AGENTS.md 来自源节点）';
+  const head = `你是从「${input.sourceAlias}」fork 出来的新节点，${place}。\n`
     + `下面是「${input.sourceAlias}」最近的对话（旧 → 新），只作背景：已经做完的不要重做，进行中的事等用户确认再接手。\n`;
   const tail = '\n读完后用一两句话回复：你理解的当前进度，以及你准备接着做什么。';
   const ordered = [...input.tasks]
@@ -72,31 +79,33 @@ export function buildForkHandoff(input: { sourceAlias: string; tasks: readonly H
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-/** clone_node(new_empty) → 等新节点在 Hub 上出现 → 发交接消息。`live()` 为 false（弹窗关了）就停。 */
+/** clone_node(new_empty | share_source) → 等新节点在 Hub 上出现 → 发交接消息。`live()` 为 false（弹窗关了）就停。 */
 export async function runForkToNewFolder(cfg: HubConfig, input: {
   sourceNodeId: string;
   sourceAlias: string;
   name: string;
+  workdirPolicy?: 'new_empty' | 'share_source';
   onStep: (step: ForkNewFolderStep) => void;
   live: () => boolean;
   pollMs?: number;
   onlineTimeoutMs?: number;
 }): Promise<{ ok: true; alias: string; handoff: boolean } | { ok: false; error: string }> {
-  input.onStep({ kind: 'submitting' });
+  const workdirPolicy = input.workdirPolicy ?? 'new_empty';
+  input.onStep({ kind: 'submitting', workdirPolicy });
   const nodes = await fetchHubNodes(cfg);
   const source = nodes.nodes.find((node: HubNode) => node.node_id === input.sourceNodeId);
   const daemon = source ? nodeProviderDaemon(source) : null;
-  if (!daemon) return { ok: false, error: '源节点不归任何 daemon 管（未创建自 daemon，也未被收编），不能 fork 到新目录' };
+  if (!daemon) return { ok: false, error: '源节点不归任何 daemon 管（未创建自 daemon，也未被收编），不能 fork' };
   const cloned = await cloneNode(cfg, {
     daemon_node_id: daemon, source_node_id: input.sourceNodeId, name: input.name,
-    copy_session: true, workdir_policy: 'new_empty',
+    copy_session: true, workdir_policy: workdirPolicy,
   });
   if (!cloned.ok) {
     const why = 'unsupported' in cloned && cloned.unsupported ? '这个 Hub 还不支持 clone_node' : ('error' in cloned ? cloned.error : 'clone_node 失败');
     return { ok: false, error: why };
   }
   const alias = cloned.child_name;
-  input.onStep({ kind: 'creating', requestId: cloned.request_id });
+  input.onStep({ kind: 'creating', requestId: cloned.request_id, workdirPolicy });
   const deadline = Date.now() + (input.onlineTimeoutMs ?? 3 * 60_000);
   input.onStep({ kind: 'waiting_online', alias });
   for (;;) {
@@ -108,7 +117,7 @@ export async function runForkToNewFolder(cfg: HubConfig, input: {
   }
   try {
     const recent = await fetchTasks(cfg, { to_name: input.sourceAlias, limit: 12, skipStats: true }).catch(() => ({ tasks: [] as HubTask[] }));
-    await sendTask(cfg, alias, buildForkHandoff({ sourceAlias: input.sourceAlias, tasks: recent.tasks ?? [] }));
+    await sendTask(cfg, alias, buildForkHandoff({ sourceAlias: input.sourceAlias, tasks: recent.tasks ?? [], workdirPolicy }));
     input.onStep({ kind: 'handoff_sent', alias });
     return { ok: true, alias, handoff: true };
   } catch (error) {

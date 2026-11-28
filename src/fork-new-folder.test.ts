@@ -35,6 +35,8 @@ ck('empty conversation is stated', buildForkHandoff({ sourceAlias: 'S', tasks: [
 ck('long single turn is clipped, not dropped', buildForkHandoff({ sourceAlias: 'S', tasks: [task('t', 'y'.repeat(5000))], perItem: 100 }).includes('（已截断）'));
 ck('waiting label names the new node', forkNewFolderStepLabel({ kind: 'waiting_online', alias: '欧7号' }) === '等「欧7号」上线…');
 ck('handoff label is Chinese', forkNewFolderStepLabel({ kind: 'handoff_sent', alias: '欧7号' }).includes('已把源节点最近的对话交接过去'));
+ck('share_source step label reflects same-folder clone', forkNewFolderStepLabel({ kind: 'submitting', workdirPolicy: 'share_source' }).includes('同目录'));
+ck('share_source handoff reflects shared working directory', buildForkHandoff({ sourceAlias: '通信鸽2号', tasks: [task('t', 'hi', 'ok')], workdirPolicy: 'share_source' }).includes('共用同一个工作目录'));
 
 ck('new-folder hint shows the sibling -N path', forkFolderHint('new', '/data/workspaces/agent-network-client-oe-6x') === '→ /data/workspaces/agent-network-client-oe-6x-2（被占用时自动顺延 -3、-4…）');
 ck('a source already ending in -N counts from its stem', forkFolderHint('new', '/data/ws/client-oe-3/').includes('/data/ws/client-oe-2'));

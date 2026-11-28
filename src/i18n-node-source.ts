@@ -35,6 +35,7 @@ export const nodeSourcePaletteTranslations = {
   'sourcePalette.forkFolder.newHint': ['独立干活，推荐', 'Works on its own · recommended'],
   'sourcePalette.forkFolder.same': ['同目录', 'Same folder'],
   'sourcePalette.forkFolder.sameHint': ['接续原会话，共用文件', 'Continues the session, shares files'],
+  'sourcePalette.forkFolder.sameCloneHint': ['新会话+交接对话，共用文件', 'Fresh session with handoff, shares files'],
   'sourcePalette.forkSubmit': ['Fork', 'Fork'],
   'sourcePalette.disabledRowHint': ['灰掉的行都带着真实原因，点一下会说明为什么不能提交。', 'Disabled rows carry the real reason; tapping one explains why.'],
   // #4495 —— 能力门控：缺哪个能力就说哪个，不用一句含糊的「不支持」。

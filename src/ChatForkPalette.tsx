@@ -48,6 +48,12 @@ export default function ChatForkPalette({ cfg, alias, onClose }: { cfg: HubConfi
   return <NodeSourcePalette cfg={cfg} title={t('chat.info.fork')} forkOnly
     sourceNodeId={result.ok ? result.nodeId : ''} networkId={cfg.networkId ?? null}
     sessionId={result.ok ? result.sessionId : null}
-    forkSessions={result.ok ? [{ sessionId: result.sessionId, nodeId: result.nodeId, label: result.label, path: result.path }] : []}
+    forkSessions={result.ok ? [{
+      sessionId: result.sessionId,
+      nodeId: result.nodeId,
+      label: result.label,
+      path: result.path,
+      ...('forkMode' in result ? { forkMode: result.forkMode } : {}),
+    }] : []}
     forkSourceError={result.ok ? null : describeForkSourceError(result.error)} forkSourceAction={adoptAction} onClose={onClose} />;
 }

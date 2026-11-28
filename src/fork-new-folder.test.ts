@@ -1,7 +1,13 @@
 // admin 2026-11-10「fork 到新目录」：交接消息的口径（旧 → 新、有上限、空对话也说清楚）+ 中文进度。
 //   run: bun src/fork-new-folder.test.ts
 import { readFileSync } from 'node:fs';
-import { buildForkHandoff, forkFolderHint, forkNewFolderStepLabel } from './fork-new-folder';
+import {
+  DEFAULT_FORK_CARRY,
+  buildForkHandoff,
+  forkCarrySummaryLabels,
+  forkFolderHint,
+  forkNewFolderStepLabel,
+} from './fork-new-folder';
 
 let passed = 0;
 let total = 0;
@@ -45,6 +51,21 @@ ck('no reported path still explains the rule', forkFolderHint('new', null).inclu
 const palette = readFileSync(new URL('./NodeSourcePalette.tsx', import.meta.url), 'utf8');
 ck('palette defaults to the new folder', palette.includes("useState<ForkFolder>('new')"));
 ck('palette shows the folder path line', palette.includes('testID="source-fork-folder-path"') && palette.includes('forkFolderHint(forkFolder, selectedRow?.path)'));
+ck('default fork carry options enable secrets, skills, rules, and context',
+  DEFAULT_FORK_CARRY.copySecrets && DEFAULT_FORK_CARRY.copySkills && DEFAULT_FORK_CARRY.copyRules && DEFAULT_FORK_CARRY.copyContext);
+ck('carry summary reflects new folder defaults',
+  JSON.stringify(forkCarrySummaryLabels(DEFAULT_FORK_CARRY, 'new', true)) === JSON.stringify(['密钥', 'Skills', '规则文件', '最近对话']));
+ck('carry summary marks skills/rules as shared in same folder for clone mode',
+  JSON.stringify(forkCarrySummaryLabels(DEFAULT_FORK_CARRY, 'same', true)) === JSON.stringify(['密钥', 'Skills（共用）', '规则文件（共用）', '最近对话']));
+ck('carry summary excludes secrets for native OpenCode same-folder fork',
+  !forkCarrySummaryLabels(DEFAULT_FORK_CARRY, 'same', false).includes('密钥') && forkCarrySummaryLabels(DEFAULT_FORK_CARRY, 'same', false).includes('原会话'));
+ck('clean step label explains fresh session without handoff',
+  forkNewFolderStepLabel({ kind: 'done_clean', alias: '通信鸽4号' }).includes('全新干净会话'));
+ck('palette wires carry option checkboxes and done banner',
+  palette.includes('testID="source-fork-carry"')
+  && palette.includes('testID={`source-fork-carry-${item.id}`}')
+  && palette.includes('testID="source-fork-inherited"')
+  && palette.includes('testID="source-fork-done-banner"'));
 
 console.log(`fork-new-folder: ${passed}/${total}`);
 process.exit(passed === total ? 0 : 1);

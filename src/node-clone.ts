@@ -37,6 +37,8 @@ export interface CloneNodeArgs {
   name: string;
   copy_session: boolean;
   copy_secrets?: boolean;
+  copy_skills?: boolean;
+  copy_rules?: boolean;
   workdir_policy: CloneWorkdirPolicy;
   network_id?: string;
 }

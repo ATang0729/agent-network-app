@@ -5,6 +5,11 @@
 export const BUNDLED_RELEASE_BODY: string = [
   "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.",
   "",
+  "What's new in 0.2.638:",
+  "",
+  "- 新功能：聊天 Fork 支持 Antigravity（agy），优化密钥、Skills、规则与上下文默认项的交互。",
+  "- 新功能：项目支持大目标文档与同步；修复树形项目父子关系，父项目筛选包含子孙项目的任务。",
+  "",
   "What's new in 0.2.637:",
   "",
   "- 修复：macOS 分离窗口里聊天头部身份信息居中显示；返回按钮从裸蓝色 ‹ 换成居中图标；设置里的「我的头像」编辑区排版整理（卡片间距、裁剪框与按钮对齐）。",

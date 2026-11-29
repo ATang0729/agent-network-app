@@ -4,8 +4,11 @@ import type { HubConfig, HubNode } from './api';
 import { manageSecrets } from './scoped-secrets';
 import { scopedSecrets } from './scoped-secrets-api';
 import {
+  auditActionLabel,
   distributeVaultKeyBatch,
   distributeVaultKeyToTarget,
+  GRANT_TTL_PRESETS,
+  grantSyncStateLabel,
   matchVaultKeysForRequest,
   vaultActivationLabel,
   vaultDistributionErrorText,
@@ -222,6 +225,13 @@ const cfg: HubConfig = { serverUrl: 'https://hub.example.invalid', token: 'utok_
     vaultActivationLabel('hot_applied', 'node').includes('热生效')
     && vaultActivationLabel('next_start', 'daemon').includes('继承')
     && vaultDistributionErrorText('vault_unavailable').includes('主密钥'));
+  ck('Phase 2 同步态、TTL 预设与审计动作文案齐全',
+    GRANT_TTL_PRESETS.length === 4
+    && grantSyncStateLabel('synced', 2, 2).includes('v2')
+    && grantSyncStateLabel('pending_sync', 1, 2).includes('v1→v2')
+    && grantSyncStateLabel('pending_revoke', 2, 2).includes('清理')
+    && auditActionLabel('grant_create') === '创建授权'
+    && auditActionLabel('vault_upsert') === '录入/轮换密钥');
 }
 
 console.log(`\nvault-distribution: ${pass}/${total} passed`);

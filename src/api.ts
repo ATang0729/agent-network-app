@@ -2540,10 +2540,175 @@ export const pollNodeSecretOp = async (cfg: HubConfig, nodeId: string, requestId
 //
 // 服务端 GET /api/secrets 只回 `{key, updated_at}`；ciphertext/iv/tag 三列根本
 // 没有进 SELECT。客户端这边再守一道：只渲染看起来像 key 名的字符串。
-export type HubSecretKey = { key: string; updated_at: number | string | null };
+export type HubSecretKey = {
+  key: string;
+  updated_at: number | string | null;
+  version?: number | null;
+  fingerprint?: string | null;
+  active_grants_count?: number;
+  synced_grants_count?: number;
+};
 export type HubSecretsResult =
   | { ok: true; keys: HubSecretKey[] }
   | { ok: false; error: string; unsupported?: boolean; forbidden?: boolean };
+
+export type SecretGrantSyncState =
+  | 'synced'
+  | 'pending_sync'
+  | 'pending_revoke'
+  | 'revoked_cleaned'
+  | 'expired'
+  | 'shadowed'
+  | 'failed';
+
+export interface SecretGrantRecord {
+  grant_id: string;
+  network_id: string;
+  vault_key: string;
+  target_type: 'node' | 'daemon';
+  target_id: string;
+  target_alias: string | null;
+  target_env_name: string;
+  status: 'active' | 'revoked' | 'expired';
+  vault_version: number;
+  vault_fingerprint: string | null;
+  synced_version: number;
+  sync_state: SecretGrantSyncState;
+  last_activation: string | null;
+  last_error: string | null;
+  node_grants_capable: boolean;
+  granted_by: string;
+  expires_at: number | null;
+  created_at: number;
+  updated_at: number;
+  last_synced_at: number | null;
+}
+
+export interface SecretAuditEntry {
+  audit_id: string;
+  actor_id: string | null;
+  actor_kind: string;
+  action: string;
+  vault_key: string;
+  target_type: string | null;
+  target_id: string | null;
+  target_env_name: string | null;
+  version: number | null;
+  detail: string | null;
+  created_at: number;
+}
+
+export const fetchSecretGrants = async (
+  cfg: HubConfig,
+  opts?: { key?: string; targetId?: string; includeInactive?: boolean },
+): Promise<{ ok: true; grants: SecretGrantRecord[] } | { ok: false; error: string; unsupported?: boolean; forbidden?: boolean }> => {
+  const qs = new URLSearchParams();
+  if (cfg.networkId) qs.set('network_id', cfg.networkId);
+  if (opts?.key) qs.set('key', opts.key);
+  if (opts?.targetId) qs.set('target_id', opts.targetId);
+  if (opts?.includeInactive) qs.set('include_inactive', '1');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  try {
+    const res = await withTimeout(signal =>
+      appFetch(`${cfg.serverUrl}/api/secrets/grants${suffix}`, { headers: headers(cfg), signal }),
+    );
+    if (res.status === 404 || res.status === 501) return { ok: false, unsupported: true, error: '当前 Hub 尚未升级持久授权接口' };
+    if (res.status === 403) return { ok: false, forbidden: true, error: '需要网络管理员权限' };
+    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+    const body = await readJsonOrNull(res);
+    if (!body || body.ok !== true || !Array.isArray(body.grants)) return { ok: false, error: 'Hub 返回空响应' };
+    return { ok: true, grants: body.grants as SecretGrantRecord[] };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+};
+
+export const createSecretGrantsApi = async (
+  cfg: HubConfig,
+  input: {
+    vault_key: string;
+    target_env_name?: string;
+    targets: Array<{ target_type: 'node' | 'daemon'; target_id: string }>;
+    ttl_seconds?: number | null;
+  },
+): Promise<
+  | { ok: true; grants: SecretGrantRecord[]; notified_count: number; legacy_targets: Array<{ target_type: 'node' | 'daemon'; target_id: string; alias: string }> }
+  | { ok: false; error: string; unsupported?: boolean; forbidden?: boolean }
+> => {
+  const qs = cfg.networkId ? `?network_id=${encodeURIComponent(cfg.networkId)}` : '';
+  try {
+    const res = await withTimeout(signal =>
+      appFetch(`${cfg.serverUrl}/api/secrets/grants${qs}`, {
+        method: 'POST',
+        headers: { ...headers(cfg), 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+        signal,
+      }),
+    );
+    if (res.status === 404) {
+      const body = await readJsonOrNull(res);
+      if (body?.error === 'vault_key_missing' || body?.error === 'target_node_not_found') {
+        return { ok: false, error: String(body.error) };
+      }
+      return { ok: false, unsupported: true, error: '当前 Hub 尚未升级持久授权接口' };
+    }
+    if (res.status === 501) return { ok: false, unsupported: true, error: '当前 Hub 尚未升级持久授权接口' };
+    if (res.status === 403) return { ok: false, forbidden: true, error: '需要网络管理员权限' };
+    const body = await readJsonOrNull(res);
+    if (!res.ok || !body || body.ok !== true) return { ok: false, error: String(body?.error ?? `HTTP ${res.status}`) };
+    return {
+      ok: true,
+      grants: Array.isArray(body.grants) ? body.grants : [],
+      notified_count: Number(body.notified_count ?? 0),
+      legacy_targets: Array.isArray(body.legacy_targets) ? body.legacy_targets : [],
+    };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+};
+
+export const revokeSecretGrantApi = async (
+  cfg: HubConfig,
+  grantId: string,
+): Promise<{ ok: true; grant: SecretGrantRecord } | { ok: false; error: string }> => {
+  const qs = cfg.networkId ? `?network_id=${encodeURIComponent(cfg.networkId)}` : '';
+  try {
+    const res = await withTimeout(signal =>
+      appFetch(`${cfg.serverUrl}/api/secrets/grants/${encodeURIComponent(grantId)}${qs}`, {
+        method: 'DELETE',
+        headers: headers(cfg),
+        signal,
+      }),
+    );
+    const body = await readJsonOrNull(res);
+    if (!res.ok || !body || body.ok !== true) return { ok: false, error: String(body?.error ?? `HTTP ${res.status}`) };
+    return { ok: true, grant: body.grant as SecretGrantRecord };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+};
+
+export const fetchSecretAuditLogs = async (
+  cfg: HubConfig,
+  opts?: { key?: string; limit?: number },
+): Promise<{ ok: true; logs: SecretAuditEntry[] } | { ok: false; error: string; unsupported?: boolean }> => {
+  const qs = new URLSearchParams();
+  if (cfg.networkId) qs.set('network_id', cfg.networkId);
+  if (opts?.key) qs.set('key', opts.key);
+  if (opts?.limit) qs.set('limit', String(opts.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  try {
+    const res = await withTimeout(signal =>
+      appFetch(`${cfg.serverUrl}/api/secrets/audit${suffix}`, { headers: headers(cfg), signal }),
+    );
+    if (res.status === 404 || res.status === 501) return { ok: false, unsupported: true, error: '当前 Hub 不支持审计记录' };
+    const body = await readJsonOrNull(res);
+    if (!res.ok || !body || body.ok !== true || !Array.isArray(body.logs)) return { ok: false, error: String(body?.error ?? `HTTP ${res.status}`) };
+    return { ok: true, logs: body.logs as SecretAuditEntry[] };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+};
 
 export const fetchHubSecrets = async (cfg: HubConfig): Promise<HubSecretsResult> => {
   const qs = cfg.networkId ? `?network_id=${encodeURIComponent(cfg.networkId)}` : '';

@@ -139,7 +139,7 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
   useEffect(() => {
     let cancel = false;
     setResult(null);
-    void fetchHubSecrets(cfg).then(r => { if (!cancel) setResult(r); });
+    void fetchHubSecrets(cfg, { includeGrants: true }).then(r => { if (!cancel) setResult(r); });
     return () => { cancel = true; };
   }, [cfg.serverUrl, cfg.token, cfg.networkId, reloadKey]);
 

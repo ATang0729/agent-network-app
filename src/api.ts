@@ -2710,11 +2710,17 @@ export const fetchSecretAuditLogs = async (
   }
 };
 
-export const fetchHubSecrets = async (cfg: HubConfig): Promise<HubSecretsResult> => {
-  const qs = cfg.networkId ? `?network_id=${encodeURIComponent(cfg.networkId)}` : '';
+export const fetchHubSecrets = async (
+  cfg: HubConfig,
+  opts?: { includeGrants?: boolean },
+): Promise<HubSecretsResult> => {
+  const qs = new URLSearchParams();
+  if (cfg.networkId) qs.set('network_id', cfg.networkId);
+  if (opts?.includeGrants) qs.set('include_grants', '1');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
   try {
     const res = await withTimeout(signal =>
-      appFetch(`${cfg.serverUrl}/api/secrets${qs}`, { headers: headers(cfg), signal }),
+      appFetch(`${cfg.serverUrl}/api/secrets${suffix}`, { headers: headers(cfg), signal }),
     );
     if (res.status === 404 || res.status === 501) {
       return { ok: false, unsupported: true, error: '当前 Hub 版本还没有密钥目录接口，请先升级 Hub' };

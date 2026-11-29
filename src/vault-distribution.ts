@@ -29,9 +29,14 @@ export function grantSyncStateLabel(syncState: SecretGrantSyncState, syncedVersi
   }
 }
 
+export function deliveryModeLabel(mode?: string | null): string {
+  return mode === 'memory_only' ? '高敏纯内存态（绝不落盘）' : '0600 本地缓存（重启保留）';
+}
+
 export function auditActionLabel(action: string): string {
   switch (action) {
     case 'vault_upsert': return '录入/轮换密钥';
+    case 'secret_policy_update': return '更新存储策略';
     case 'grant_create': return '创建授权';
     case 'grant_revoke': return '吊销授权';
     case 'grant_expire': return 'TTL 到期';

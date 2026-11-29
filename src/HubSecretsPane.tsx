@@ -14,9 +14,11 @@ import {
   fetchSecretAuditLogs,
   fetchSecretGrants,
   revokeSecretGrantApi,
+  updateSecretDeliveryModeApi,
   type HubConfig,
   type HubSecretsResult,
   type SecretAuditEntry,
+  type SecretDeliveryMode,
   type SecretGrantRecord,
 } from './api';
 import { hubSecretUpdatedAt, hubSecretsView } from './hub-secrets';
@@ -24,6 +26,7 @@ import { scopedSecrets } from './scoped-secrets-api';
 import { validSecretKey } from './scoped-secrets';
 import {
   auditActionLabel,
+  deliveryModeLabel,
   distributeVaultKeyBatch,
   GRANT_TTL_PRESETS,
   grantSyncStateLabel,
@@ -128,6 +131,7 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
   const [grants, setGrants] = useState<SecretGrantRecord[] | null>(null);
   const [grantsSupported, setGrantsSupported] = useState<boolean>(true);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [updatingPolicyKey, setUpdatingPolicyKey] = useState<string | null>(null);
   const [auditOpen, setAuditOpen] = useState(false);
   const [auditLogs, setAuditLogs] = useState<SecretAuditEntry[] | null>(null);
   const distCtrl = useRef<AbortController | null>(null);
@@ -301,6 +305,30 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
     }
   }, [cfg, loadGrantsForKey, revokingId]);
 
+  const handleToggleDeliveryMode = useCallback(async (vaultKey: string, currentMode: SecretDeliveryMode) => {
+    if (updatingPolicyKey) return;
+    const nextMode: SecretDeliveryMode = currentMode === 'memory_only' ? 'disk_0600' : 'memory_only';
+    setUpdatingPolicyKey(vaultKey);
+    setDistError(null);
+    setDistNotice(null);
+    try {
+      const res = await updateSecretDeliveryModeApi(cfg, vaultKey, nextMode);
+      if (res.ok) {
+        setDistNotice(
+          nextMode === 'memory_only'
+            ? `已切换为高敏纯内存态（v${res.version}）：已通知 ${res.notified_count} 个在线节点擦除磁盘缓存并仅驻留内存。`
+            : `已切换为 0600 本地缓存（v${res.version}）：已通知 ${res.notified_count} 个在线节点同步更新。`,
+        );
+        void loadGrantsForKey(vaultKey);
+        setReloadKey(k => k + 1);
+      } else {
+        setDistError(res.error);
+      }
+    } finally {
+      setUpdatingPolicyKey(null);
+    }
+  }, [cfg, loadGrantsForKey, updatingPolicyKey]);
+
   const retry = useCallback(() => setReloadKey(k => k + 1), []);
   const view = hubSecretsView(result);
 
@@ -343,10 +371,11 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
           const isOpen = expandedKey === row.key;
           const versionTag = typeof row.version === 'number' && row.version > 0 ? `v${row.version}` : '';
           const fpTag = row.fingerprint ? `#${row.fingerprint}` : '';
+          const modeTag = row.delivery_mode === 'memory_only' ? '纯内存态' : '';
           const grantSummary = typeof row.active_grants_count === 'number' && row.active_grants_count > 0
             ? `${row.synced_grants_count ?? 0}/${row.active_grants_count} 已同步`
             : '';
-          const metaLine = [versionTag, fpTag, grantSummary, when ? `更新于 ${when}` : '更新时间未知'].filter(Boolean).join(' · ');
+          const metaLine = [versionTag, fpTag, modeTag, grantSummary, when ? `更新于 ${when}` : '更新时间未知'].filter(Boolean).join(' · ');
 
           return (
             <View key={row.key} testID={`hub-secret-${row.key}`} style={styles.rowCard}>
@@ -368,6 +397,31 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
 
               {isOpen ? (
                 <View testID={`hub-secret-drawer-${row.key}`} style={styles.drawer}>
+                  {/* Phase 3 高敏存储策略切换（0600 本地缓存 ↔ 纯内存态不落盘） */}
+                  {grantsSupported ? (
+                    <View testID={`hub-secret-policy-${row.key}`} style={styles.sectionBox}>
+                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: spacing.sm }}>
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <Text style={styles.keyName}>节点存储策略：{deliveryModeLabel(row.delivery_mode)}</Text>
+                          <Text style={styles.meta}>
+                            {row.delivery_mode === 'memory_only'
+                              ? '高敏模式：节点仅驻留内存、绝不写盘，重启时自动凭授权向 ANet Hub 端到端加密重拉。'
+                              : '标准模式：写入节点 0600 隔离缓存，断网重启仍可用；可一键升级为纯内存态。'}
+                          </Text>
+                        </View>
+                        <Pressable
+                          testID={`hub-secret-policy-toggle-${row.key}`}
+                          disabled={updatingPolicyKey === row.key || distributing}
+                          onPress={() => void handleToggleDeliveryMode(row.key, row.delivery_mode === 'memory_only' ? 'memory_only' : 'disk_0600')}
+                        >
+                          <Text style={styles.link}>
+                            {updatingPolicyKey === row.key ? '切换中…' : row.delivery_mode === 'memory_only' ? '切回本地缓存' : '切为纯内存态'}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  ) : null}
+
                   {/* Phase 2 已授权状态列表 + 一键吊销 */}
                   {grantsSupported ? (
                     <View testID={`hub-secret-grants-${row.key}`} style={styles.sectionBox}>

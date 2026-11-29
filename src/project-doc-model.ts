@@ -1,6 +1,7 @@
 // 项目大目标 & 方向文档的纯逻辑（零 React Native 依赖，单测直接 import）。
 import type { Requirement, RequirementProject } from './requirements-model';
 import type { RequirementPerson } from './requirement-people';
+import { descendantIds } from './task-tree';
 
 export const PROJECT_GOAL_MAX_CHARS = 200;
 export const PROJECT_DOC_MAX_CHARS = 32_000;
@@ -33,15 +34,20 @@ export interface ProjectParticipantNode {
 }
 
 /**
- * 找出正在参与某个大项目的 Agent 节点（来自该项目未归档且处于 pool / doing 状态的任务：
+ * 找出正在参与某个大项目的 Agent 节点（来自该项目及其未归档子孙项目下、未归档且处于 pool / doing 状态的任务：
  * 负责 Agent `agentOwner` + 参与人里的节点 `participants(kind='node')`），按活跃任务数降序去重。
  */
 export function projectParticipantNodes(
   items: readonly Requirement[],
   people: readonly RequirementPerson[],
   projectId: string,
+  projects?: readonly RequirementProject[] | null,
 ): ProjectParticipantNode[] {
   if (!projectId) return [];
+  const scopeIds = new Set<string>([
+    projectId,
+    ...(projects ? descendantIds(projects.filter(p => !p.archived), projectId) : []),
+  ]);
   const aliasById = new Map<string, string>();
   for (const person of people) {
     if (person.kind === 'node' && person.id) {
@@ -60,7 +66,7 @@ export function projectParticipantNodes(
     else counts.set(id, { alias, activeTasks: 1 });
   };
   for (const item of items) {
-    if (item.projectId !== projectId) continue;
+    if (!item.projectId || !scopeIds.has(item.projectId)) continue;
     if (item.archived) continue;
     if (item.column !== 'pool' && item.column !== 'doing') continue;
     const seenInTask = new Set<string>();

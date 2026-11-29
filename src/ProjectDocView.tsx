@@ -116,6 +116,7 @@ export function ProjectGoalBanner({
 export default function ProjectDocPanel({
   cfg,
   project,
+  projects,
   items,
   people,
   canEdit,
@@ -124,6 +125,7 @@ export default function ProjectDocPanel({
 }: {
   cfg: HubConfig;
   project: RequirementProject;
+  projects?: readonly RequirementProject[] | null;
   items: readonly Requirement[];
   people: readonly RequirementPerson[];
   canEdit: boolean;
@@ -143,8 +145,8 @@ export default function ProjectDocPanel({
   const [saveMessage, setSaveMessage] = useState('');
   const [saveError, setSaveError] = useState('');
 
-  // 一键同步给参与节点
-  const participants = useMemo(() => projectParticipantNodes(items, people, project.id), [items, people, project.id]);
+  // 一键同步给参与节点（含子孙项目的活跃参与节点）
+  const participants = useMemo(() => projectParticipantNodes(items, people, project.id, projects), [items, people, project.id, projects]);
   const [syncOpen, setSyncOpen] = useState(false);
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
   const [syncing, setSyncing] = useState(false);

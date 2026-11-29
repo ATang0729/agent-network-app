@@ -19,7 +19,7 @@ import { colors, radius, spacing, type as typeScale, weight } from './theme';
 import { useGlassChrome } from './glass-chrome';
 import { mobileGlowActive } from './glow-mode';
 import { personKey } from './requirement-people';
-import { abandonedShown, activeProjects, applyFilter, filterForScope, NO_PROJECT, projectCounts, scopeOf, splitByCount, tagFilterAfterPick, type SidebarScope } from './task-board-model';
+import { abandonedShown, activeProjects, applyFilter, filterForScope, NO_PROJECT, projectCounts, projectFilterAfterPick, scopeOf, splitByCount, tagFilterAfterPick, type SidebarScope } from './task-board-model';
 import { setCreatingTag, setCreatingProject, setManagingProjects, setManagingTags, setSideMenu, setTaskFilter, setTaskSection, taskBoardState, useTaskBoard } from './task-board-store';
 import { aggregateCounts, includeTagAncestors, projectRows, tagDepth, tagRows, tagWithDescendants } from './task-tree';
 import { commitSideRename, renameKey } from './task-side-menu';
@@ -119,9 +119,9 @@ export default function TaskFilterSidebar({ onNavigate }: { onNavigate?: () => v
   const renameError = (kind: 'project' | 'tag', key: string) => (editing?.kind === kind && editing.key === key && editing.error
     ? <Text style={[styles.section, { color: colors.failed, paddingTop: 0 }]} accessibilityRole="alert" testID="task-side-rename-error">{editing.error}</Text> : null);
   const active = section === 'dispatch' ? null : scopeOf(filter.owners, meId, filter.participant);
-  // 人 / 节点的数字按当前项目算(选了 TMAI,「我负责的」就是我在 TMAI 里的)。
+  // 人 / 节点的数字按当前项目(含其子孙项目)算(选了 TMAI,「我负责的」就是我在 TMAI 及其子项目里的)。
   // 废弃(#724)跟着看板 / 列表:收起时不计,展开时计 —— 左栏数字和右边看到的张数一致。
-  const inProject = applyFilter(items, { owners: [], priorities: [], project: filter.project, showAbandoned: abandonedShown(filter) });
+  const inProject = applyFilter(items, { owners: [], priorities: [], project: filter.project, projectDescendants: filter.projectDescendants, showAbandoned: abandonedShown(filter) });
   const counts = ownerCounts(inProject, people);
   const meKey = meId ? personKey({ kind: 'user', id: meId }) : '';
   const countOf = (key: string) => counts.find(c => c.key === key)?.count ?? 0;
@@ -140,7 +140,7 @@ export default function TaskFilterSidebar({ onNavigate }: { onNavigate?: () => v
   const pCounts = projectCounts(items, filter);
   const pickProject = (id: string) => {
     setTaskSection(section === 'dispatch' ? 'board' : section);
-    setTaskFilter({ ...filter, project: id });
+    setTaskFilter(projectFilterAfterPick(filter, id, projects));
     onNavigate?.();
   };
   const projectRow = (id: string, label: string, lead: ReactNode, count: number, menu = false, depth = 0) => {

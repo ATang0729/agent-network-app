@@ -1,7 +1,7 @@
 // #2098 / #2102:项目树与标签层级的纯判定。
 // 关键约束:**没有 parent 数据时必须与旧的平铺完全一致**(顺序、深度、计数都不变)。
-import { aggregateCounts, descendantIds, hasHierarchy, hubExposesProjectParent, includeTagAncestors, parentProjectOptions, projectRows, tagAncestors, tagDepth, tagParentsFromEntities, tagPathRows, tagRows, tagWithDescendants } from './task-tree';
-import { applyFilter, commitOnNameBlur, nameBlurOutcome, parentPatchForPick, projectRenamePatch, tagFilterAfterPick } from './task-board-model';
+import { aggregateCounts, descendantIds, hasHierarchy, hubExposesProjectParent, includeTagAncestors, parentProjectOptions, projectPickPatch, projectRows, tagAncestors, tagDepth, tagParentsFromEntities, tagPathRows, tagRows, tagWithDescendants } from './task-tree';
+import { applyFilter, commitOnNameBlur, nameBlurOutcome, NO_PROJECT, parentPatchForPick, projectCounts, projectFilterAfterPick, projectRenamePatch, tagFilterAfterPick } from './task-board-model';
 import { tagFilterEntries } from './task-tag-catalog';
 
 let p = 0, t = 0;
@@ -362,6 +362,66 @@ ck('#2139 接线:blur 写回 ref + chip 在 pointerdown/out 置位复位',
   ck('tag paths: rows sorted by path, roots stay single', rows.map(r => r.path.join('/')).join(',') === ['TMWork/TMWork客户端/飞书', '安全', '部署'].sort((a, b) => a.localeCompare(b, 'zh')).join(','));
   ck('tag paths: ancestor not on the card is still in the path but not marked', JSON.stringify(tagPathRows(['飞书'], parents)[0]) === JSON.stringify({ tag: '飞书', path: ['TMWork', 'TMWork客户端', '飞书'], onItem: [] }));
   ck('tag paths: old Hub (no parents) = one row per tag, path = itself', JSON.stringify(tagPathRows(['b', 'a'], null).map(r => r.path)) === JSON.stringify([['a'], ['b']]));
+}
+
+// ── 点父项目时自动包含子孙项目任务(与左栏 aggregateCounts 口径一致) ──────
+{
+  const pTree = [
+    P('root', null),
+    P('child', 'root'),
+    P('grand', 'child'),
+    { ...P('archChild', 'root'), archived: true },
+    P('other', null),
+  ];
+  const cards = [
+    { id: 'c1', projectId: 'root', priority: 'normal', column: 'pool', owners: [], participants: [] },
+    { id: 'c2', projectId: 'child', priority: 'normal', column: 'doing', owners: [], participants: [] },
+    { id: 'c3', projectId: 'grand', priority: 'normal', column: 'pool', owners: [], participants: [] },
+    { id: 'c4', projectId: 'archChild', priority: 'normal', column: 'pool', owners: [], participants: [] },
+    { id: 'c5', projectId: 'other', priority: 'normal', column: 'pool', owners: [], participants: [] },
+    { id: 'c6', projectId: null, priority: 'normal', column: 'pool', owners: [], participants: [] },
+  ] as never[];
+
+  const fRoot = projectFilterAfterPick({ owners: [], priorities: [] }, 'root', pTree);
+  const hitRoot = applyFilter(cards, fRoot) as unknown as { id: string }[];
+  ck('点父项目命中自身 + 多层未归档子孙项目(不含归档子项目/兄弟/无项目)',
+    hitRoot.map(c => c.id).join(',') === 'c1,c2,c3'
+    && JSON.stringify(fRoot.projectDescendants) === '{"root":["child","grand"]}');
+
+  // 与左栏 aggregateCounts 口径完全一致
+  const pc = projectCounts(cards, fRoot);
+  const active = pTree.filter(x => !x.archived);
+  const sideTotals = aggregateCounts(projectRows(active), n => pc.get(n.id) ?? 0);
+  ck('左栏父项目聚合数字与点进去筛出的张数完全一致', sideTotals.get('root') === hitRoot.length && sideTotals.get('child') === 2);
+
+  // 切换到独立兄弟项目:旧 projectDescendants 必须被显式清掉,不得误命中旧子孙
+  const fOther = projectFilterAfterPick(fRoot, 'other', pTree);
+  const hitOther = applyFilter(cards, fOther) as unknown as { id: string }[];
+  ck('切到无子项目时清掉旧 projectDescendants',
+    fOther.projectDescendants === undefined && Object.prototype.hasOwnProperty.call(fOther, 'projectDescendants')
+    && hitOther.map(c => c.id).join(',') === 'c5');
+
+  // 切到「未分项目」与「全部项目」
+  const fNone = projectFilterAfterPick(fRoot, NO_PROJECT, pTree);
+  ck('切到未分项目只命中 projectId 为空的卡并清掉后代图',
+    fNone.project === NO_PROJECT && fNone.projectDescendants === undefined
+    && (applyFilter(cards, fNone) as unknown as { id: string }[]).map(c => c.id).join(',') === 'c6');
+  const fAll = projectFilterAfterPick(fRoot, '', pTree);
+  ck('切回全部项目清掉后代图并显示全部 6 张卡',
+    fAll.project === '' && fAll.projectDescendants === undefined && applyFilter(cards, fAll).length === 6);
+
+  // 旧 Hub(无 parentId):退化为精确匹配
+  const fFlat = projectPickPatch('root', [P('root'), P('child')]);
+  ck('旧 Hub 无层级时 projectDescendants 为 undefined', fFlat.projectDescendants === undefined);
+
+  // 接线检查
+  const boardSrc = readFileSync(new URL('./RequirementBoard.tsx', import.meta.url), 'utf8');
+  ck('侧栏:inProject 与 pickProject 均带入 projectDescendants',
+    /projectDescendants: filter\.projectDescendants/.test(side)
+    && /setTaskFilter\(projectFilterAfterPick\(filter, id, projects\)\)/.test(side));
+  ck('看板:FilterMenu 与层级同步 effect 均走 projectFilterAfterPick / descendantIds',
+    /onPickProject=\{id => setTaskFilter\(projectFilterAfterPick\(filter, id, projects\)\)\}/.test(boardSrc)
+    && /const want = descendantIds\(active, current\.project\);/.test(boardSrc));
 }
 
 console.log(`\n${p}/${t} passed`);

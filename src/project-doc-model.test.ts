@@ -74,6 +74,24 @@ ck('participant nodes include active agentOwner + node participants sorted by ta
   && nodes[0].alias === '通信欧' && nodes[0].activeTasks === 2
   && nodes[1].alias === '通信客户端欧' && nodes[1].activeTasks === 1);
 
+// 3b) 父项目同步参与节点时自动包含未归档子项目的活跃节点（排除归档子项目）
+const treeProjects: RequirementProject[] = [
+  { id: 'proj_anet', name: 'ANet', color: '#2563eb', sort: 0, archived: false, parentId: null },
+  { id: 'proj_anet_app', name: 'ANet 客户端', color: '#16a34a', sort: 1, archived: false, parentId: 'proj_anet' },
+  { id: 'proj_anet_old', name: 'ANet 旧版', color: '#4b5563', sort: 2, archived: true, parentId: 'proj_anet' },
+  { id: 'proj_other', name: 'Other', color: '#d97706', sort: 3, archived: false, parentId: null },
+];
+const treeItems: Requirement[] = [
+  ...items,
+  mkReq({ id: 'r6', column: 'doing', projectId: 'proj_anet_app', agentOwner: { kind: 'node', id: 'n_3' } }),
+  mkReq({ id: 'r7', column: 'doing', projectId: 'proj_anet_old', agentOwner: { kind: 'node', id: 'n_archived' } }),
+];
+const treeNodes = projectParticipantNodes(treeItems, [...people, { kind: 'node', id: 'n_archived', networkId: 'net_1', name: '归档鸽' }], 'proj_anet', treeProjects);
+ck('parent project participant nodes include active agents in unarchived descendant subprojects only',
+  treeNodes.length === 3
+  && treeNodes.some(n => n.nodeId === 'n_3' && n.activeTasks === 1)
+  && !treeNodes.some(n => n.nodeId === 'n_archived'));
+
 // 4) 同步广播文案：含项目名、上级目标、项目大目标、方向文档和 projects_list(id) 入口，长文截断
 const broadcast = buildProjectGoalBroadcast({
   projectId: 'proj_anet',

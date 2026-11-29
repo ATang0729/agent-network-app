@@ -4,10 +4,45 @@
 //   · 本模块只处理「键名」与「目标节点/Daemon ID」，绝不触碰、不接收、不记录任何密钥明文；
 //   · 批量分发时按 Daemon 串行排队，避免同宿主机多个子节点同时写 scoped-secrets.json 撞 secret_store_busy，
 //     不同宿主机与独立节点之间并发执行以保证分发速度。
-import type { HubConfig, HubNode } from './api';
+import type { HubConfig, HubNode, SecretGrantSyncState } from './api';
 import { selectChatSecretScopes } from './chat-secret-request';
 import type { SecretActivation, SecretResult, SecretScope, SecretWrite } from './scoped-secrets';
 import { validSecretKey } from './scoped-secrets';
+
+export const GRANT_TTL_PRESETS: ReadonlyArray<{ label: string; seconds: number | null }> = [
+  { label: '永久', seconds: null },
+  { label: '24 小时', seconds: 86_400 },
+  { label: '7 天', seconds: 7 * 86_400 },
+  { label: '30 天', seconds: 30 * 86_400 },
+];
+
+export function grantSyncStateLabel(syncState: SecretGrantSyncState, syncedVersion: number, vaultVersion: number): string {
+  switch (syncState) {
+    case 'synced': return `已同步 v${syncedVersion || vaultVersion}`;
+    case 'pending_sync': return syncedVersion > 0 ? `待轮换 v${syncedVersion}→v${vaultVersion}（上线自动补发）` : '离线待补发（上线自动同步）';
+    case 'pending_revoke': return '已吊销 · 待节点确认清理';
+    case 'revoked_cleaned': return '已吊销并清理';
+    case 'expired': return '已过期';
+    case 'shadowed': return '已同步但被节点外层环境变量遮蔽';
+    case 'failed': return '同步失败';
+    default: return '同步中';
+  }
+}
+
+export function auditActionLabel(action: string): string {
+  switch (action) {
+    case 'vault_upsert': return '录入/轮换密钥';
+    case 'grant_create': return '创建授权';
+    case 'grant_revoke': return '吊销授权';
+    case 'grant_expire': return 'TTL 到期';
+    case 'grant_sync_pull': return '节点拉取同步';
+    case 'grant_sync_ack': return '节点生效回执';
+    case 'grant_revoke_ack': return '节点清理确认';
+    case 'grant_sync_delete_dispatch': return '下发吊销清理';
+    case 'grant_sync_denied': return '传输门禁拦截';
+    default: return action;
+  }
+}
 
 export interface VaultKeyMatch {
   /** ANet Hub 保险库中与请求名完全一致的 key（可直接一键同名授权）。 */

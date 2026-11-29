@@ -1,17 +1,32 @@
-// ANet Hub 服务器管理 → 环境变量/密钥（#1479 / #909 + Phase 1 保险库单向授权分发）。
+// ANet Hub 服务器管理 → 环境变量/密钥（#1479 / #909 + Phase 1/2 声明式授权分发、轮换状态、TTL、一键吊销与无明文审计）。
 //
 // 安全边界：
-//   · 这一页**只读**键名与更新时间：Hub 的 SELECT 里没有 ciphertext/iv/tag，这一页也没有任何地方能拿到值。
-//   · 新增 / 替换密钥值仍在「Hub 令牌 · API 密钥库」；这一页只做「查看已配键名」与「按需单向授权分发到节点/Daemon」。
+//   · 这一页**只读**键名、版本号、6位指纹与授权同步状态：Hub 的 SELECT 里没有 ciphertext/iv/tag，这一页也没有任何地方能拿到值。
+//   · 新增 / 替换密钥值仍在「Hub 令牌 · API 密钥库」；这一页只做「查看已配键名」「声明式授权/吊销」「查看审计」。
+//   · 渐进双轨兼容：新版 Hub 自动走持久化 secret_grants（离线补发/全网轮换/一键吊销），老节点或老 Hub 自动无缝降级走 Phase 1 单次授权通道。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { Text, TextInput } from './ui-text';
-import { fetchHubNodes, fetchHubSecrets, type HubConfig, type HubSecretsResult } from './api';
+import {
+  createSecretGrantsApi,
+  fetchHubNodes,
+  fetchHubSecrets,
+  fetchSecretAuditLogs,
+  fetchSecretGrants,
+  revokeSecretGrantApi,
+  type HubConfig,
+  type HubSecretsResult,
+  type SecretAuditEntry,
+  type SecretGrantRecord,
+} from './api';
 import { hubSecretUpdatedAt, hubSecretsView } from './hub-secrets';
 import { scopedSecrets } from './scoped-secrets-api';
 import { validSecretKey } from './scoped-secrets';
 import {
+  auditActionLabel,
   distributeVaultKeyBatch,
+  GRANT_TTL_PRESETS,
+  grantSyncStateLabel,
   vaultActivationLabel,
   vaultTargetsFromHubNodes,
   type VaultDistributeItemResult,
@@ -42,6 +57,7 @@ const makeStyles = () => StyleSheet.create({
   meta: { color: colors.textSecondary, fontSize: type.small },
   error: { color: colors.text, fontSize: type.body },
   link: { color: colors.accent, fontSize: type.small, fontWeight: weight.strong },
+  dangerLink: { color: colors.blocked, fontSize: type.small, fontWeight: weight.strong },
   entry: {
     borderWidth: 1, borderColor: colors.accent, borderRadius: radius.control,
     paddingHorizontal: spacing.md, paddingVertical: spacing.sm, gap: spacing.xs,
@@ -53,6 +69,14 @@ const makeStyles = () => StyleSheet.create({
     borderTopWidth: 1, borderTopColor: colors.border,
     padding: spacing.md, gap: spacing.sm, backgroundColor: colors.bg,
   },
+  sectionBox: {
+    borderWidth: 1, borderColor: colors.border, borderRadius: radius.sm,
+    padding: spacing.sm, gap: spacing.xs, backgroundColor: colors.card,
+  },
+  grantRow: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm,
+    paddingVertical: 4,
+  },
   targetRow: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm,
     paddingHorizontal: spacing.sm, paddingVertical: 8,
@@ -61,6 +85,14 @@ const makeStyles = () => StyleSheet.create({
   },
   targetRowSelected: {
     borderColor: colors.accent,
+  },
+  ttlRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs },
+  ttlChip: {
+    paddingHorizontal: spacing.sm, paddingVertical: 5,
+    borderRadius: radius.sm, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.card,
+  },
+  ttlChipActive: {
+    borderColor: colors.accent, backgroundColor: colors.accent,
   },
   input: {
     borderWidth: 1, borderColor: colors.border, borderRadius: radius.sm,
@@ -87,9 +119,17 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
   const [targetsError, setTargetsError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [targetEnvName, setTargetEnvName] = useState('');
+  const [ttlSeconds, setTtlSeconds] = useState<number | null>(null);
   const [distributing, setDistributing] = useState(false);
   const [distResults, setDistResults] = useState<VaultDistributeItemResult[]>([]);
+  const [distNotice, setDistNotice] = useState<string | null>(null);
   const [distError, setDistError] = useState<string | null>(null);
+  // Phase 2 persistent grants & value-free audit per expanded key
+  const [grants, setGrants] = useState<SecretGrantRecord[] | null>(null);
+  const [grantsSupported, setGrantsSupported] = useState<boolean>(true);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [auditOpen, setAuditOpen] = useState(false);
+  const [auditLogs, setAuditLogs] = useState<SecretAuditEntry[] | null>(null);
   const distCtrl = useRef<AbortController | null>(null);
   const [, forceTheme] = useState(0);
   useEffect(() => onThemeChange(() => forceTheme(n => n + 1)), []);
@@ -99,7 +139,7 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
   useEffect(() => {
     let cancel = false;
     setResult(null);
-    void fetchHubSecrets(cfg).then(r => { if (!cancel) setResult(r); });
+    void fetchHubSecrets(cfg, { includeGrants: true }).then(r => { if (!cancel) setResult(r); });
     return () => { cancel = true; };
   }, [cfg.serverUrl, cfg.token, cfg.networkId, reloadKey]);
 
@@ -113,6 +153,26 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
     }
   }, [cfg]);
 
+  const loadGrantsForKey = useCallback(async (key: string) => {
+    setGrants(null);
+    const res = await fetchSecretGrants(cfg, { key });
+    if (res.ok) {
+      setGrantsSupported(true);
+      setGrants(res.grants);
+    } else if (res.unsupported) {
+      setGrantsSupported(false);
+      setGrants([]);
+    } else {
+      setGrants([]);
+    }
+  }, [cfg]);
+
+  const loadAuditForKey = useCallback(async (key: string) => {
+    setAuditLogs(null);
+    const res = await fetchSecretAuditLogs(cfg, { key, limit: 20 });
+    setAuditLogs(res.ok ? res.logs : []);
+  }, [cfg]);
+
   const toggleExpand = useCallback((key: string) => {
     if (distributing) return;
     if (expandedKey === key) {
@@ -122,10 +182,15 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
     setExpandedKey(key);
     setSelectedIds([]);
     setTargetEnvName(key);
+    setTtlSeconds(null);
     setDistResults([]);
+    setDistNotice(null);
     setDistError(null);
+    setAuditOpen(false);
+    setAuditLogs(null);
     if (targets === null) void loadTargets();
-  }, [distributing, expandedKey, loadTargets, targets]);
+    void loadGrantsForKey(key);
+  }, [distributing, expandedKey, loadGrantsForKey, loadTargets, targets]);
 
   const toggleTarget = useCallback((id: string) => {
     if (distributing) return;
@@ -147,42 +212,94 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
     distCtrl.current = ctrl;
     setDistributing(true);
     setDistError(null);
+    setDistNotice(null);
     setDistResults([]);
 
     try {
-      const finalResults = await distributeVaultKeyBatch(
-        cfg,
-        chosen,
-        { vaultKey, targetKey: cleanTargetKey },
-        ctrl.signal,
-        {
-          runScopedSecrets: scopedSecrets,
-          reloadChild: async (nodeId, key, signal) => {
-            if (!cfg.networkId) return null;
-            const res = await scopedSecrets(
-              cfg,
-              { networkId: cfg.networkId, daemonId: null, nodeId },
-              signal,
-              { action: 'reload', key },
-              { timeoutMs: 5000 },
-            ).catch(() => null);
-            return res && res.kind === 'ready' ? res.snapshot.activation : null;
-          },
-        },
-        item => {
-          if (!ctrl.signal.aborted) {
-            setDistResults(prev => [...prev.filter(x => x.targetId !== item.targetId), item]);
+      let legacyFallbackTargets: VaultDistributeTarget[] = chosen;
+      // 优先走 Phase 2 声明式持久授权（离线节点上线自动补发 + 轮换自动同步 + 支持 TTL）
+      if (grantsSupported) {
+        const created = await createSecretGrantsApi(cfg, {
+          vault_key: vaultKey,
+          target_env_name: cleanTargetKey,
+          targets: chosen.map(t => ({ target_type: t.kind, target_id: t.nodeId })),
+          ...(ttlSeconds ? { ttl_seconds: ttlSeconds } : {}),
+        });
+        if (ctrl.signal.aborted) return;
+        if (created.ok) {
+          const legacyIdSet = new Set(created.legacy_targets.map(lt => `${lt.target_type}:${lt.target_id}`));
+          legacyFallbackTargets = chosen.filter(t => legacyIdSet.has(t.id));
+          const modernCount = chosen.length - legacyFallbackTargets.length;
+          if (modernCount > 0) {
+            setDistNotice(
+              legacyFallbackTargets.length > 0
+                ? `已为 ${modernCount} 个新版目标建立持久授权（离线上线自动补发）；正为 ${legacyFallbackTargets.length} 个老版本目标兼容推送…`
+                : `已建立 ${modernCount} 条持久授权（在线节点秒级同步，离线节点上线自动补发）。`,
+            );
           }
-        },
-      );
-      if (!ctrl.signal.aborted) setDistResults(finalResults);
+          void loadGrantsForKey(vaultKey);
+          setReloadKey(k => k + 1);
+        } else if (!created.unsupported) {
+          setDistError(created.error === 'vault_key_missing' ? 'ANet Hub 保险库中不存在该密钥。' : `授权失败：${created.error}`);
+          return;
+        } else {
+          setGrantsSupported(false);
+        }
+      }
+
+      // 渐进双轨兼容：老 Hub 或尚未升级 secret_grants_capable 的老节点自动无缝走 Phase 1 单次授权通道
+      if (legacyFallbackTargets.length > 0) {
+        const finalResults = await distributeVaultKeyBatch(
+          cfg,
+          legacyFallbackTargets,
+          { vaultKey, targetKey: cleanTargetKey },
+          ctrl.signal,
+          {
+            runScopedSecrets: scopedSecrets,
+            reloadChild: async (nodeId, key, signal) => {
+              if (!cfg.networkId) return null;
+              const res = await scopedSecrets(
+                cfg,
+                { networkId: cfg.networkId, daemonId: null, nodeId },
+                signal,
+                { action: 'reload', key },
+                { timeoutMs: 5000 },
+              ).catch(() => null);
+              return res && res.kind === 'ready' ? res.snapshot.activation : null;
+            },
+          },
+          item => {
+            if (!ctrl.signal.aborted) {
+              setDistResults(prev => [...prev.filter(x => x.targetId !== item.targetId), item]);
+            }
+          },
+        );
+        if (!ctrl.signal.aborted) setDistResults(finalResults);
+      }
     } finally {
       if (distCtrl.current === ctrl) {
         distCtrl.current = null;
         setDistributing(false);
       }
     }
-  }, [cfg, distributing, selectedIds, targetEnvName, targets]);
+  }, [cfg, distributing, grantsSupported, loadGrantsForKey, selectedIds, targetEnvName, targets, ttlSeconds]);
+
+  const handleRevoke = useCallback(async (grant: SecretGrantRecord) => {
+    if (revokingId) return;
+    setRevokingId(grant.grant_id);
+    setDistError(null);
+    try {
+      const res = await revokeSecretGrantApi(cfg, grant.grant_id);
+      if (res.ok) {
+        void loadGrantsForKey(grant.vault_key);
+        setReloadKey(k => k + 1);
+      } else {
+        setDistError(`吊销失败：${res.error}`);
+      }
+    } finally {
+      setRevokingId(null);
+    }
+  }, [cfg, loadGrantsForKey, revokingId]);
 
   const retry = useCallback(() => setReloadKey(k => k + 1), []);
   const view = hubSecretsView(result);
@@ -192,7 +309,7 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
       <View style={styles.header}>
         <Text style={styles.title}>ANet Hub 环境变量 / 密钥</Text>
         <Text style={styles.hint}>
-          这一页**只读**：只确认「配没配」并支持一键授权分发到节点/Daemon，值永远不会显示，也不能在这里新增或替换。
+          这一页**只读**：只确认「配没配」并支持一键授权分发与吊销，值永远不会显示，也不能在这里新增或替换。
         </Text>
       </View>
       <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollInner}>
@@ -206,7 +323,7 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
           <Text style={styles.entryTitle}>添加 / 替换密钥 → Hub 令牌</Text>
           <Text style={styles.entryHint}>
             密钥的写入在「Hub 令牌 · API 密钥库」（需要网络所有者或管理员权限）。
-            这一页只是回读与授权分发，看到下面没有的 key，就去那一页添加。
+            这一页只是回读与授权分发，看到下面没有的 key，就去那一页添加；在那里替换密钥后，已授权节点会自动滚动轮换。
           </Text>
         </Pressable>
         {view.kind === 'loading' ? <ActivityIndicator testID="hub-secrets-loading" /> : null}
@@ -224,12 +341,19 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
         {view.kind === 'list' ? view.rows.map(row => {
           const when = hubSecretUpdatedAt(row.updated_at);
           const isOpen = expandedKey === row.key;
+          const versionTag = typeof row.version === 'number' && row.version > 0 ? `v${row.version}` : '';
+          const fpTag = row.fingerprint ? `#${row.fingerprint}` : '';
+          const grantSummary = typeof row.active_grants_count === 'number' && row.active_grants_count > 0
+            ? `${row.synced_grants_count ?? 0}/${row.active_grants_count} 已同步`
+            : '';
+          const metaLine = [versionTag, fpTag, grantSummary, when ? `更新于 ${when}` : '更新时间未知'].filter(Boolean).join(' · ');
+
           return (
             <View key={row.key} testID={`hub-secret-${row.key}`} style={styles.rowCard}>
               <View style={styles.row}>
                 <View style={styles.rowMain}>
                   <Text style={styles.keyName}>{row.key}</Text>
-                  <Text style={styles.meta}>{when ? `更新于 ${when}` : '更新时间未知'}</Text>
+                  <Text style={styles.meta}>{metaLine}</Text>
                 </View>
                 <Pressable
                   testID={`hub-secret-distribute-${row.key}`}
@@ -244,8 +368,53 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
 
               {isOpen ? (
                 <View testID={`hub-secret-drawer-${row.key}`} style={styles.drawer}>
+                  {/* Phase 2 已授权状态列表 + 一键吊销 */}
+                  {grantsSupported ? (
+                    <View testID={`hub-secret-grants-${row.key}`} style={styles.sectionBox}>
+                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <Text style={styles.keyName}>当前授权状态</Text>
+                        <Pressable onPress={() => void loadGrantsForKey(row.key)}>
+                          <Text style={styles.link}>刷新</Text>
+                        </Pressable>
+                      </View>
+                      {grants === null ? (
+                        <ActivityIndicator size="small" />
+                      ) : grants.length === 0 ? (
+                        <Text style={styles.meta}>暂未持久化授权给任何节点或 Daemon。</Text>
+                      ) : (
+                        grants.map(g => (
+                          <View key={g.grant_id} testID={`hub-secret-grant-${g.grant_id}`} style={styles.grantRow}>
+                            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                              <Text style={styles.keyName}>
+                                {g.target_alias || g.target_id}
+                                {g.target_type === 'daemon' ? '（Daemon）' : ''}
+                                {g.target_env_name !== g.vault_key ? ` → ${g.target_env_name}` : ''}
+                              </Text>
+                              <Text style={{
+                                fontSize: type.small,
+                                color: g.sync_state === 'synced' ? colors.running : g.sync_state === 'failed' || g.sync_state === 'shadowed' ? colors.blocked : colors.textSecondary,
+                              }}>
+                                {grantSyncStateLabel(g.sync_state, g.synced_version, g.vault_version)}
+                                {g.expires_at ? ` · 到期 ${hubSecretUpdatedAt(g.expires_at)}` : ''}
+                              </Text>
+                            </View>
+                            {g.status === 'active' ? (
+                              <Pressable
+                                testID={`hub-secret-revoke-${g.grant_id}`}
+                                disabled={revokingId === g.grant_id}
+                                onPress={() => void handleRevoke(g)}
+                              >
+                                <Text style={styles.dangerLink}>{revokingId === g.grant_id ? '吊销中…' : '撤销'}</Text>
+                              </Pressable>
+                            ) : null}
+                          </View>
+                        ))
+                      )}
+                    </View>
+                  ) : null}
+
                   <Text style={styles.meta}>
-                    勾选目标节点或宿主机 Daemon，ANet Hub 将直接单向授权下发（全程不传明文，老节点同样兼容）。
+                    勾选目标节点或宿主机 Daemon，ANet Hub 将直接单向授权下发（全程不传明文，老节点自动兼容）。
                   </Text>
                   <View style={{ gap: 4 }}>
                     <Text style={styles.meta}>目标环境变量名（默认同名，可改别名映射）：</Text>
@@ -259,6 +428,30 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
                       style={styles.input}
                     />
                   </View>
+
+                  {grantsSupported ? (
+                    <View style={{ gap: 4 }}>
+                      <Text style={styles.meta}>授权有效期（TTL，到期自动吊销清理）：</Text>
+                      <View style={styles.ttlRow}>
+                        {GRANT_TTL_PRESETS.map(p => {
+                          const active = ttlSeconds === p.seconds;
+                          return (
+                            <Pressable
+                              key={p.label}
+                              testID={`hub-secret-ttl-${p.seconds ?? 'forever'}`}
+                              disabled={distributing}
+                              onPress={() => setTtlSeconds(p.seconds)}
+                              style={[styles.ttlChip, active ? styles.ttlChipActive : null]}
+                            >
+                              <Text style={{ fontSize: type.small, color: active ? colors.onAccent : colors.text }}>
+                                {p.label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  ) : null}
 
                   {targetsError ? (
                     <View style={{ gap: 4 }}>
@@ -316,6 +509,9 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
                     </View>
                   )}
 
+                  {distNotice ? (
+                    <Text testID={`hub-secret-notice-${row.key}`} style={{ color: colors.running, fontSize: type.small }}>{distNotice}</Text>
+                  ) : null}
                   {distError ? (
                     <Text style={{ color: colors.blocked, fontSize: type.small }}>{distError}</Text>
                   ) : null}
@@ -335,6 +531,39 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
                       </Text>
                     )}
                   </Pressable>
+
+                  {/* 无明文审计日志查看 */}
+                  {grantsSupported ? (
+                    <View style={{ gap: spacing.xs }}>
+                      <Pressable
+                        testID={`hub-secret-audit-toggle-${row.key}`}
+                        onPress={() => {
+                          const next = !auditOpen;
+                          setAuditOpen(next);
+                          if (next) void loadAuditForKey(row.key);
+                        }}
+                      >
+                        <Text style={styles.link}>{auditOpen ? '收起审计记录' : '查看近期审计记录（仅元数据，无明文）'}</Text>
+                      </Pressable>
+                      {auditOpen ? (
+                        <View style={styles.sectionBox}>
+                          {auditLogs === null ? (
+                            <ActivityIndicator size="small" />
+                          ) : auditLogs.length === 0 ? (
+                            <Text style={styles.meta}>暂无审计记录。</Text>
+                          ) : (
+                            auditLogs.map(log => (
+                              <Text key={log.audit_id} style={styles.meta}>
+                                {hubSecretUpdatedAt(log.created_at)} · {auditActionLabel(log.action)}
+                                {log.target_id ? ` · ${log.target_id}` : ''}
+                                {log.version ? ` (v${log.version})` : ''}
+                              </Text>
+                            ))
+                          )}
+                        </View>
+                      ) : null}
+                    </View>
+                  ) : null}
                 </View>
               ) : null}
             </View>

@@ -642,6 +642,10 @@ jobs:
           releaseBody: |-
             macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.
 
+            What's new in 0.2.640:
+            - 新功能：ANet Hub 密钥授权与分发支持客户端一键切换，切换凭据仅保留在内存中。
+            - 改进：接管已有会话时仅显示同机在线 Daemon，减少选错运行节点。
+
             What's new in 0.2.639:
 
             - 改进：折叠屏/平板的左栏可在 180–320dp 间拖动，拖到最左松手即收起；顶栏新增一键收起/展开按钮，折叠后从左边缘右滑可恢复；宽窄与收起状态按横竖屏分别记住。

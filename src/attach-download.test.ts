@@ -400,6 +400,40 @@ const run = async () => {
       name: cnPptx,
     });
     ck('prepareNamedShareUriWith 拷贝失败时优雅降级回原缓存路径不阻断打开', fallbackUri === cachedPpt);
+
+    // URI-aware Android/iOS file:// mock reproducing Uri.parse(url).path decoding
+    const uriDisk = new Map<string, string>();
+    const parseFileUriPath = (u: string): string => {
+      const parsed = new URL(u);
+      return decodeURIComponent(parsed.pathname);
+    };
+    const fileCacheDir = 'file:///data/user/0/app/cache/';
+    const fileCachedSrc = `${fileCacheDir}att-scope-hash1.pdf`;
+    uriDisk.set(parseFileUriPath(fileCachedSrc), GOOD_BODY);
+    const uriAwareFs: ShareFs = {
+      async getInfoAsync(u) {
+        const b = uriDisk.get(parseFileUriPath(u));
+        return b !== undefined ? { exists: true, size: Buffer.byteLength(b) } : { exists: false };
+      },
+      async makeDirectoryAsync() {},
+      async copyAsync({ from, to }) {
+        const b = uriDisk.get(parseFileUriPath(from));
+        if (b === undefined) throw new Error('ENOENT');
+        uriDisk.set(parseFileUriPath(to), b);
+      },
+      async deleteAsync(u) { uriDisk.delete(parseFileUriPath(u)); },
+    };
+    const trickyName = 'report#1 100%完成%20final.pdf';
+    const trickyUri = await prepareNamedShareUriWith(uriAwareFs, fileCacheDir, fileCachedSrc, {
+      serverUrl: 'http://h',
+      token: 'tok',
+      fileId: 'tricky1234567890',
+      name: trickyName,
+      mime: 'application/pdf',
+    });
+    const decodedDiskPath = parseFileUriPath(trickyUri);
+    ck('file:// URI 编码：含 # / % / 空格 / 中文的文件名经 Uri.parse 解码后落盘与原名逐字一致',
+      trickyUri.includes('%23') && trickyUri.includes('%2520') && decodedDiskPath.endsWith(`/${trickyName}`) && uriDisk.get(decodedDiskPath) === GOOD_BODY);
   }
 
   console.log(`\n${pass}/${total} passed`);

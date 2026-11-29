@@ -503,7 +503,14 @@ export const prepareNamedShareUriWith = async (
     const scope = attachmentCacheScope(opts.serverUrl, opts.token);
     const safeId = (opts.fileId || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || 'file';
     const dir = `${normCacheDir}${ATTACHMENT_PREFIX}share/${scope}-${safeId}/`;
-    const target = `${dir}${safeName}`;
+    // Android FileSystemLegacyModule & SharingModule parse `file://` URIs via
+    // `Uri.parse(url).path` (and iOS NSURL percent-decodes `file://` paths).
+    // Percent-encode the filename segment so `#`, `%`, spaces, and CJK chars
+    // round-trip into the exact literal filename on disk.
+    const encodedSegment = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normCacheDir)
+      ? encodeURIComponent(safeName)
+      : safeName;
+    const target = `${dir}${encodedSegment}`;
 
     const [srcInfo, dstInfo] = await Promise.all([
       fs.getInfoAsync(cachedUri),

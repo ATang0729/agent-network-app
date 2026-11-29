@@ -121,11 +121,11 @@ import { afterAutoDaemon, autoDaemonPlan, installLocalDaemon, scanLocalDaemon } 
 import UnreadBadgeFixtureScreen, { readWebFixture } from './src/UnreadBadgeFixtureScreen';
 import NotifySettingsFixtureScreen, { readNotifyFixture } from './src/NotifySettingsFixtureScreen';
 import UpdatePromptFixtureScreen, { readUpdatePromptFixture } from './src/UpdatePromptFixtureScreen';
-import { chooseAppLayout, LIST_PANE_DEFAULT_WIDTH, paneSelectionFor, twoPaneListWidth } from './src/wide-layout';
+import { chooseAppLayout, isCompactListPaneWidth, LIST_PANE_DEFAULT_WIDTH, paneSelectionFor, resolveTwoPanePref, twoPaneListWidth, twoPaneOrientationBucket, withUpdatedTwoPanePref, type TwoPanePrefsByBucket } from './src/wide-layout';
 import TwoPaneDivider from './src/TwoPaneDivider';
 import { mobileGlowActive } from './src/glow-mode';
 import { GlassChromeProvider } from './src/glass-chrome';
-import { loadListPaneWidth, loadRailLabels, onRailLabelsChange, railLabelsNow, saveListPaneWidth, type RailLabels } from './src/agent-list-prefs';
+import { loadRailLabels, loadTwoPanePrefs, onRailLabelsChange, railLabelsNow, saveListPaneWidth, saveTwoPanePrefs, type RailLabels } from './src/agent-list-prefs';
 import { bumpLayoutGeneration } from './src/layout-handoff';
 import MobileNavRail from './src/MobileNavRail';
 import { comboFromEvent, shortcutAction, shortcutForCombo } from './src/shortcuts-model';
@@ -569,17 +569,39 @@ function AppRoot() {
   const railWidth = iconsOnlyRail ? iconRailWidth(uiScale().densityFactor) : mobileRailWidth(uiScale().densityFactor);
   // Width to the right of the rail; the two panes split this, not the whole window.
   const paneAreaWidth = railShown ? contentWidthBesideRail(width, insets.left, insets.right, railWidth) : width;
-  // 0.2.106: fixed 320 dp by default, dragged by the user (TwoPaneDivider), remembered per
-  // device. listPaneWidth is the saved preference; twoPaneListWidth clamps it to 260–420 and
-  // to what the current area leaves for the chat.
-  const [listPaneWidth, setListPaneWidth] = useState(LIST_PANE_DEFAULT_WIDTH);
+  // #5815: Two-pane list width & collapsed state persisted per orientation (landscape / portrait)
+  // so switching agents or restarting the app never snaps back to 320 dp. Dragging down to 180 dp
+  // enters compact mode; dragging past < 140 dp snaps collapsed to 0 dp.
+  const [twoPanePrefs, setTwoPanePrefs] = useState<TwoPanePrefsByBucket>({});
   useEffect(() => {
     let live = true;
-    loadListPaneWidth().then(w => { if (live && w !== null) setListPaneWidth(w); }).catch(() => {});
+    loadTwoPanePrefs().then(p => { if (live) setTwoPanePrefs(p); }).catch(() => {});
     return () => { live = false; };
   }, []);
-  const onListPaneWidth = (w: number) => { setListPaneWidth(w); void saveListPaneWidth(w); };
-  const paneListWidth = twoPaneListWidth(paneAreaWidth, listPaneWidth);
+  const paneBucket = twoPaneOrientationBucket(width, height);
+  const activePanePref = resolveTwoPanePref(twoPanePrefs, paneBucket);
+  const expandedListWidth = twoPaneListWidth(paneAreaWidth, activePanePref.width);
+  const paneCollapsed = activePanePref.collapsed;
+  const paneListWidth = paneCollapsed ? 0 : expandedListWidth;
+  const paneNarrow = isCompactListPaneWidth(paneListWidth);
+  const onListPaneWidth = (w: number) => {
+    setTwoPanePrefs(prev => {
+      const next = w <= 0
+        ? withUpdatedTwoPanePref(prev, paneBucket, { collapsed: true })
+        : withUpdatedTwoPanePref(prev, paneBucket, { width: w, collapsed: false });
+      void saveTwoPanePrefs(next);
+      return next;
+    });
+    if (w > 0) void saveListPaneWidth(w);
+  };
+  const onToggleListPane = () => {
+    setTwoPanePrefs(prev => {
+      const cur = resolveTwoPanePref(prev, paneBucket);
+      const next = withUpdatedTwoPanePref(prev, paneBucket, { collapsed: !cur.collapsed });
+      void saveTwoPanePrefs(next);
+      return next;
+    });
+  };
   // #5428:折叠屏双栏里最后一个「列表 + 会话」画面,切到别的 tab 再点回 Agent 时还原。
   // 绑定当前账号 + Hub + 网络:换账号 / 换网络后不能还原上一个账号里的会话。
   const lastAgentPane = useRef<AgentPaneMemory<Screen> | null>(null);
@@ -1082,9 +1104,20 @@ function AppRoot() {
                 <View style={styles.twoPane} testID="android-two-pane">
                   {/* admin 2026-11-20 折叠屏：1px 分栏线在 glow 下是唯一的实色竖线（「线本身看着就是一条实色描边」）
                       → 光晕生效时降到 40% 透明，左右两栏的渐变在视觉上连起来；拖动时仍有 accent 线指示落点。 */}
-                  <View style={[styles.twoPaneList, { width: paneListWidth, paddingBottom: tabBarInset }, mobileGlowActive() && { borderRightColor: colors.border + '66' }]} testID="two-pane-list">
+                  <View
+                    style={[
+                      styles.twoPaneList,
+                      { width: paneListWidth, paddingBottom: tabBarInset },
+                      paneCollapsed && styles.twoPaneListCollapsed,
+                      mobileGlowActive() && { borderRightColor: colors.border + '66' },
+                    ]}
+                    pointerEvents={paneCollapsed ? 'none' : 'auto'}
+                    {...({ dataSet: { collapsed: paneCollapsed ? '1' : '0', narrow: paneNarrow ? '1' : '0', bucket: paneBucket } } as object)}
+                    testID="two-pane-list"
+                  >
                     <AgentsScreen
                       cfg={cfg}
+                      narrow={paneNarrow}
                       filter={screen.name === 'agents' ? screen.filter : undefined}
                       selectedAlias={twoPaneSelection.selectedAlias}
                       onOpenChat={(alias, networkId) => setScreen({ name: 'chat', alias, networkId })}
@@ -1110,6 +1143,8 @@ function AppRoot() {
                         daemonMgmt={screen.daemonMgmt}
                         onBack={() => setScreen({ name: 'agents' })}
                         hideBack
+                        listPaneCollapsed={paneCollapsed}
+                        onToggleListPane={onToggleListPane}
                         estimatedPaneWidth={paneAreaWidth - paneListWidth}
                         onOpenNodeSettings={() => setScreen(nodeInfoFromChat(screen))}
                         onOpenVoiceSettings={() => { rememberSettingsCategory('voice'); setScreen({ name: 'settings' }); }}
@@ -1125,9 +1160,9 @@ function AppRoot() {
                         onToggleMute={() => toggleMute(screen.alias)}
                       />
                     ) : screen.name === 'dm' && cfg.networkId ? (
-                      <DmChatScreen key={`dm:${screen.userId}`} cfg={cfg} networkId={cfg.networkId} peer={dmPeerOf(screen)} onBack={() => setScreen({ name: 'agents' })} onOpenTask={id => openTaskNotice(id, cfg, setScreen)} hideBack />
+                      <DmChatScreen key={`dm:${screen.userId}`} cfg={cfg} networkId={cfg.networkId} peer={dmPeerOf(screen)} onBack={() => setScreen({ name: 'agents' })} onOpenTask={id => openTaskNotice(id, cfg, setScreen)} hideBack listPaneCollapsed={paneCollapsed} onToggleListPane={onToggleListPane} />
                     ) : screen.name === 'group' && cfg.networkId ? (
-                      <DmChatScreen key={`group:${screen.alias}`} cfg={cfg} networkId={cfg.networkId} group={groupRefOf(screen)} onBack={() => setScreen({ name: 'agents' })} onOpenSenderDm={p => setScreen(dmScreenFor(p))} hideBack />
+                      <DmChatScreen key={`group:${screen.alias}`} cfg={cfg} networkId={cfg.networkId} group={groupRefOf(screen)} onBack={() => setScreen({ name: 'agents' })} onOpenSenderDm={p => setScreen(dmScreenFor(p))} hideBack listPaneCollapsed={paneCollapsed} onToggleListPane={onToggleListPane} />
                     ) : screen.name === 'nodeInfo' ? (
                       <NodeDetailScreen key={`nodeInfo:${screen.alias}`} cfg={cfg} alias={screen.alias} onBack={() => setScreen(chatBackFromNodeInfo(screen))} readOnly layoutWidth={paneAreaWidth - paneListWidth} touch onOpenScheduled={open => setScreen({ name: 'scheduled', open, back: screen })} />
                     ) : screen.name === 'nodeDetail' ? (
@@ -1137,11 +1172,16 @@ function AppRoot() {
                         <Ionicons name="chatbubbles-outline" size={52} color={colors.textMuted} />
                         <Text style={styles.twoPaneEmptyTitle}>{t('chat.empty')}</Text>
                         <Text style={styles.twoPaneEmptyHint}>{ROW_MENU_EMPTY_HINT}</Text>
+                        {paneCollapsed ? (
+                          <Pressable testID="two-pane-expand-empty" accessibilityRole="button" accessibilityLabel="展开列表栏" onPress={onToggleListPane} style={({ pressed }) => [styles.twoPaneExpandBtn, pressed && { opacity: 0.7 }]}>
+                            <Text style={styles.twoPaneExpandBtnText}>展开列表</Text>
+                          </Pressable>
+                        ) : null}
                       </View>
                     )}
                   </View>
                   {/* Last child so it stacks above both panes; absolutely positioned over the border. */}
-                  <TwoPaneDivider width={paneListWidth} areaWidth={paneAreaWidth} onWidth={onListPaneWidth} />
+                  <TwoPaneDivider width={paneListWidth} restoreWidth={expandedListWidth} areaWidth={paneAreaWidth} onWidth={onListPaneWidth} onToggleCollapse={onToggleListPane} />
                 </View>
               ) : screen.name === 'chat' ? (
                 <ChatScreen

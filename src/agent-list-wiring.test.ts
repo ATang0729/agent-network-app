@@ -14,32 +14,64 @@ const divider = read('./TwoPaneDivider.tsx');
 const prefs = read('./agent-list-prefs.ts');
 const badge = read('./AgentUnreadBadge.tsx');
 
-// ── App: two-pane width = dragged preference, persisted, divider mounted ──
+// ── App: two-pane width & collapse = orientation-scoped preference, persisted, divider mounted ──
 const twoStart = app.indexOf('<View style={styles.twoPane} testID="android-two-pane">');
 const twoEndRel = app.slice(twoStart).search(/\n *\) : screen\.name === 'chat' \? \(/);
 const two = twoEndRel < 0 ? '' : app.slice(twoStart, twoStart + twoEndRel);
 ck('two-pane block located', twoStart > 0 && two.includes('<AgentsScreen'));
-ck('list width = twoPaneListWidth(area, saved preference)', app.includes('const paneListWidth = twoPaneListWidth(paneAreaWidth, listPaneWidth);'));
-ck('preference starts at the fixed default', app.includes('useState(LIST_PANE_DEFAULT_WIDTH)'));
-ck('saved width is loaded on mount', /loadListPaneWidth\(\)\.then\(w => \{ if \(live && w !== null\) setListPaneWidth\(w\); \}\)/.test(app));
-ck('a committed drag updates state and persists', app.includes('const onListPaneWidth = (w: number) => { setListPaneWidth(w); void saveListPaneWidth(w); };'));
-ck('divider mounted inside the two-pane with the same width / area', two.includes('<TwoPaneDivider width={paneListWidth} areaWidth={paneAreaWidth} onWidth={onListPaneWidth} />'));
+ck('list width resolves orientation-scoped preference (width + collapsed)',
+  app.includes('const paneBucket = twoPaneOrientationBucket(width, height);')
+  && app.includes('const activePanePref = resolveTwoPanePref(twoPanePrefs, paneBucket);')
+  && app.includes('const expandedListWidth = twoPaneListWidth(paneAreaWidth, activePanePref.width);')
+  && app.includes('const paneListWidth = paneCollapsed ? 0 : expandedListWidth;'));
+ck('two-pane prefs start empty and load on mount (with legacy fallback inside loadTwoPanePrefs)',
+  app.includes('useState<TwoPanePrefsByBucket>({})')
+  && /loadTwoPanePrefs\(\)\.then\(p => \{ if \(live\) setTwoPanePrefs\(p\); \}\)/.test(app));
+ck('committed drag & toggle update orientation bucket and persist',
+  app.includes('void saveTwoPanePrefs(next);')
+  && app.includes('const onToggleListPane = () => {')
+  && app.includes('if (w > 0) void saveListPaneWidth(w);'));
+ck('divider mounted inside the two-pane with width, restoreWidth, areaWidth, onWidth, onToggleCollapse',
+  two.includes('<TwoPaneDivider width={paneListWidth} restoreWidth={expandedListWidth} areaWidth={paneAreaWidth} onWidth={onListPaneWidth} onToggleCollapse={onToggleListPane} />'));
+ck('empty detail pane offers expand button when list is collapsed', two.includes('testID="two-pane-expand-empty"') && two.includes('onPress={onToggleListPane}'));
 ck('divider is the last child (stacks above both panes)', two.lastIndexOf('<TwoPaneDivider') > two.lastIndexOf('testID="two-pane-detail"'));
 ck('divider only in the two-pane (not phone / desktop)', (app.match(/<TwoPaneDivider/g) ?? []).length === 1);
 
 // ── divider component ──
 ck('PanResponder created once (empty deps) from the tested handlers', /useMemo\(\(\) => PanResponder\.create\(dividerDragHandlers\(\{[\s\S]*?\}\)\), \[\]\)/.test(divider));
-ck('values reach the handlers through refs, not closures', divider.includes('getWidth: () => widthRef.current') && divider.includes('getArea: () => areaRef.current') && divider.includes('commit: w => onWidthRef.current(w)'));
-ck('strip is DIVIDER_HIT_WIDTH wide, absolutely positioned at dividerHitLeft', /width: DIVIDER_HIT_WIDTH/.test(divider) && divider.includes('{ left: dividerHitLeft(shown) }') && /position: 'absolute'/.test(divider));
-ck('grip rendered, accent while dragging', divider.includes('testID="two-pane-divider-grip"') && /dragging \? \{[^}]*backgroundColor: colors\.accent/.test(divider));
-ck('web: col-resize cursor + touchAction none', divider.includes("cursor: 'col-resize'") && divider.includes("touchAction: 'none'"));
-ck('adjustable for TalkBack (increment / decrement)', divider.includes('accessibilityRole="adjustable"') && divider.includes('dividerStep(width, areaWidth, a)'));
+ck('values reach the handlers through refs, not closures',
+  divider.includes('getWidth: () => widthRef.current')
+  && divider.includes('getRestoreWidth: () => restoreRef.current')
+  && divider.includes('getArea: () => areaRef.current')
+  && divider.includes('onWidthRef.current(w)'));
+ck('strip uses DIVIDER_HIT_WIDTH / DIVIDER_EDGE_HIT_WIDTH, absolutely positioned at dividerHitLeft',
+  /width: DIVIDER_HIT_WIDTH/.test(divider)
+  && divider.includes('{ width: hitWidth, left: dividerHitLeft(shown) }')
+  && /position: 'absolute'/.test(divider));
+ck('grip rendered as tap-to-toggle button, highlighted while dragging, with snap-collapse & expand hints',
+  divider.includes('testID="two-pane-divider-grip"')
+  && divider.includes('testID="two-pane-divider-toggle"')
+  && divider.includes('testID="two-pane-collapse-hint"')
+  && divider.includes('testID="two-pane-expand-hint"')
+  && /backgroundColor: accentColor/.test(divider));
+ck('web: col-resize cursor + touchAction pan-y (lets vertical scrolling pass through)',
+  divider.includes("cursor: 'col-resize'") && divider.includes("touchAction: 'pan-y'"));
+ck('adjustable for TalkBack (increment / decrement / activate)',
+  divider.includes('accessibilityRole="adjustable"')
+  && divider.includes('dividerStep(width, areaWidth, a)')
+  && divider.includes("a === 'activate'"));
 ck('divider module-level styles hold no theme colours (would freeze on theme switch)', divider.includes('const s = {') && !/colors\./.test(divider.slice(divider.indexOf('const s = {'))));
 
 // ── prefs: per device, web localStorage / native file ──
-ck('prefs keys', prefs.includes("'agent_list_pane_width_v1'") && prefs.includes("'agent_list_collapsed_v1'"));
+ck('prefs keys (legacy width + v2 orientation-scoped prefs + collapsed groups)',
+  prefs.includes("'agent_list_pane_width_v1'")
+  && prefs.includes("'agent_list_two_pane_prefs_v2'")
+  && prefs.includes("'agent_list_collapsed_v1'"));
 ck('prefs: localStorage on web, documentDirectory file on native', prefs.includes('localStorage') && prefs.includes('agent_list_prefs_v1.json') && prefs.includes('documentDirectory'));
-ck('prefs parse through the tested parsers', prefs.includes('parseStoredListWidth(await readKey(LIST_WIDTH_KEY))') && prefs.includes('parseCollapsed(await readKey(COLLAPSED_KEY))'));
+ck('prefs parse through the tested parsers',
+  prefs.includes('parseStoredListWidth(await readKey(LIST_WIDTH_KEY))')
+  && prefs.includes('parseStoredTwoPanePrefs(raw, legacy)')
+  && prefs.includes('parseCollapsed(await readKey(COLLAPSED_KEY))'));
 
 // ── AgentsScreen: phone / two-pane rows ──
 const phoneRow = agents.slice(agents.indexOf('const renderPhoneRow = (item: Session) => {'), agents.indexOf('  return (\n    <View style={{ flex: 1'));
@@ -60,7 +92,10 @@ ck('the screen never derives a row time from updated_at', !/updated_at/.test(age
 ck('sort-by-activity is wired through the flag (one-line switch), not hard-coded', agents.includes('sortByActivity: SORT_BY_ACTIVITY,') && agents.includes('activityAt: alias => activityByAlias.get(alias) ?? 0,'));
 ck('sort-by-activity flag is ON (owner 2026-09-26)', /export const SORT_BY_ACTIVITY = true;/.test(read('./agents-list.ts')));
 ck('no 「在线」 status word in the phone row', !phoneRow.includes('agentStatusLabel') && !phoneRow.includes("'在线'"));
-ck('avatar sized by agentRowGeometry (44 dp at 标准, 28 at 更紧凑) + dot coloured by the model', phoneRow.includes('size={rowGeom().avatar} fixedSize') && phoneRow.includes('colors[model.status.dot]'));
+ck('avatar sized by agentRowGeometry (capped in narrow compact mode) + dot coloured by the model',
+  agents.includes('const rowAvatarSize = isNarrow ? narrowAvatarSize : rowGeom().avatar;')
+  && phoneRow.includes('size={rowAvatarSize} fixedSize')
+  && phoneRow.includes('colors[model.status.dot]'));
 ck('label only when the model gives one, in its tone', phoneRow.includes('model.status.label && model.status.labelTone ?') && phoneRow.includes('colors[model.status.labelTone]'));
 ck('time + inline unread badge on the right', phoneRow.includes('{model.time}') && phoneRow.includes('const badge = rowBadge(item.alias);') && phoneRow.includes('<AgentUnreadBadge inline badge={badge}'));
 ck('pinned indicator kept', phoneRow.includes('pinned ? <Ionicons name="pin"'));

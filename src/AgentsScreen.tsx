@@ -128,6 +128,7 @@ export default function AgentsScreen({
   onOpenGroup,
   selectedGroup,
   compact = false,
+  narrow = false,
   selectedAlias,
   pinnedAliases = [],
   onTogglePin,
@@ -155,6 +156,8 @@ export default function AgentsScreen({
   /** 当前打开的群(group_id),行高亮。 */
   selectedGroup?: string;
   compact?: boolean;
+  /** Android / tablet two-pane narrow mode (<= 210 dp, down to 180 dp): avatar + alias only, hides search & previews. */
+  narrow?: boolean;
   selectedAlias?: string;
   pinnedAliases?: string[];
   onTogglePin?: (alias: string) => void;
@@ -170,6 +173,9 @@ export default function AgentsScreen({
   filter?: AgentListFilter | null;
 }) {
   const { t } = useTranslation();
+  const isNarrow = !compact && narrow;
+  const narrowAvatarSize = Math.min(rowGeom().avatar, ds(34));
+  const rowAvatarSize = isNarrow ? narrowAvatarSize : rowGeom().avatar;
   const glass = useGlassChrome();
   // #632 草稿(微信同款):有没发出去的字的会话,行上用红色「[草稿]」+ 开头几个字代替最后一条消息预览。
   // 正开着的那个会话不画(双栏里一边打字一边看自己的草稿行跳没有意义)。
@@ -914,10 +920,10 @@ export default function AgentsScreen({
         accessibilityState={{ selected }}
         accessibilityLabel={t('people.a11y', { name: p.name }) + presenceA11y}
         onPress={() => onOpenPerson?.(p)}
-        style={({ pressed }) => [rowStyles.row, { backgroundColor: selected ? colors.rowActive : pressed ? colors.rowHover : colors.bg }]}
+        style={({ pressed }) => [rowStyles.row, isNarrow && rowStyles.rowNarrow, { backgroundColor: selected ? colors.rowActive : pressed ? colors.rowHover : colors.bg }]}
       >
-        <View style={rowStyles.avatar}>
-          <HumanAvatar hubUrl={cfg.serverUrl} token={cfg.token} person={p} size={rowGeom().avatar} fixedSize />
+        <View style={[rowStyles.avatar, isNarrow && { width: narrowAvatarSize, height: narrowAvatarSize }]}>
+          <HumanAvatar hubUrl={cfg.serverUrl} token={cfg.token} person={p} size={rowAvatarSize} fixedSize />
           {presence ? (
             <View
               testID={`person-dot-${p.username}`}
@@ -927,9 +933,10 @@ export default function AgentsScreen({
         </View>
         <View style={rowStyles.body}>
           <View style={rowStyles.line}>
-            <Text dense selectable={false} numberOfLines={1} ellipsizeMode="tail" style={[rowStyles.name, { color: colors.text }]} ref={fullTextTitleRef(p.name) as any}>{p.name}</Text>
+            <Text dense selectable={false} numberOfLines={1} ellipsizeMode="tail" style={[rowStyles.name, isNarrow && rowStyles.nameNarrow, { color: colors.text }]} ref={fullTextTitleRef(p.name) as any}>{p.name}</Text>
+            {isNarrow ? <AgentUnreadBadge inline badge={badge} testID={`person-unread-${p.username}`} /> : null}
           </View>
-          {subtitle || badge || rowDraft ? <View style={rowStyles.line}>
+          {!isNarrow && (subtitle || badge || rowDraft) ? <View style={rowStyles.line}>
             {rowDraft
               ? draftLine(rowDraft, [rowStyles.preview, { color: colors.textMuted }], `draft-preview-person-${p.username}`)
               : <Text dense selectable={false} testID={`person-subtitle-${p.username}`} numberOfLines={1} style={[rowStyles.preview, { color: colors.textMuted }]}>{subtitle}</Text>}
@@ -986,22 +993,22 @@ export default function AgentsScreen({
         accessibilityState={{ selected }}
         accessibilityLabel={t('group.a11y', { name: g.name })}
         onPress={open}
-        style={({ pressed }) => [rowStyles.row, { backgroundColor: selected ? colors.rowActive : pressed ? colors.rowHover : colors.bg }]}
+        style={({ pressed }) => [rowStyles.row, isNarrow && rowStyles.rowNarrow, { backgroundColor: selected ? colors.rowActive : pressed ? colors.rowHover : colors.bg }]}
       >
-        <View style={rowStyles.avatar}>
-          <GroupAvatar size={rowGeom().avatar} fixedSize />
+        <View style={[rowStyles.avatar, isNarrow && { width: narrowAvatarSize, height: narrowAvatarSize }]}>
+          <GroupAvatar size={rowAvatarSize} fixedSize />
         </View>
         <View style={rowStyles.body}>
           <View style={rowStyles.line}>
-            <Text dense selectable={false} numberOfLines={1} ellipsizeMode="tail" style={[rowStyles.name, { color: colors.text }]} testID={`group-name-${g.group_id}`} ref={fullTextTitleRef(g.name) as any}>{g.name}</Text>
-            {g.preview && timeText ? <Text dense selectable={false} numberOfLines={1} style={[rowStyles.time, { color: colors.textMuted }]} testID={`group-time-${g.group_id}`}>{timeText}</Text> : null}
+            <Text dense selectable={false} numberOfLines={1} ellipsizeMode="tail" style={[rowStyles.name, isNarrow && rowStyles.nameNarrow, { color: colors.text }]} testID={`group-name-${g.group_id}`} ref={fullTextTitleRef(g.name) as any}>{g.name}</Text>
+            {isNarrow ? <AgentUnreadBadge inline badge={badge} testID={`group-unread-${g.group_id}`} /> : g.preview && timeText ? <Text dense selectable={false} numberOfLines={1} style={[rowStyles.time, { color: colors.textMuted }]} testID={`group-time-${g.group_id}`}>{timeText}</Text> : null}
           </View>
-          <View style={rowStyles.line}>
+          {!isNarrow ? <View style={rowStyles.line}>
             {rowDraft
               ? draftLine(rowDraft, [rowStyles.preview, { color: colors.textMuted }], `draft-preview-group-${g.group_id}`)
               : <Text dense selectable={false} testID={`group-subtitle-${g.group_id}`} numberOfLines={1} style={[rowStyles.preview, { color: colors.textMuted }]}>{subtitle}</Text>}
             <AgentUnreadBadge inline badge={badge} testID={`group-unread-${g.group_id}`} />
-          </View>
+          </View> : null}
         </View>
       </Pressable>
     );
@@ -1020,6 +1027,7 @@ export default function AgentsScreen({
     const rowBg = selected ? colors.rowActive : mobileGlowActive() ? 'transparent' : colors.bg;
     const badge = rowBadge(item.alias);
     const hasDetail = hasAgentDetailLine(model.status.label, model.preview, rowDraft);
+    const showDetail = !isNarrow && hasDetail;
     const unread = <AgentUnreadBadge inline badge={badge} testID={`unread-badge-${item.alias}`} />;
     return (
       <Pressable
@@ -1030,6 +1038,7 @@ export default function AgentsScreen({
         accessibilityHint={rowMenu ? (pointer ? '右键打开会话菜单' : '长按打开会话菜单') : undefined}
         style={({ pressed }) => [
           rowStyles.row,
+          isNarrow && rowStyles.rowNarrow,
           // 菜单开着时,被按住的那一行保持按下态的底色(微信同款:看得出菜单是对哪一行的)。
           { backgroundColor: selected ? colors.rowActive : pressed || menuFor?.alias === item.alias ? colors.rowHover : mobileGlowActive() ? 'transparent' : colors.bg },
         ]}
@@ -1037,10 +1046,10 @@ export default function AgentsScreen({
         onLongPress={pointer ? undefined : rowMenu ? e => openRowMenu(item.alias, e.nativeEvent.pageX, e.nativeEvent.pageY) : () => onOpenNodeDetail(item.alias)}
         delayLongPress={400}
       >
-        <View style={rowStyles.avatar}>
+        <View style={[rowStyles.avatar, isNarrow && { width: narrowAvatarSize, height: narrowAvatarSize }]}>
           <View style={!model.status.online ? rowStyles.avatarOffline : null}>
-            <AvatarStatusRing status={item.status} size={rowGeom().avatar} testID={`agent-ring-${item.alias}`}>
-              <AliasAvatar alias={item.alias} size={rowGeom().avatar} fixedSize />
+            <AvatarStatusRing status={item.status} size={rowAvatarSize} testID={`agent-ring-${item.alias}`}>
+              <AliasAvatar alias={item.alias} size={rowAvatarSize} fixedSize />
             </AvatarStatusRing>
           </View>
           <View
@@ -1050,27 +1059,27 @@ export default function AgentsScreen({
         </View>
         <View style={rowStyles.body}>
           <View style={rowStyles.line}>
-            <Text dense selectable={false} numberOfLines={1} style={[rowStyles.name, { color: model.status.online ? colors.text : colors.textSecondary }]}>
+            <Text dense selectable={false} numberOfLines={1} style={[rowStyles.name, isNarrow && rowStyles.nameNarrow, { color: model.status.online ? colors.text : colors.textSecondary }]} ellipsizeMode="tail">
               {item.alias}
             </Text>
             {pinned ? <Ionicons name="pin" size={12} color={colors.textMuted} accessibilityLabel="已置顶" style={rowStyles.pin} /> : null}
-            {mutedAliases.includes(item.alias) ? <Ionicons name="notifications-off-outline" size={12} color={colors.textMuted} accessibilityLabel="消息免打扰" style={rowStyles.pin} testID={`agent-muted-${item.alias}`} /> : null}
+            {!isNarrow && mutedAliases.includes(item.alias) ? <Ionicons name="notifications-off-outline" size={12} color={colors.textMuted} accessibilityLabel="消息免打扰" style={rowStyles.pin} testID={`agent-muted-${item.alias}`} /> : null}
             {/* #460 降级徽标(Hub 会拒收新任务);不知道时不画。 */}
-            <DegradedBadge info={nodeDegraded(item)} testID={`agent-degraded-${item.alias}`} />
-            {machineLineFor(item) ? (
+            {!isNarrow ? <DegradedBadge info={nodeDegraded(item)} testID={`agent-degraded-${item.alias}`} /> : null}
+            {!isNarrow && machineLineFor(item) ? (
               <Text dense selectable={false} numberOfLines={1} style={[rowStyles.machine, { color: colors.textMuted }]} testID={`agent-machine-${item.alias}`}>
                 {machineLineFor(item)}
               </Text>
             ) : null}
-            {rowDesc ? (
+            {!isNarrow && rowDesc ? (
               <Text dense selectable={false} numberOfLines={1} ellipsizeMode="tail" style={[rowStyles.desc, { color: colors.textMuted }]} testID={`agent-desc-${item.alias}`}>
                 {rowDesc}
               </Text>
             ) : null}
-            <Text dense selectable={false} numberOfLines={1} style={[rowStyles.time, { color: colors.textMuted }]}>{model.time}</Text>
-            {hasDetail ? null : unread}
+            {!isNarrow ? <Text dense selectable={false} numberOfLines={1} style={[rowStyles.time, { color: colors.textMuted }]}>{model.time}</Text> : null}
+            {showDetail ? null : unread}
           </View>
-          {hasDetail ? <View style={rowStyles.line}>
+          {showDetail ? <View style={rowStyles.line}>
             {model.status.label && model.status.labelTone ? (
               <Text dense selectable={false} style={[rowStyles.label, { color: colors[model.status.labelTone] }]}>{model.status.label}</Text>
             ) : null}
@@ -1088,7 +1097,7 @@ export default function AgentsScreen({
   // 桌面整窗渐变（glass-chrome.tsx）：列表各条底色让出来，光才连得上；手机 / 非桌面仍是实底。
   const listChromeBg = glass || mobileGlowActive() ? 'transparent' : compact ? colors.listBg : colors.bg;
   return (
-    <View style={{ flex: 1, backgroundColor: listChromeBg }}>
+    <View style={{ flex: 1, backgroundColor: listChromeBg }} {...({ dataSet: { narrow: isNarrow ? '1' : '0' } } as any)}>
       {/* Everything above the list (head + filter bar): its height is where the first group header starts. */}
       <View onLayout={alignFirstRow ? e => { listYRef.current = e.nativeEvent.layout.y + e.nativeEvent.layout.height; publishFirstRowTop(); } : undefined}>
       {compact ? (
@@ -1109,10 +1118,12 @@ export default function AgentsScreen({
         ) : null}
       </View>
       ) : (
-        <View testID="agents-list-head" style={[rowStyles.head, { backgroundColor: listChromeBg }]}>
+        <View testID="agents-list-head" style={[rowStyles.head, isNarrow && rowStyles.headNarrow, { backgroundColor: listChromeBg }]}>
           <View style={rowStyles.headRow}>
-            {/* 与紧凑布局保持一致：一旦有查询词就必须显示搜索框，否则清不掉筛选 */}
-            {sessions.length > 10 || query ? (
+            {/* 与紧凑布局保持一致：一旦有查询词就必须显示搜索框，否则清不掉筛选；窄态(<=210dp)无查询词时自动隐藏搜索框与分组胶囊 */}
+            {isNarrow && !query ? (
+              <Text style={[styles.listHeader, { flex: 1 }]} numberOfLines={1}>{`${sessions.length} 个`}</Text>
+            ) : sessions.length > 10 || query ? (
               <View style={[rowStyles.searchBox, { backgroundColor: colors.subtleFill }]}>
                 <Ionicons name="search" size={16} color={colors.textMuted} />
                 <TextInput
@@ -1134,13 +1145,13 @@ export default function AgentsScreen({
             ) : (
               <Text style={[styles.listHeader, { flex: 1 }]}>{`${sessions.length} 个 agent${headerViewSuffix(viewGroupBy)}`}</Text>
             )}
-            {/* 分组视图切换(0.477):一眼看出现在按什么分区,点一下换另一种;选择按设备记住。 */}
-            <ToggleGroupBy groupBy={viewGroupBy} open={groupMenuOpen} onToggle={() => setGroupMenuOpen(v => !v)} prefixFallback={viewGroupBy === 'department' && !deptTreeView} />
+            {/* 分组视图切换(0.477):窄态自动隐藏以给头像与名称留空间。 */}
+            {!isNarrow ? <ToggleGroupBy groupBy={viewGroupBy} open={groupMenuOpen} onToggle={() => setGroupMenuOpen(v => !v)} prefixFallback={viewGroupBy === 'department' && !deptTreeView} /> : null}
             <Pressable onPress={onOpenPicker} hitSlop={10} accessibilityLabel="新建节点" style={({ pressed }) => [styles.addBtn, pressed && { opacity: 0.6 }]}>
-              <Ionicons name="add" size={24} color={colors.accent} />
+              <Ionicons name="add" size={isNarrow ? 22 : 24} color={colors.accent} />
             </Pressable>
           </View>
-          {groupMenuOpen ? <GroupByOptions groupBy={viewGroupBy} onPress={selectGroupBy} onClose={() => setGroupMenuOpen(false)} /> : null}
+          {!isNarrow && groupMenuOpen ? <GroupByOptions groupBy={viewGroupBy} onPress={selectGroupBy} onClose={() => setGroupMenuOpen(false)} /> : null}
           {q ? <Text style={[styles.listHeader, rowStyles.searchCount]} testID="agents-search-count">{searchCountLabel(q, shownCount, sessions.length, registeredRows.length)}</Text> : null}
         </View>
       )}
@@ -1151,7 +1162,7 @@ export default function AgentsScreen({
           {groupNote}
         </Text>
       ) : null}
-      {showTabs ? (
+      {showTabs && !isNarrow ? (
         // 飞书 / 微信的位置:搜索框下面、列表上面,左缘对齐行的头像(手机 = 行的 padX;桌面侧栏 = 列表内边距 + 行内边距)。
         <View testID="conversation-tabs-bar" style={[rowStyles.tabsBar, compact ? rowStyles.tabsBarCompact : null, { backgroundColor: listChromeBg }]}>
           <View testID="conversation-tabs" accessibilityRole="tablist" accessibilityLabel={t('chat.tabsLabel')} style={[rowStyles.tabsTrack, { backgroundColor: colors.subtleFill }]}>
@@ -1181,6 +1192,20 @@ export default function AgentsScreen({
               );
             })}
           </View>
+        </View>
+      ) : showTabs && isNarrow && tab !== 'all' ? (
+        <View testID="conversation-tabs-narrow-bar" style={[rowStyles.narrowTabBar, { backgroundColor: listChromeBg }]}>
+          <Pressable
+            testID="conversation-tabs-narrow-reset"
+            accessibilityRole="button"
+            accessibilityLabel={t('chat.showAll')}
+            onPress={() => setTab('all')}
+            style={[rowStyles.narrowTabChip, { backgroundColor: colors.railActiveBg }]}
+          >
+            <Text dense selectable={false} numberOfLines={1} style={[rowStyles.tabText, { color: colors.accent }]}>
+              {tab === 'working' ? t('chat.tabWorking') : t('chat.tabUnread')} ×
+            </Text>
+          </Pressable>
         </View>
       ) : null}
       {filtering ? (
@@ -1239,10 +1264,10 @@ export default function AgentsScreen({
           accessibilityState={section.collapsible ? { expanded: !section.collapsed } : undefined}
           // admin 2026-10-26「军团里面能分组吗…有明显的划分区，有点小发光，就是要震撼」:
           // 每个团之间一条发丝分隔线(第一组不画),标题前缀一条 brand 色的微光竖条。
-          style={[rowStyles.group, compact ? rowStyles.groupCompact : null, { backgroundColor: listChromeBg },
+          style={[rowStyles.group, compact ? rowStyles.groupCompact : isNarrow ? rowStyles.groupNarrow : null, { backgroundColor: listChromeBg },
             // 子部门不画分隔线(和父部门是一块),只缩进;顶层部门之间才分隔。
             section !== shownSections[0] && layout.depth === 0 ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border } : null,
-            layout.depth ? { paddingLeft: ds(AGENT_ROW_PAD_X) + layout.depth * DEPT_INDENT, paddingTop: 4 } : null]}
+            layout.depth ? { paddingLeft: (isNarrow ? ds(10) : ds(AGENT_ROW_PAD_X)) + layout.depth * (isNarrow ? 8 : DEPT_INDENT), paddingTop: 4 } : null]}
         >
           {/* 整组都离线时竖条不发亮、标题转灰:一眼看出这一团现在没人(不是没数据)。 */}
           {layout.depth ? (
@@ -1292,7 +1317,7 @@ export default function AgentsScreen({
         );
       }}
       ItemSeparatorComponent={compact ? undefined : () => (
-        <View style={[rowStyles.separator, { backgroundColor: colors.border }]} />
+        <View style={[rowStyles.separator, isNarrow && { marginLeft: ds(10) + narrowAvatarSize + ds(8) }, { backgroundColor: colors.border }]} />
       )}
       // Perf (render time): the real fleet is 150+ agents. Without these the
       // default virtualization renders/retains far more rows than fit on
@@ -1364,9 +1389,11 @@ export default function AgentsScreen({
         // 一眼看出这些人属于上面那个子部门(以前和顶层 agent 左边对齐,看不出归属)。
         const depth = deptTreeView ? deptHeaderLayout(section.title, shownTitleSet).depth : 0;
         if (!depth) return row;
+        const indentStep = isNarrow ? 8 : DEPT_INDENT;
+        const guideLeft = isNarrow ? ds(10) + (depth - 1) * indentStep + 4 : deptGuideLeft(depth);
         return (
-          <View testID={`agent-row-indent-${item.alias}`} style={{ paddingLeft: depth * DEPT_INDENT }}>
-            <View pointerEvents="none" style={{ position: 'absolute', left: deptGuideLeft(depth), top: 0, bottom: 0, width: StyleSheet.hairlineWidth * 2, backgroundColor: colors.border }} />
+          <View testID={`agent-row-indent-${item.alias}`} style={{ paddingLeft: depth * indentStep }}>
+            <View pointerEvents="none" style={{ position: 'absolute', left: guideLeft, top: 0, bottom: 0, width: StyleSheet.hairlineWidth * 2, backgroundColor: colors.border }} />
             {row}
           </View>
         );
@@ -1575,7 +1602,10 @@ const makeRowStyles = () => ({
   // #5501 —— 节点职责/签名摘要：只吃名字与时间之间的剩余空白，不挤名字、不挤时间戳。
   desc: { flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0, ...listText('meta') },
   head: { paddingHorizontal: ds(AGENT_ROW_PAD_X), paddingTop: spacing.sm, paddingBottom: spacing.xs },
+  headNarrow: { paddingHorizontal: ds(10), paddingTop: spacing.xs, paddingBottom: spacing.xs },
   headRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, minHeight: ds(36) },
+  narrowTabBar: { flexDirection: 'row', paddingHorizontal: ds(10), paddingBottom: spacing.xs },
+  narrowTabChip: { minHeight: ds(24), borderRadius: radius.pill, paddingHorizontal: ds(10), alignItems: 'center', justifyContent: 'center' },
   searchBox: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: ds(6), minHeight: ds(36), borderRadius: radius.control, paddingHorizontal: ds(10) },
   searchInput: { flex: 1, minWidth: 0, fontSize: type.body, paddingVertical: 0, height: Math.max(ds(36), fs(type.body) + 14) },
   searchCount: { marginTop: spacing.xs },
@@ -1595,6 +1625,7 @@ const makeRowStyles = () => ({
   tabTextOn: { fontWeight: weight.strong },
   group: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: rowGeom().padX, paddingTop: rowGeom().groupPadTop, paddingBottom: rowGeom().groupPadBottom },
   groupCompact: { paddingHorizontal: spacing.md, paddingTop: spacing.sm },
+  groupNarrow: { paddingHorizontal: ds(10), paddingTop: spacing.xs, paddingBottom: 2 },
   groupTitle: { flexShrink: 1, ...listText('meta'), fontWeight: weight.medium, letterSpacing: 0.4 },
   groupCount: { ...listText('count'), marginLeft: 2 },
   row: {
@@ -1608,6 +1639,12 @@ const makeRowStyles = () => ({
     ...(uiScale().listDense ? { height: denserRowPitch(uiScale().denseFontMultiplier) } : { minHeight: rowGeom().height }),
     paddingHorizontal: rowGeom().padX,
     paddingVertical: rowGeom().padY,
+  },
+  rowNarrow: {
+    paddingHorizontal: ds(10),
+    paddingVertical: ds(7),
+    gap: ds(8),
+    ...(uiScale().listDense ? {} : { minHeight: ds(50) }),
   },
   // AliasAvatar gets the same resolved size with fixedSize, so the dot sits on the avatar's corner.
   avatar: { width: rowGeom().avatar, height: rowGeom().avatar },
@@ -1625,6 +1662,7 @@ const makeRowStyles = () => ({
   line: { flexDirection: 'row', alignItems: 'center', gap: ds(6), minHeight: rowGeom().lineMin },
   // listText(): 16 / 14 / 12 at 紧凑·标准·宽松; 14 / 12 / 10 at 更紧凑 (time + group = the rail label).
   name: { flexShrink: 1, ...listText('name'), fontWeight: weight.medium },
+  nameNarrow: { flex: 1, minWidth: 0, fontSize: 13 },
   pin: { marginLeft: -2 },
   // #683: the time never shrinks — the name (flexShrink 1) is the part that gives way. RN-web Text is a CSS flex item
   // with flex-shrink 1 unless told otherwise, so this has to be explicit for the desktop shell too.

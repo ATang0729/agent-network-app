@@ -66,6 +66,7 @@ import { SettingsGroup, SettingsRow } from './settings-kit';
 import { canOpenDaemonSettingsWindow, openDaemonSettingsWindow } from './daemon-settings-window';
 import CloneNodeDialog, { CloneNodeButton } from './CloneNodeDialog';
 import { cloneNoticeMessage } from './node-clone';
+import ListPaneToggleButton from './ListPaneToggleButton';
 import './i18n-node-clone';
 
 const CONFIRM_TITLE: Record<NodeActionId, string> = {
@@ -105,6 +106,8 @@ export default function DaemonManagementScreen({
   alias,
   desktop = false,
   hideBack = false,
+  listPaneCollapsed = false,
+  onToggleListPane,
   initialSection = 'overview',
   onBack,
   onOpenLogs,
@@ -116,6 +119,8 @@ export default function DaemonManagementScreen({
   alias: string;
   desktop?: boolean;
   hideBack?: boolean;
+  listPaneCollapsed?: boolean;
+  onToggleListPane?: () => void;
   initialSection?: DaemonSection;
   onBack: () => void;
   onOpenLogs?: () => void;
@@ -236,6 +241,13 @@ export default function DaemonManagementScreen({
         >
           <Ionicons name="chevron-back" size={20} color={colors.text} />
         </Pressable>
+      ) : null}
+      {!desktop && onToggleListPane ? (
+        <ListPaneToggleButton
+          testID="daemon-toggle-list-pane"
+          collapsed={listPaneCollapsed}
+          onPress={onToggleListPane}
+        />
       ) : null}
       <View style={{ flex: 1, minWidth: 0 }}>
         <Text style={{ color: colors.text, fontSize: type.title, fontWeight: weight.strong }} numberOfLines={1}>{alias}</Text>

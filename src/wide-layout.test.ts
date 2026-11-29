@@ -2,7 +2,10 @@ import { readFileSync } from 'node:fs';
 import {
   ANDROID_TWO_PANE_MIN_WIDTH, IPAD_TWO_PANE_MIN_WIDTH, TAURI_DESKTOP_MIN_WIDTH, chooseAppLayout, isAndroidLike, isHarmonyLike, isIPadLike,
   paneSelectionFor, screenForPaneSelection, splitsInTwoPane, twoPaneListWidth,
-  CHAT_PANE_MIN_WIDTH, LIST_PANE_DEFAULT_WIDTH, LIST_PANE_MAX_WIDTH, LIST_PANE_MIN_WIDTH, listWidthFromDrag, parseStoredListWidth,
+  CHAT_PANE_MIN_WIDTH, LIST_PANE_COLLAPSE_THRESHOLD, LIST_PANE_COMPACT_MAX_WIDTH, LIST_PANE_DEFAULT_WIDTH,
+  LIST_PANE_EDGE_EXPAND_THRESHOLD, LIST_PANE_MAX_WIDTH, LIST_PANE_MIN_WIDTH,
+  dragTwoPaneOutcome, isCompactListPaneWidth, listWidthFromDrag, parseStoredListWidth,
+  parseStoredTwoPanePrefs, resolveTwoPanePref, twoPaneOrientationBucket, withUpdatedTwoPanePref,
 } from './wide-layout';
 
 let p = 0, t = 0;
@@ -94,26 +97,79 @@ for (const w of [320, 390, 700, 900, 1366]) {
 }
 
 // ── list pane width ──
-// 0.2.106: a fixed default (320) the user drags within 260–420, not 38% of the area.
-// Areas are the width beside the 72 dp rail (window − 72).
+// #5815: fixed default (320) the user drags within 180–420 (<= 210 enters compact avatar + alias mode;
+// dragging left past < 140 snaps collapsed to 0 dp). Areas are the width beside the rail.
 ck('default list width is 320 on a roomy area (1128 = 1200 window)', twoPaneListWidth(1128) === 320);
 ck('default does not grow with the window (2000)', twoPaneListWidth(2000) === 320);
 ck('unfolded MIX Fold area (≈808) keeps the default 320', twoPaneListWidth(808) === 320);
 ck('at the 700 threshold (area 628) the chat keeps ≥ 320: list 308', twoPaneListWidth(628) === 308 && 628 - twoPaneListWidth(628) >= 320);
-ck('tiny area never pushes the list below 260', twoPaneListWidth(400) === 260);
-ck('dragged width is honoured inside the bounds', twoPaneListWidth(1128, 300) === 300 && twoPaneListWidth(1128, 400) === 400);
+ck('tiny area never pushes the list below 180', twoPaneListWidth(400) === 180);
+ck('dragged width is honoured inside the bounds (incl. compact 180–210)', twoPaneListWidth(1128, 180) === 180 && twoPaneListWidth(1128, 200) === 200 && twoPaneListWidth(1128, 300) === 300 && twoPaneListWidth(1128, 400) === 400);
 ck('dragged width clamps to 420 max', twoPaneListWidth(1128, 900) === 420);
-ck('dragged width clamps to 260 min', twoPaneListWidth(1128, 100) === 260);
+ck('dragged width clamps to 180 min', twoPaneListWidth(1128, 100) === 180);
 ck('max also leaves the chat 320 (area 700 → ≤ 380)', twoPaneListWidth(700, 420) === 380);
 ck('NaN / 0 / negative preference → default', twoPaneListWidth(1128, NaN) === 320 && twoPaneListWidth(1128, 0) === 320 && twoPaneListWidth(1128, -5) === 320);
 ck('fractional preference rounds', twoPaneListWidth(1128, 300.6) === 301);
-ck('constants are the documented 320 / 260 / 420 / chat 320',
-  LIST_PANE_DEFAULT_WIDTH === 320 && LIST_PANE_MIN_WIDTH === 260 && LIST_PANE_MAX_WIDTH === 420 && CHAT_PANE_MIN_WIDTH === 320);
-ck('drag right widens, left narrows, both clamped', listWidthFromDrag(320, 40, 1128) === 360 && listWidthFromDrag(320, -40, 1128) === 280
-  && listWidthFromDrag(320, 500, 1128) === 420 && listWidthFromDrag(320, -500, 1128) === 260);
+ck('constants are the documented 320 / 180 / 210 / 140 / 48 / 420 / chat 320',
+  LIST_PANE_DEFAULT_WIDTH === 320 && LIST_PANE_MIN_WIDTH === 180 && LIST_PANE_COMPACT_MAX_WIDTH === 210
+  && LIST_PANE_COLLAPSE_THRESHOLD === 140 && LIST_PANE_EDGE_EXPAND_THRESHOLD === 48
+  && LIST_PANE_MAX_WIDTH === 420 && CHAT_PANE_MIN_WIDTH === 320);
+ck('isCompactListPaneWidth is true for (0, 210] and false for 0 / > 210 / NaN',
+  !isCompactListPaneWidth(0) && isCompactListPaneWidth(180) && isCompactListPaneWidth(210)
+  && !isCompactListPaneWidth(211) && !isCompactListPaneWidth(320) && !isCompactListPaneWidth(NaN));
+ck('drag right widens, left narrows to 180, both clamped', listWidthFromDrag(320, 40, 1128) === 360 && listWidthFromDrag(320, -140, 1128) === 180
+  && listWidthFromDrag(320, 500, 1128) === 420 && listWidthFromDrag(320, -500, 1128) === 180);
 ck('drag with NaN dx stays put', listWidthFromDrag(333, NaN, 1128) === 333);
-ck('stored width parses and clamps', parseStoredListWidth('300') === 300 && parseStoredListWidth('9999') === 420 && parseStoredListWidth('12') === 260);
+ck('stored width parses and clamps (180–420)', parseStoredListWidth('300') === 300 && parseStoredListWidth('190') === 190 && parseStoredListWidth('9999') === 420 && parseStoredListWidth('12') === 180);
 ck('stored garbage reads as never saved', [null, undefined, '', 'abc', '0', '-3', 'Infinity'].every(v => parseStoredListWidth(v as any) === null));
+
+// ── dragTwoPaneOutcome: snap-to-collapse (< 140 dp) & collapsed left-edge expand (≥ 48 dp) ──
+{
+  const mid = dragTwoPaneOutcome(320, 320, -120, 1128);
+  ck('drag 320 → 200 stays expanded (compact range)', mid.width === 200 && !mid.snapCollapse && !mid.willExpand);
+  const edge = dragTwoPaneOutcome(320, 320, -180, 1128);
+  ck('drag to exactly threshold 140 clamps to 180 without collapsing', edge.width === 180 && !edge.snapCollapse);
+  const snap = dragTwoPaneOutcome(320, 320, -181, 1128);
+  ck('drag past < 140 snaps collapsed to 0 dp', snap.width === 0 && snap.snapCollapse && !snap.willExpand);
+  const fromCompact = dragTwoPaneOutcome(180, 180, -45, 1128);
+  ck('drag left from 180 compact mode past 140 collapses to 0 dp', fromCompact.width === 0 && fromCompact.snapCollapse);
+  const tinyRight = dragTwoPaneOutcome(0, 260, 30, 1128);
+  ck('collapsed: rightward swipe < 48 dp stays collapsed', tinyRight.width === 0 && !tinyRight.willExpand);
+  const openRight = dragTwoPaneOutcome(0, 260, 48, 1128);
+  ck('collapsed: rightward swipe ≥ 48 dp restores remembered width (260)', openRight.width === 260 && openRight.willExpand);
+  const openFar = dragTwoPaneOutcome(0, 200, 350, 1128);
+  ck('collapsed: long rightward swipe expands to dragged width (350)', openFar.width === 350 && openFar.willExpand);
+  const leftCollapsed = dragTwoPaneOutcome(0, 260, -40, 1128);
+  ck('collapsed: leftward drag stays collapsed', leftCollapsed.width === 0 && !leftCollapsed.willExpand);
+}
+
+// ── orientation-scoped persistence (landscape vs portrait) ──
+{
+  ck('orientation bucket distinguishes landscape vs portrait',
+    twoPaneOrientationBucket(1200, 800) === 'landscape'
+    && twoPaneOrientationBucket(760, 960) === 'portrait'
+    && twoPaneOrientationBucket(800, 800) === 'portrait');
+  const legacyOnly = parseStoredTwoPanePrefs(null, '220');
+  ck('legacy single width migrates to both orientation buckets uncollapsed',
+    resolveTwoPanePref(legacyOnly, 'landscape').width === 220 && !resolveTwoPanePref(legacyOnly, 'landscape').collapsed
+    && resolveTwoPanePref(legacyOnly, 'portrait').width === 220 && !resolveTwoPanePref(legacyOnly, 'portrait').collapsed);
+  const v2 = parseStoredTwoPanePrefs(JSON.stringify({
+    landscape: { width: 200, collapsed: false },
+    portrait: { width: 280, collapsed: true },
+  }), '320');
+  ck('v2 prefs take precedence over legacy and isolate landscape vs portrait',
+    resolveTwoPanePref(v2, 'landscape').width === 200 && !resolveTwoPanePref(v2, 'landscape').collapsed
+    && resolveTwoPanePref(v2, 'portrait').width === 280 && resolveTwoPanePref(v2, 'portrait').collapsed);
+  const collapsedLand = withUpdatedTwoPanePref(v2, 'landscape', { collapsed: true });
+  ck('collapsing landscape preserves its saved width (200) and leaves portrait intact',
+    resolveTwoPanePref(collapsedLand, 'landscape').width === 200 && resolveTwoPanePref(collapsedLand, 'landscape').collapsed
+    && resolveTwoPanePref(collapsedLand, 'portrait').width === 280 && resolveTwoPanePref(collapsedLand, 'portrait').collapsed);
+  const badJson = parseStoredTwoPanePrefs('{bad-json', '240');
+  ck('corrupt v2 JSON falls back safely to legacy width', resolveTwoPanePref(badJson, 'landscape').width === 240);
+  const empty = parseStoredTwoPanePrefs(null, null);
+  ck('empty storage defaults to 320 expanded',
+    resolveTwoPanePref(empty, 'landscape').width === 320 && !resolveTwoPanePref(empty, 'landscape').collapsed);
+}
 
 // ── which screens split ──
 ck('agents splits', splitsInTwoPane({ name: 'agents' }));

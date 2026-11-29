@@ -5,6 +5,7 @@ import { manageSecrets } from './scoped-secrets';
 import { scopedSecrets } from './scoped-secrets-api';
 import {
   auditActionLabel,
+  deliveryModeLabel,
   distributeVaultKeyBatch,
   distributeVaultKeyToTarget,
   GRANT_TTL_PRESETS,
@@ -231,7 +232,10 @@ const cfg: HubConfig = { serverUrl: 'https://hub.example.invalid', token: 'utok_
     && grantSyncStateLabel('pending_sync', 1, 2).includes('v1→v2')
     && grantSyncStateLabel('pending_revoke', 2, 2).includes('清理')
     && auditActionLabel('grant_create') === '创建授权'
-    && auditActionLabel('vault_upsert') === '录入/轮换密钥');
+    && auditActionLabel('secret_policy_update') === '更新存储策略'
+    && auditActionLabel('vault_upsert') === '录入/轮换密钥'
+    && deliveryModeLabel('memory_only').includes('绝不落盘')
+    && deliveryModeLabel('disk_0600').includes('0600'));
 }
 
 console.log(`\nvault-distribution: ${pass}/${total} passed`);

@@ -2540,11 +2540,14 @@ export const pollNodeSecretOp = async (cfg: HubConfig, nodeId: string, requestId
 //
 // 服务端 GET /api/secrets 只回 `{key, updated_at}`；ciphertext/iv/tag 三列根本
 // 没有进 SELECT。客户端这边再守一道：只渲染看起来像 key 名的字符串。
+export type SecretDeliveryMode = 'disk_0600' | 'memory_only';
+
 export type HubSecretKey = {
   key: string;
   updated_at: number | string | null;
   version?: number | null;
   fingerprint?: string | null;
+  delivery_mode?: SecretDeliveryMode;
   active_grants_count?: number;
   synced_grants_count?: number;
 };
@@ -2569,6 +2572,7 @@ export interface SecretGrantRecord {
   target_id: string;
   target_alias: string | null;
   target_env_name: string;
+  delivery_mode?: SecretDeliveryMode;
   status: 'active' | 'revoked' | 'expired';
   vault_version: number;
   vault_fingerprint: string | null;
@@ -2683,6 +2687,40 @@ export const revokeSecretGrantApi = async (
     const body = await readJsonOrNull(res);
     if (!res.ok || !body || body.ok !== true) return { ok: false, error: String(body?.error ?? `HTTP ${res.status}`) };
     return { ok: true, grant: body.grant as SecretGrantRecord };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+};
+
+export const updateSecretDeliveryModeApi = async (
+  cfg: HubConfig,
+  key: string,
+  deliveryMode: SecretDeliveryMode,
+): Promise<{ ok: true; key: string; version: number; delivery_mode: SecretDeliveryMode; notified_count: number } | { ok: false; error: string; unsupported?: boolean }> => {
+  const qs = cfg.networkId ? `?network_id=${encodeURIComponent(cfg.networkId)}` : '';
+  try {
+    const res = await withTimeout(signal =>
+      appFetch(`${cfg.serverUrl}/api/secrets/${encodeURIComponent(key)}/policy${qs}`, {
+        method: 'PATCH',
+        headers: { ...headers(cfg), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ delivery_mode: deliveryMode }),
+        signal,
+      }),
+    );
+    if (res.status === 404 || res.status === 501) {
+      const body = await readJsonOrNull(res);
+      if (body?.error === 'vault_key_missing') return { ok: false, error: 'vault_key_missing' };
+      return { ok: false, unsupported: true, error: '当前 Hub 尚未支持存储策略切换' };
+    }
+    const body = await readJsonOrNull(res);
+    if (!res.ok || !body || body.ok !== true) return { ok: false, error: String(body?.error ?? `HTTP ${res.status}`) };
+    return {
+      ok: true,
+      key: String(body.key),
+      version: Number(body.version ?? 1),
+      delivery_mode: body.delivery_mode === 'memory_only' ? 'memory_only' : 'disk_0600',
+      notified_count: Number(body.notified_count ?? 0),
+    };
   } catch (e: any) {
     return { ok: false, error: String(e?.message ?? e) };
   }

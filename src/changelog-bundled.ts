@@ -8,6 +8,7 @@ export const BUNDLED_RELEASE_BODY: string = [
   "What's new in 0.2.640:",
   "- 新功能：ANet Hub 密钥授权与分发支持客户端一键切换，切换凭据仅保留在内存中。",
   "- 改进：接管已有会话时仅显示同机在线 Daemon，减少选错运行节点。",
+  "- 修复：安卓/iOS 点开已下载的 PPTX / 图片 / 语音后，系统分享面板显示真实中文文件名，不再显示内部缓存名。",
   "",
   "What's new in 0.2.639:",
   "",

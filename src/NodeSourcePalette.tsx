@@ -75,7 +75,15 @@ import {
   makePaletteStyles,
   type PaletteKey,
 } from './palette-kit';
-import { forkFolderHint, forkNewFolderStepLabel, runForkToNewFolder, type ForkFolder } from './fork-new-folder';
+import {
+  DEFAULT_FORK_CARRY,
+  forkCarrySummaryLabels,
+  forkFolderHint,
+  forkNewFolderStepLabel,
+  runForkToNewFolder,
+  type ForkCarryOptions,
+  type ForkFolder,
+} from './fork-new-folder';
 import { t } from './i18n';
 import './i18n-node-source';
 import { colors, radius, spacing, type as typeScale, weight } from './theme';
@@ -144,6 +152,9 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
     (kind === 'fork' ? suggestForkChildName(label, existingAliases ?? []) : null) ?? suggestChildName(kind, label, id);
   // admin 2026-11-10：fork 默认到新目录（`<源目录>-N`，独立干活）；同目录 = 老的 source fork（接续原会话）。
   const [forkFolder, setForkFolder] = useState<ForkFolder>('new');
+  // admin 2026-11-28：Fork 默认携带密钥 / Skills / 规则文件 / 对话上下文，可按需单独开关。
+  const [forkCarry, setForkCarry] = useState<ForkCarryOptions>(() => ({ ...DEFAULT_FORK_CARRY }));
+  const [forkDone, setForkDone] = useState<{ alias: string; summary: string[] } | null>(null);
   const [busy, setBusy] = useState(false);
   const [projectUnresolved, setProjectUnresolved] = useState(false);
   const [daemonId, setDaemonId] = useState<string | null>(suppliedDaemon ?? null);
@@ -328,9 +339,10 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
   const forkRowList = useMemo(() => forkRows(forkCandidates, gate), [forkCandidates, gate]);
   const directoryRowList = useMemo(() => directoryRows(snapshot, gate), [snapshot, gate]);
   // #4495 —— 按**各自**的能力门控：缺哪个就只关那一类入口，给真实原因（不是一句「不支持」）。
+  // clone 模式（如 agy）走通用 clone_node，不依赖 OpenCode V2 的 source_fork_transport/delivery。
   const gatedForkRows = useMemo(() => (caps.fork.ok
     ? forkRowList
-    : forkRowList.map(row => (row.disabledReason ? row : { ...row, disabledReason: t(caps.fork.reasonKey ?? 'sourcePalette.cap.fork') }))), [forkRowList, caps.fork.ok, caps.fork.reasonKey]);
+    : forkRowList.map(row => (row.disabledReason || row.forkMode === 'clone' ? row : { ...row, disabledReason: t(caps.fork.reasonKey ?? 'sourcePalette.cap.fork') }))), [forkRowList, caps.fork.ok, caps.fork.reasonKey]);
   const gatedDirectoryRows = useMemo(() => directoryRowList.map(row => {
     if (row.disabledReason) return row;
     if (row.kind === 'session' && !caps.attach.ok) return { ...row, disabledReason: t(caps.attach.reasonKey ?? 'sourcePalette.cap.attach') };
@@ -463,16 +475,24 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
     setErrorText(null);
     setNotice(null);
     try {
-      if (submission.target === 'fork' && forkFolder === 'new') {
-        // 新目录走 clone_node：daemon 从磁盘读源配置，不读会话证据，所以不必等源节点空闲。
+      if (submission.target === 'fork' && (forkFolder === 'new' || selectedRow.forkMode === 'clone')) {
+        // 新目录，以及 agy 等 clone 模式的同目录：都走 clone_node + 对话交接消息，不读 OpenCode ses_ 会话证据。
         const done = await runForkToNewFolder(cfg, {
           sourceNodeId: selectedRow.sourceNodeId ?? sourceNodeId,
           sourceAlias: selectedRow.title,
           name: childName,
+          workdirPolicy: forkFolder === 'same' ? 'share_source' : 'new_empty',
+          carry: forkCarry,
           live: () => liveRef.current,
           onStep: step => { if (liveRef.current) setNotice(forkNewFolderStepLabel(step)); },
         });
         if (!done.ok) setErrorText(done.error);
+        else if (liveRef.current) {
+          setForkDone({
+            alias: done.alias,
+            summary: forkCarrySummaryLabels(forkCarry, forkFolder, selectedRow.forkMode === 'clone'),
+          });
+        }
         return;
       }
       if (submission.target === 'fork') {
@@ -556,8 +576,9 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
           <Ionicons name="close" size={18} color={colors.textSecondary} />
         </Pressable>
       </View>
-      {/* 2026-11-27（admin 截图，同 #1759）：fork 源本身不可用时读不到 daemon 能力是这个原因造成的，不是 Hub 版本旧。 */}
-      {caps.hubNoticeKey && !(forkOnly && forkSourceError) ? (
+      {/* 2026-11-27（admin 截图，同 #1759）：fork 源本身不可用时读不到 daemon 能力是这个原因造成的，不是 Hub 版本旧。
+          agy 等 clone 模式走 clone_node，不依赖 OpenCode V2 source capability，也不应误弹「Hub 版本旧」。 */}
+      {caps.hubNoticeKey && !(forkOnly && (forkSourceError || selectedRow?.forkMode === 'clone')) ? (
         <Text style={[styles.headerSub, { color: colors.textSecondary }]} numberOfLines={2} testID="source-capability-hub-notice">{t(caps.hubNoticeKey)}</Text>
       ) : null}
       {/* Fork 当前节点（admin 11-11「有点丑」）：不摆 network / node id、mode= 这类内部字段，改成一句人话；
@@ -678,10 +699,10 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
                 <TextInput
                   testID="source-fork-child-name"
                   value={childName}
-                  onChangeText={value => { setChildName(value); setChildNameTouched(true); setErrorText(null); }}
+                  onChangeText={value => { setChildName(value); setChildNameTouched(true); setErrorText(null); setForkDone(null); }}
                   placeholder={t('sourcePalette.forkName')}
                   placeholderTextColor={colors.textMuted}
-                  editable={!busy}
+                  editable={!busy && !forkDone}
                   autoCapitalize="none"
                   autoCorrect={false}
                   accessibilityLabel={t('sourcePalette.forkName')}
@@ -696,25 +717,30 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
                 <View style={{ flexDirection: 'row', gap: 4, padding: 3, borderRadius: radius.control, backgroundColor: colors.inputBg }} testID="source-fork-folder" accessibilityRole="radiogroup">
                   {(['new', 'same'] as const).map(folder => {
                     const on = forkFolder === folder;
+                    const disabled = busy || !!forkDone;
                     return (
                       <Pressable
                         key={folder}
                         testID={`source-fork-folder-${folder}`}
                         accessibilityRole="radio"
-                        accessibilityState={{ selected: on, disabled: busy }}
-                        disabled={busy}
+                        accessibilityState={{ selected: on, disabled }}
+                        disabled={disabled}
                         onPress={() => { setForkFolder(folder); setErrorText(null); }}
                         style={({ pressed }) => [{
                           flex: 1, minWidth: 0, paddingVertical: 6, paddingHorizontal: spacing.sm, borderRadius: radius.item,
                           alignItems: 'center', justifyContent: 'center', gap: 1,
                           backgroundColor: on ? colors.card : 'transparent',
                           borderWidth: 1, borderColor: on ? colors.border : 'transparent',
-                        }, pressed && !busy && { opacity: 0.85 }]}
+                        }, pressed && !disabled && { opacity: 0.85 }]}
                       >
                         <Text style={{ color: on ? colors.text : colors.textSecondary, fontSize: typeScale.small, fontWeight: on ? weight.strong : weight.regular }} numberOfLines={1}>
                           {t(`sourcePalette.forkFolder.${folder}`)}
                         </Text>
-                        <Text style={{ color: colors.textMuted, fontSize: ds(11) }} numberOfLines={1}>{t(`sourcePalette.forkFolder.${folder}Hint`)}</Text>
+                        <Text style={{ color: colors.textMuted, fontSize: ds(11) }} numberOfLines={1}>
+                          {folder === 'same' && selectedRow?.forkMode === 'clone'
+                            ? t('sourcePalette.forkFolder.sameCloneHint')
+                            : t(`sourcePalette.forkFolder.${folder}Hint`)}
+                        </Text>
                       </Pressable>
                     );
                   })}
@@ -723,7 +749,128 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
                   {forkFolderHint(forkFolder, selectedRow?.path)}
                 </Text>
               </View>
+              {(() => {
+                const isCloneMode = selectedRow.forkMode === 'clone';
+                const nativeSame = forkFolder === 'same' && !isCloneMode;
+                const sharedDir = forkFolder === 'same';
+                const carryItems: Array<{
+                  id: 'secrets' | 'skills' | 'rules' | 'context';
+                  label: string;
+                  hint: string;
+                  checked: boolean;
+                  locked: boolean;
+                  onToggle: () => void;
+                }> = [
+                  {
+                    id: 'secrets',
+                    label: t('sourcePalette.forkCarry.secrets'),
+                    hint: nativeSame ? t('sourcePalette.forkCarry.secretsNativeHint') : t('sourcePalette.forkCarry.secretsHint'),
+                    checked: !nativeSame && forkCarry.copySecrets,
+                    locked: nativeSame,
+                    onToggle: () => setForkCarry(prev => ({ ...prev, copySecrets: !prev.copySecrets })),
+                  },
+                  {
+                    id: 'skills',
+                    label: t('sourcePalette.forkCarry.skills'),
+                    hint: sharedDir ? t('sourcePalette.forkCarry.sharedHint') : t('sourcePalette.forkCarry.skillsHint'),
+                    checked: sharedDir || forkCarry.copySkills,
+                    locked: sharedDir,
+                    onToggle: () => setForkCarry(prev => ({ ...prev, copySkills: !prev.copySkills })),
+                  },
+                  {
+                    id: 'rules',
+                    label: t('sourcePalette.forkCarry.rules'),
+                    hint: sharedDir ? t('sourcePalette.forkCarry.sharedHint') : t('sourcePalette.forkCarry.rulesHint'),
+                    checked: sharedDir || forkCarry.copyRules,
+                    locked: sharedDir,
+                    onToggle: () => setForkCarry(prev => ({ ...prev, copyRules: !prev.copyRules })),
+                  },
+                  {
+                    id: 'context',
+                    label: t('sourcePalette.forkCarry.context'),
+                    hint: nativeSame ? t('sourcePalette.forkCarry.contextResumeHint') : t('sourcePalette.forkCarry.contextHandoffHint'),
+                    checked: nativeSame || forkCarry.copyContext,
+                    locked: nativeSame,
+                    onToggle: () => setForkCarry(prev => ({ ...prev, copyContext: !prev.copyContext })),
+                  },
+                ];
+                return (
+                  <View style={{ gap: 6 }} testID="source-fork-carry">
+                    <Text style={forkLabelStyle()}>{t('sourcePalette.forkCarry')}</Text>
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                      {carryItems.map(item => {
+                        const disabled = busy || !!forkDone || item.locked;
+                        return (
+                          <Pressable
+                            key={item.id}
+                            testID={`source-fork-carry-${item.id}`}
+                            accessibilityRole="checkbox"
+                            accessibilityState={{ checked: item.checked, disabled }}
+                            disabled={disabled}
+                            onPress={() => { item.onToggle(); setErrorText(null); }}
+                            style={({ pressed }) => [{
+                              flexBasis: '48%',
+                              flexGrow: 1,
+                              minWidth: 132,
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 8,
+                              paddingVertical: 8,
+                              paddingHorizontal: 10,
+                              borderRadius: radius.control,
+                              borderWidth: 1,
+                              borderColor: item.checked ? colors.accent : colors.border,
+                              backgroundColor: item.checked ? colors.tonalBg : colors.inputBg,
+                              opacity: item.locked ? 0.72 : 1,
+                            }, pressed && !disabled && { opacity: 0.85 }]}
+                          >
+                            <Ionicons
+                              name={item.checked ? 'checkmark-circle' : 'ellipse-outline'}
+                              size={16}
+                              color={item.checked ? colors.accent : colors.textMuted}
+                            />
+                            <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                              <Text style={{ color: item.checked ? colors.text : colors.textSecondary, fontSize: ds(12), fontWeight: item.checked ? weight.strong : weight.regular }} numberOfLines={1}>
+                                {item.label}
+                              </Text>
+                              <Text style={{ color: colors.textMuted, fontSize: ds(10) }} numberOfLines={1}>
+                                {item.hint}
+                              </Text>
+                            </View>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                    <Text style={{ color: colors.textMuted, fontSize: ds(11), lineHeight: 16 }} testID="source-fork-inherited">
+                      {t('sourcePalette.forkCarry.inherited')}
+                    </Text>
+                  </View>
+                );
+              })()}
             </>
+          ) : null}
+          {forkDone ? (
+            <View
+              testID="source-fork-done-banner"
+              style={{
+                flexDirection: 'row', alignItems: 'center', gap: 8,
+                paddingVertical: 8, paddingHorizontal: 10,
+                borderRadius: radius.control, borderWidth: 1,
+                borderColor: colors.accent, backgroundColor: colors.tonalBg,
+              }}
+            >
+              <Ionicons name="checkmark-circle" size={18} color={colors.accent} />
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text style={{ color: colors.text, fontSize: ds(12), fontWeight: weight.strong }} numberOfLines={1}>
+                  {`已创建「${forkDone.alias}」`}
+                </Text>
+                {forkDone.summary.length > 0 ? (
+                  <Text style={{ color: colors.textSecondary, fontSize: ds(11) }} numberOfLines={2}>
+                    {`已携带：${forkDone.summary.join(' · ')}`}
+                  </Text>
+                ) : null}
+              </View>
+            </View>
           ) : null}
           {receipt ? (
             <Text style={[styles.confirmSelection, { paddingHorizontal: 0 }]} testID="source-fork-status">
@@ -735,22 +882,31 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
           {notice ? <Text style={[styles.notice, { paddingHorizontal: 0, paddingTop: 0 }]} testID="project-create-status">{notice}</Text> : null}
           {errorText ? <PaletteError text={errorText} testID="source-fork-message" textTestID="source-palette-action-error" /> : null}
           <View style={{ flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center', gap: spacing.sm, paddingTop: spacing.xs }}>
-            <Pressable testID="source-palette-cancel" accessibilityRole="button" onPress={onClose}
-              style={({ pressed }) => [{ minHeight: 36, paddingHorizontal: spacing.lg, borderRadius: radius.control, borderWidth: 1, borderColor: colors.border, alignItems: 'center', justifyContent: 'center' }, pressed && { opacity: 0.85 }]}>
-              <Text style={{ color: colors.textSecondary, fontSize: ds(13) }}>{t('sourcePalette.cancel')}</Text>
-            </Pressable>
-            {selectedRow && !selectedRow.disabledReason ? (
-              <Pressable
-                testID="source-fork-submit"
-                accessibilityRole="button"
-                accessibilityState={{ disabled: !canSubmit }}
-                disabled={!canSubmit}
-                onPress={() => void submit()}
-                style={[styles.primaryBtn, { minWidth: 88 }, !canSubmit && { opacity: 0.4 }]}
-              >
-                {busy ? <ActivityIndicator size="small" color={colors.onAccent} /> : <Text style={styles.primaryBtnText}>{t('sourcePalette.forkSubmit')}</Text>}
+            {forkDone ? (
+              <Pressable testID="source-palette-cancel" accessibilityRole="button" onPress={onClose}
+                style={[styles.primaryBtn, { minWidth: 88 }]}>
+                <Text style={styles.primaryBtnText}>{t('sourcePalette.forkDoneBtn')}</Text>
               </Pressable>
-            ) : null}
+            ) : (
+              <>
+                <Pressable testID="source-palette-cancel" accessibilityRole="button" onPress={onClose}
+                  style={({ pressed }) => [{ minHeight: 36, paddingHorizontal: spacing.lg, borderRadius: radius.control, borderWidth: 1, borderColor: colors.border, alignItems: 'center', justifyContent: 'center' }, pressed && { opacity: 0.85 }]}>
+                  <Text style={{ color: colors.textSecondary, fontSize: ds(13) }}>{t('sourcePalette.cancel')}</Text>
+                </Pressable>
+                {selectedRow && !selectedRow.disabledReason ? (
+                  <Pressable
+                    testID="source-fork-submit"
+                    accessibilityRole="button"
+                    accessibilityState={{ disabled: !canSubmit }}
+                    disabled={!canSubmit}
+                    onPress={() => void submit()}
+                    style={[styles.primaryBtn, { minWidth: 88 }, !canSubmit && { opacity: 0.4 }]}
+                  >
+                    {busy ? <ActivityIndicator size="small" color={colors.onAccent} /> : <Text style={styles.primaryBtnText}>{t('sourcePalette.forkSubmit')}</Text>}
+                  </Pressable>
+                ) : null}
+              </>
+            )}
           </View>
         </View>
       ) : (

@@ -181,4 +181,13 @@ ck('fork name: other families do not count', suggestForkChildName('TMA知识库�
 ck('fork name: a session id is not a name (falls back)', suggestForkChildName('ses_abc', family) === null && suggestForkChildName('', family) === null);
 ck('busy: working/running/busy wait; idle/unknown do not', ['working', 'Running', ' busy '].every(isSourceBusyStatus) && !['idle', 'online', '', undefined, null].some(isSourceBusyStatus));
 
+// ── 11) clone 模式（agy 等非 OpenCode V2 节点）：不要求 ses_ 前缀，但仍拒绝 oses_ 和非法 network/node ──
+const agyRows = forkRows([{ sessionId: '6b480ecd-6de9-498a-ab2e-d6f66de35d8d', nodeId: 'n_agy', label: '通信鸽2号', path: '/home/ubuntu/comm-pigeon2', forkMode: 'clone' }], gate({ sourceNodeId: 'n_agy' }));
+ck('clone-mode fork row is enabled with UUID session id', agyRows.length === 1 && agyRows[0].disabledReason === null && agyRows[0].forkMode === 'clone');
+const agySub = buildPaletteSubmission({ ...base, sourceNodeId: 'n_agy', row: agyRows[0], childName: '通信鸽4号' });
+ck('clone-mode fork row submits without requiring ses_ prefix', agySub.ok && agySub.target === 'fork' && agySub.selection.sourceNodeId === 'n_agy');
+const agyOses = forkRows([{ sessionId: 'oses_1', nodeId: 'n_agy', label: 'bad', forkMode: 'clone' }], gate({ sourceNodeId: 'n_agy' }));
+ck('clone-mode fork row still refuses oses_ directory ids', agyOses[0].disabledReason !== null && agyOses[0].disabledReason!.includes('oses_'));
+ck('clone-mode fork row without network_id is disabled', forkRows([{ sessionId: 'uuid-1', nodeId: 'n_agy', label: 'p2', forkMode: 'clone' }], gate({ networkId: null }))[0].disabledReason !== null);
+
 console.log(`\n${n}/${n} passed`);

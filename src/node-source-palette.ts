@@ -44,12 +44,15 @@ export interface PaletteDirectorySnapshot {
   }>;
 }
 
-/** 受管 source 会话（ses_）。label 是别名 / 标题，path 是节点项目目录（真实上报才填）。 */
+export type ForkMode = 'source_fork' | 'clone';
+
+/** 受管 source 会话（ses_）或通过 clone_node 克隆分叉的节点（如 agy）。label 是别名 / 标题，path 是节点项目目录（真实上报才填）。 */
 export interface ForkCandidate {
   sessionId: string;
   nodeId: string;
   label: string;
   path?: string | null;
+  forkMode?: ForkMode;
 }
 
 /** 可提交性的全部外部前提；缺一项就给出真实原因，不放行。 */
@@ -78,6 +81,7 @@ export interface SourceRow {
   /** null = 可提交；否则是不能提交的真实原因。 */
   disabledReason: string | null;
   sourceNodeId?: string;
+  forkMode?: ForkMode;
 }
 
 export interface SourceGroup {
@@ -171,6 +175,7 @@ export function forkRows(candidates: readonly ForkCandidate[], gate: SourceGate)
     const id = (candidate.sessionId ?? '').trim();
     if (!id || seen.has(id)) continue;
     seen.add(id);
+    const forkMode: ForkMode | undefined = candidate.forkMode;
     const row: SourceRow = {
       key: forkKey(id),
       kind: 'fork',
@@ -178,8 +183,9 @@ export function forkRows(candidates: readonly ForkCandidate[], gate: SourceGate)
       title: (candidate.label ?? '').trim() || id,
       path: (candidate.path ?? '').trim() || null,
       projectId: null,
-      detail: '受管 source 会话（ses_）',
+      detail: forkMode === 'clone' ? '独立克隆（新会话 + 对话交接）' : '受管 source 会话（ses_）',
       sourceNodeId: candidate.nodeId,
+      ...(forkMode ? { forkMode } : {}),
       disabledReason: null,
     };
     rows.push({ ...row, disabledReason: sourceRowDisabledReason(row, gate) });
@@ -190,6 +196,13 @@ export function forkRows(candidates: readonly ForkCandidate[], gate: SourceGate)
 /** 行能不能提交；不能时给真实原因（与合同校验器同一口径，不另发明规则）。 */
 export function sourceRowDisabledReason(row: SourceRow, gate: SourceGate): string | null {
   if (row.kind === 'fork') {
+    if (row.forkMode === 'clone') {
+      if (/^oses_/i.test(row.id)) return '目录 ID（oses_）不是受管 source session，不能 fork';
+      if (!gate.networkId || !/^net[_-][A-Za-z0-9_\-]{1,120}$/.test(gate.networkId)) return '缺少或非法的 network_id（必须用当前网络）';
+      const srcId = row.sourceNodeId ?? gate.sourceNodeId ?? '';
+      if (!srcId || !/^[A-Za-z0-9_.:-]{1,200}$/.test(srcId)) return '缺少或非法的 source_node_id（必须是受管 source 节点）';
+      return null;
+    }
     if (!canUseAsForkSession(row.id)) return '目录 ID（oses_）不是受管 source session，不能 fork';
     const verdict = validateSelection({
       networkId: gate.networkId ?? '',
@@ -419,6 +432,15 @@ export function buildPaletteSubmission(input: PaletteSubmissionInput): PaletteSu
       childName,
       intentId: input.intentId,
     };
+    if (input.row.forkMode === 'clone') {
+      if (!selection.networkId || !/^net[_-][A-Za-z0-9_\-]{1,120}$/.test(selection.networkId)) {
+        return { ok: false, error: '缺少或非法的 network_id（必须用当前网络）' };
+      }
+      if (!selection.sourceNodeId || !/^[A-Za-z0-9_.:-]{1,200}$/.test(selection.sourceNodeId)) {
+        return { ok: false, error: '缺少或非法的 source_node_id（必须是受管 source 节点）' };
+      }
+      return { ok: true, target: 'fork', selection, body: {} };
+    }
     const verdict = validateSelection(selection);
     if (!verdict.ok) return { ok: false, error: verdict.error };
     return { ok: true, target: 'fork', selection, body: buildSourceForkBody(selection) };

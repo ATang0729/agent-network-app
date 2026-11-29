@@ -2757,6 +2757,8 @@ export async function cloneNode(cfg: HubConfig, req: CloneNodeArgs): Promise<Ret
     name: req.name,
     copy_session: req.copy_session,
     ...(req.copy_secrets !== undefined ? { copy_secrets: req.copy_secrets } : {}),
+    ...(req.copy_skills !== undefined ? { copy_skills: req.copy_skills } : {}),
+    ...(req.copy_rules !== undefined ? { copy_rules: req.copy_rules } : {}),
     workdir_policy: req.workdir_policy,
   };
   try {

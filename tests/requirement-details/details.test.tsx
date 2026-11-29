@@ -131,6 +131,7 @@ mock.module('./src/requirements-hub', () => ({
   migrateLocalRequirements: async () => {},
   probeAgentOwnerSupport: async () => roleCards,
   listProjects: async () => projectsMock,
+  getProject: async () => { throw new Error('not used'); },
   listRequirementsFull: async () => ({ rows: await listRows(), capabilities: [...(dueCaps ? ['due_datetime'] : []), ...(tagCaps ? ['tags'] : [])] }),
   createProject: async () => { throw new Error('not used'); },
   updateProject: async () => { throw new Error('not used'); },

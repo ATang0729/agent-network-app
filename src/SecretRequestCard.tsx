@@ -18,8 +18,19 @@ import { secretDisplayName } from './chat-secret-request';
 
 export type SecretRequestPhase = 'idle' | 'saving' | 'saved' | 'error';
 
+export interface SecretCardVaultOptions {
+  /** ANet Hub 保险库中与 request.key 同名的 key（支持一键直接授权）。 */
+  exactKey?: string | null;
+  /** ANet Hub 保险库中语义相近的候选 key（支持别名映射一键授权）。 */
+  suggestedKeys?: readonly string[];
+  onAuthorizeFromVault: (vaultKey: string) => void;
+  /** 手动输入明文时，可选勾选「同时存入 ANet Hub 保险库」以便下次复用。 */
+  saveToVaultChecked?: boolean;
+  onToggleSaveToVault?: () => void;
+}
+
 export default function SecretRequestCard({
-  request, phase, error, onSave, savedFooter, testID = 'secret-request-card', bare = false,
+  request, phase, error, onSave, savedFooter, vaultOptions, testID = 'secret-request-card', bare = false,
 }: {
   request: SecretRequest;
   phase: SecretRequestPhase;
@@ -28,6 +39,8 @@ export default function SecretRequestCard({
   onSave: (value: string) => void;
   /** 保存完成后可选的底部操作区（例如 #5505 的「立即重启使其生效」按钮）。 */
   savedFooter?: ReactNode;
+  /** 可选：ANet Hub 保险库一键授权与顺手入库入口（永不触碰明文）。 */
+  vaultOptions?: SecretCardVaultOptions;
   testID?: string;
   /** 放在聊天回复气泡里时不再画自己的边框（气泡已经是框）。 */
   bare?: boolean;
@@ -70,6 +83,64 @@ export default function SecretRequestCard({
       ) : (
         <>
           <Text style={{ color: colors.textSecondary, fontSize: type.small }}>{request.hint || '内容不会出现在聊天里，agent 也看不到。'}</Text>
+          {vaultOptions?.exactKey ? (
+            <Pressable
+              testID={`${testID}-vault-exact`}
+              accessibilityRole="button"
+              accessibilityLabel={`从 ANet Hub 保险库一键授权 ${request.key}`}
+              disabled={saving}
+              onPress={() => vaultOptions.onAuthorizeFromVault(vaultOptions.exactKey!)}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 6,
+                paddingHorizontal: spacing.md,
+                paddingVertical: 9,
+                borderRadius: radius.surface,
+                backgroundColor: colors.accent,
+                opacity: saving ? 0.55 : 1,
+              }}
+            >
+              {saving
+                ? <ActivityIndicator size="small" color={colors.onAccent} />
+                : <Text style={{ color: colors.onAccent, fontSize: type.small, fontWeight: weight.strong }}>
+                    从 ANet Hub 保险库一键授权（免粘贴）
+                  </Text>}
+            </Pressable>
+          ) : null}
+          {!vaultOptions?.exactKey && vaultOptions?.suggestedKeys && vaultOptions.suggestedKeys.length > 0 ? (
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: colors.textMuted, fontSize: type.small }}>
+                ANet Hub 保险库已有相近密钥，可直接授权映射为 {request.key}：
+              </Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                {vaultOptions.suggestedKeys.map(vk => (
+                  <Pressable
+                    key={vk}
+                    testID={`${testID}-vault-suggest-${vk}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`使用保险库 ${vk} 授权 ${request.key}`}
+                    disabled={saving}
+                    onPress={() => vaultOptions.onAuthorizeFromVault(vk)}
+                    style={{
+                      paddingHorizontal: spacing.sm,
+                      paddingVertical: 5,
+                      borderRadius: radius.surface,
+                      borderWidth: 1,
+                      borderColor: colors.accent,
+                      backgroundColor: colors.card,
+                      opacity: saving ? 0.5 : 1,
+                    }}
+                  >
+                    <Text style={{ color: colors.accent, fontSize: type.small, fontWeight: weight.strong }}>
+                      用 {vk} 授权
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            </View>
+          ) : null}
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
             <TextInput
               testID={`${testID}-input`}
@@ -124,6 +195,25 @@ export default function SecretRequestCard({
                 : <Text style={{ color: colors.onAccent, fontSize: type.small, fontWeight: weight.strong }}>{saved ? '已保存' : '保存'}</Text>}
             </Pressable>
           </View>
+          {vaultOptions?.onToggleSaveToVault && !vaultOptions.exactKey ? (
+            <Pressable
+              testID={`${testID}-save-to-vault`}
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: !!vaultOptions.saveToVaultChecked }}
+              disabled={saving}
+              onPress={vaultOptions.onToggleSaveToVault}
+              style={{ flexDirection: 'row', alignItems: 'center', gap: 6, opacity: saving ? 0.5 : 1 }}
+            >
+              <Ionicons
+                name={vaultOptions.saveToVaultChecked ? 'checkbox' : 'square-outline'}
+                size={16}
+                color={vaultOptions.saveToVaultChecked ? colors.accent : colors.textMuted}
+              />
+              <Text style={{ color: colors.textSecondary, fontSize: type.small }}>
+                同时存入 ANet Hub 保险库（方便以后一键授权）
+              </Text>
+            </Pressable>
+          ) : null}
           {request.hint ? (
             <Text style={{ color: colors.textMuted, fontSize: type.small }}>安全保存，AI 看不到内容；这个 AI 下次启动后可用（环境变量 {request.key}）。</Text>
           ) : null}

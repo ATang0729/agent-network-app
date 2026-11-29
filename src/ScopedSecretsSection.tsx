@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, View } from 'react-native';
 import { Text, TextInput } from './ui-text';
-import { fetchNodeSecretRequests, runNodeLifecycleAction, type HubConfig } from './api';
+import { fetchHubSecrets, fetchNodeSecretRequests, runNodeLifecycleAction, type HubConfig } from './api';
 import { scopedSecrets } from './scoped-secrets-api';
-import { mergeNodeSecretKeys, nodeSecretsNeedsUpgrade, validSecretInput, type SecretActivation, type SecretScope, type SecretSnapshot } from './scoped-secrets';
+import { mergeNodeSecretKeys, nodeSecretsNeedsUpgrade, validSecretInput, validSecretKey, type SecretActivation, type SecretScope, type SecretSnapshot } from './scoped-secrets';
+import { vaultDistributionErrorText } from './vault-distribution';
 import {
   SECRET_LIST_SOFT_TIMEOUT_MS,
   secretFormEditable,
@@ -46,6 +47,11 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
   const [noticeTone, setNoticeTone] = useState<'muted' | 'running' | 'blocked'>('muted');
   const [activationKind, setActivationKind] = useState<SecretActivation | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+  // ANet Hub 保险库已有键名（仅名称，永不含值）：供本节点/Daemon 一键免明文授权导入。
+  const [vaultKeys, setVaultKeys] = useState<string[]>([]);
+  const [vaultPickerOpen, setVaultPickerOpen] = useState(false);
+  const [vaultAliasInput, setVaultAliasInput] = useState('');
+  const [selectedVaultKey, setSelectedVaultKey] = useState<string | null>(null);
   // #4827 —— agent 举手要的 key：卡片级 saving/saved 状态（写完整份刷新后由 pending 消失体现）。
   const [requestSaving, setRequestSaving] = useState<string | null>(null);
   // #4827 —— REST GET /secrets 只回 pending（字段缺省 = 无）；MCP 轮询端点不带它。
@@ -166,7 +172,13 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
     return { ok: false, kind: listed.kind };
   };
 
-  const runWrite = async (write: { action: 'put' | 'delete'; key: string; value?: string; revision?: number }, targetIndependent = false) => {
+  const runWrite = async (
+    write:
+      | { action: 'put'; key: string; value: string; revision?: number; fromVault?: false }
+      | { action: 'put'; key: string; fromVault: true; vaultKey?: string; revision?: number }
+      | { action: 'delete'; key: string; revision?: number },
+    targetIndependent = false,
+  ) => {
     if (!supported || upgradeRequired || writeCtrl.current) return;
     listCtrl.current?.abort();
     listCtrl.current = null;
@@ -177,7 +189,7 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
     setNoticeTone('muted');
     setActivationKind(null);
     setDeleting(null);
-    if (write.action === 'put') setValue('');
+    if (write.action === 'put' && !write.fromVault) setValue('');
 
     const primaryScope: SecretScope = { networkId: cfg.networkId!, daemonId: daemonId ?? null, nodeId: nodeId ?? null };
     const independentScope: SecretScope = { networkId: cfg.networkId!, daemonId: null, nodeId: nodeId ?? null };
@@ -198,12 +210,16 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
       return;
     }
 
-    const result = await scopedSecrets(cfg, scope, ctrl.signal, {
-      action: write.action,
-      key: write.key,
-      ...(write.value !== undefined ? { value: write.value } : {}),
-      revision: revRes.revision,
-    });
+    const result = await scopedSecrets(
+      cfg,
+      scope,
+      ctrl.signal,
+      write.action === 'delete'
+        ? { action: 'delete', key: write.key, revision: revRes.revision }
+        : write.fromVault
+          ? { action: 'put', key: write.key, fromVault: true, ...(write.vaultKey && write.vaultKey !== write.key ? { vaultKey: write.vaultKey } : {}), revision: revRes.revision }
+          : { action: 'put', key: write.key, value: write.value, revision: revRes.revision },
+    );
     // #5675 PR-3: Daemon 托管节点保存/删除成功后，若子节点在线且支持 node_secrets / hot activation，
     // 发一次仅携带键名的 node_secret_reload 同步刷新 independentSnap 并读取子节点权威 activation。
     const canReloadChild = Boolean(daemonId && nodeId && !targetIndependent && result.kind === 'ready'
@@ -238,7 +254,12 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
         applyWriteOutcome(effectiveActivation, write.action, independent);
       } else {
         if (result.kind === 'unsupported' || result.kind === 'forbidden') setHardBlock(result.kind);
-        setNotice(t(result.kind === 'unsupported' && independent ? 'scopedSecrets.nodeUnsupported' : `scopedSecrets.${result.kind === 'cancelled' ? 'unconfirmed' : result.kind}`));
+        if (result.kind === 'vault_key_missing' || result.kind === 'vault_unavailable') {
+          setNoticeTone('blocked');
+          setNotice(vaultDistributionErrorText(result.kind));
+        } else {
+          setNotice(t(result.kind === 'unsupported' && independent ? 'scopedSecrets.nodeUnsupported' : `scopedSecrets.${result.kind === 'cancelled' ? 'unconfirmed' : result.kind}`));
+        }
       }
     }
     writeCtrl.current = null;
@@ -248,6 +269,11 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
   useEffect(() => {
     mounted.current = true;
     void loadList();
+    if (cfg.networkId) {
+      void fetchHubSecrets(cfg).then(res => {
+        if (mounted.current && res.ok) setVaultKeys(res.keys.map(k => k.key).filter(validSecretKey).sort());
+      }).catch(() => {});
+    }
     return () => {
       mounted.current = false;
       clearRestartTimer();
@@ -325,6 +351,89 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
           }} /> : null}
         </View>)}
       </View> : null}
+      {vaultKeys.length > 0 && formEditable ? (
+        <View testID="scoped-secret-vault-import" style={{ borderWidth: 1, borderColor: colors.border, borderRadius: radius.md, padding: spacing.md, gap: spacing.sm }}>
+          <Pressable
+            testID="scoped-secret-vault-toggle"
+            accessibilityRole="button"
+            onPress={() => setVaultPickerOpen(o => !o)}
+            style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}
+          >
+            <Text style={{ color: colors.text, fontWeight: '600', fontSize: type.body }}>
+              从 ANet Hub 保险库一键授权（{vaultKeys.length} 个可用）
+            </Text>
+            <Text style={{ color: colors.accent, fontSize: type.small }}>
+              {vaultPickerOpen ? '收起' : '展开选择'}
+            </Text>
+          </Pressable>
+          {vaultPickerOpen ? (
+            <View style={{ gap: spacing.sm }}>
+              <Text style={{ color: colors.textMuted, fontSize: type.small }}>
+                点选保险库密钥直接单向授权到此{nodeId ? '节点' : '宿主机 Daemon'}，全程免复制明文。
+              </Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+                {vaultKeys.map(vk => {
+                  const active = selectedVaultKey === vk;
+                  return (
+                    <Pressable
+                      key={vk}
+                      testID={`scoped-secret-vault-key-${vk}`}
+                      accessibilityRole="button"
+                      disabled={writing}
+                      onPress={() => { setSelectedVaultKey(vk); setVaultAliasInput(vk); }}
+                      style={{
+                        paddingHorizontal: spacing.sm,
+                        paddingVertical: 6,
+                        borderRadius: radius.sm,
+                        borderWidth: 1,
+                        borderColor: active ? colors.accent : colors.border,
+                        backgroundColor: active ? colors.accent : colors.bg,
+                      }}
+                    >
+                      <Text style={{ color: active ? colors.onAccent : colors.text, fontSize: type.small }}>
+                        {vk}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {selectedVaultKey ? (
+                <View style={{ gap: spacing.xs }}>
+                  <Text style={{ color: colors.textMuted, fontSize: type.small }}>
+                    写入为目标环境变量名（默认同名，可按需改别名，如 GITHUB_TOKEN）：
+                  </Text>
+                  <TextInput
+                    testID="scoped-secret-vault-alias"
+                    value={vaultAliasInput}
+                    onChangeText={setVaultAliasInput}
+                    editable={formEditable}
+                    autoCapitalize="characters"
+                    autoCorrect={false}
+                    style={field}
+                  />
+                  <Button
+                    title={`授权 ${selectedVaultKey}${vaultAliasInput.trim() && vaultAliasInput.trim() !== selectedVaultKey ? ` → ${vaultAliasInput.trim()}` : ''}`}
+                    testID="scoped-secret-vault-apply"
+                    disabled={saveDisabled}
+                    press={() => {
+                      const targetKey = vaultAliasInput.trim() || selectedVaultKey;
+                      if (!validSecretKey(targetKey)) { setNoticeTone('blocked'); setNotice(t('scopedSecrets.invalid')); return; }
+                      void runWrite({
+                        action: 'put',
+                        key: targetKey,
+                        fromVault: true,
+                        ...(selectedVaultKey !== targetKey ? { vaultKey: selectedVaultKey } : {}),
+                      }).then(() => {
+                        if (mounted.current) { setSelectedVaultKey(null); setVaultAliasInput(''); }
+                      });
+                    }}
+                  />
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
       <Text>{t('scopedSecrets.name')}</Text>
       <TextInput testID="scoped-secret-name" accessibilityLabel={t('scopedSecrets.name')} value={key} onChangeText={setKey} editable={formEditable} autoCapitalize="characters" autoCorrect={false} style={field} />
       <Text>{t('scopedSecrets.value')}</Text>

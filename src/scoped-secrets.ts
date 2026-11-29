@@ -42,9 +42,13 @@ export function normalizePendingSecretRequests(v: unknown): PendingSecretRequest
   }
   return out.length ? out : undefined;
 }
-export type SecretResult = { kind: 'ready'; snapshot: SecretSnapshot } | { kind: 'unconfirmed' | 'cancelled' | 'forbidden' | 'unsupported' | 'invalid' };
+export type SecretResult =
+  | { kind: 'ready'; snapshot: SecretSnapshot }
+  | { kind: 'unconfirmed' | 'cancelled' | 'forbidden' | 'unsupported' | 'invalid' | 'vault_key_missing' | 'vault_unavailable' };
 export type SecretWrite =
-  | { action: 'put' | 'delete'; key: string; value?: string; revision: number }
+  | { action: 'put'; key: string; value: string; revision: number; fromVault?: false }
+  | { action: 'put'; key: string; fromVault: true; vaultKey?: string; revision: number }
+  | { action: 'delete'; key: string; revision: number }
   | { action: 'reload'; key?: string };
 // Only known release versions preflight here; custom/unknown builds still use Hub capability readback.
 export function nodeSecretsNeedsUpgrade(version?: string | null): boolean {
@@ -56,8 +60,11 @@ export function nodeSecretsNeedsUpgrade(version?: string | null): boolean {
   if (patch !== 0) return false;
   return match[4] !== undefined && Number(match[4]) < 137;
 }
+export function validSecretKey(key: string): boolean {
+  return /^[A-Z_][A-Z0-9_]{0,127}$/.test(key);
+}
 export function validSecretInput(key: string, value: string): boolean {
-  return /^[A-Z_][A-Z0-9_]{0,127}$/.test(key) && !!value && new TextEncoder().encode(value).length <= 8192 && !value.includes('\0');
+  return validSecretKey(key) && !!value && new TextEncoder().encode(value).length <= 8192 && !value.includes('\0');
 }
 export function parseSecretSnapshot(v: any, scope: SecretScope): SecretSnapshot | null {
   if (!v || Object.keys(v).some(k=>!['network_id','daemon_node_id','node_id','revision','activation','keys'].includes(k))
@@ -73,13 +80,23 @@ export async function manageSecrets(scope: SecretScope, rpc: Rpc, signal: AbortS
   options: { timeoutMs?: number; pollMs?: number } = {}): Promise<SecretResult> {
   if (!scope.networkId || (!scope.daemonId && !scope.nodeId)) return { kind: 'unsupported' };
   if (signal.aborted) return { kind: 'cancelled' };
-  if (write?.action === 'put' && !validSecretInput(write.key,write.value ?? '')) return { kind: 'invalid' };
+  const isVaultPut = write?.action === 'put' && write.fromVault === true;
+  if (write?.action === 'put') {
+    if (isVaultPut) {
+      const sourceKey = write.vaultKey ?? write.key;
+      if (!validSecretKey(write.key) || !validSecretKey(sourceKey)) return { kind: 'invalid' };
+    } else if (!validSecretInput(write.key, write.value ?? '')) {
+      return { kind: 'invalid' };
+    }
+  }
   const ctrl = new AbortController(), cancel = ()=>ctrl.abort(); signal.addEventListener('abort',cancel,{once:true});
   const timer=setTimeout(cancel,options.timeoutMs ?? 20000);
   const aborted=new Promise<any>(resolve=>ctrl.signal.addEventListener('abort',()=>resolve({ok:false,error:'cancelled'}),{once:true}));
   const call = (args:Record<string,unknown>, containsKey=false)=>Promise.race([rpc(args,ctrl.signal,containsKey),aborted]);
   const errorResult = (r:any): SecretResult => ({kind: signal.aborted ? 'cancelled'
     : r?.error === 'invalid_secret_input' ? 'invalid'
+    : r?.error === 'vault_key_missing' ? 'vault_key_missing'
+    : ['vault_master_key_missing','vault_master_key_invalid','vault_decrypt_failed'].includes(r?.error) ? 'vault_unavailable'
     : ['user_token_required','secret_admin_required','forbidden'].includes(r?.error) ? 'forbidden'
     : ['unsupported','scoped_secrets_upgrade_required','node_secrets_upgrade_required'].includes(r?.error) ? 'unsupported' : 'unconfirmed'});
   try {
@@ -87,8 +104,16 @@ export async function manageSecrets(scope: SecretScope, rpc: Rpc, signal: AbortS
       ...(write
         ? write.action === 'reload'
           ? (write.key ? { key: write.key } : {})
-          : { key: write.key, revision: write.revision, ...(write.action === 'put' ? { value: write.value } : {}) }
-        : {})},write?.action==='put');
+          : {
+              key: write.key,
+              revision: write.revision,
+              ...(write.action === 'put'
+                ? isVaultPut
+                  ? { from_vault: true, ...(write.vaultKey && write.vaultKey !== write.key ? { vault_key: write.vaultKey } : {}) }
+                  : { value: write.value }
+                : {}),
+            }
+        : {})},write?.action==='put' && !isVaultPut);
     const requestIdPattern=scope.daemonId ? /^dsk_[a-f0-9-]{36}$/ : /^nsk_[a-f0-9-]{36}$/;
     if (!request?.ok || request.status !== 'pending' || !requestIdPattern.test(request.request_id)) return errorResult(request);
     while (!ctrl.signal.aborted) {

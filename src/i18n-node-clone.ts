@@ -3,6 +3,7 @@ import { registerTranslations } from './i18n';
 /** Hub req #938 — 复制节点对话框。成功只表示 Hub 记下了请求。 */
 export const nodeCloneTranslations = {
   'nodeClone.title': ['复制节点', 'Clone node'],
+  'nodeClone.forkOpen': ['分叉 / 接入会话', 'Fork / Attach session'],
   'nodeClone.sectionHint': ['在同一台 Daemon 上提交一条复制请求。可以改名，也可以交代要不要复制会话。节点要等 Daemon 创建。', 'Submit a clone request on the same daemon. Rename it, and say whether to copy the session. The node waits on the daemon.'],
   'nodeClone.cardBody': ['Hub 只记下请求。新节点由这台 Daemon 创建，源节点不会被改动。', 'The Hub only records the request. This daemon creates the new node. The source node is left as it is.'],
   'nodeClone.source': ['源节点 {name}', 'Source {name}'],

@@ -37,7 +37,7 @@ mock.module('./src/theme', () => ({
 // elevation.ts reads tokens this isolated theme mock does not carry (ELEVATION, CONTROL_HEIGHT, …).
 mock.module('./src/elevation', () => ({ elevated: () => ({}), shadowOnly: () => ({}), buttonStyle: () => ({}), buttonTextStyle: () => ({}), controlHeight: () => 40 }));
 mock.module('./src/requirements-store', () => ({ requirementsKey: (s: string) => s, readRequirements: () => [], writeRequirements: () => {} }));
-mock.module('./src/api', () => ({ fetchHubNodes: async () => ({ nodes: [] }) }));
+mock.module('./src/api', () => ({ fetchHubNodes: async () => ({ nodes: [] }), sendTask: async () => ({ ok: true }) }));
 // The picker renders AliasAvatar. The real module pulls image assets and ui-scale,
 // which this isolated theme mock does not provide.
 mock.module('./src/AliasAvatar', () => ({ default: () => null }));

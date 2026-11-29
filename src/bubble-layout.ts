@@ -38,6 +38,10 @@ export function desktopBubbleCap(desktop: boolean, paneWidth: number): { maxWidt
 }
 
 export const bubbleLayout = () => ({
+  // ChatScreen stacks a task's sent/foreign row and its reply row inside one wrapper (shared with
+  // multi-select). Keep the same spacing.md rhythm as inter-task bubbleWrap marginBottom so the
+  // reply avatar and author line never sit flush (0dp) against the previous bubble.
+  messagePair: { gap: spacing.md },
   messageRow: { flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm, width: '100%' },
   sentRow: { justifyContent: 'flex-end' },
   replyRow: { justifyContent: 'flex-start' },

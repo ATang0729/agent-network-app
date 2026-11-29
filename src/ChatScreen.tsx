@@ -3419,7 +3419,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
                     </View>
                   </Pressable>
                 ) : null}
-                <View style={selectionMode ? styles.selectBody : undefined} pointerEvents={selectionMode ? 'none' : 'auto'}>
+                <View style={[styles.messagePair, selectionMode && styles.selectBody]} pointerEvents={selectionMode ? 'none' : 'auto'}>
                 {isRecalledTask(item) ? (
                 <View style={styles.recalledRow} testID="chat-recalled-row">
                   <Text style={styles.recalledText}>{t('chat.recalled')}</Text>
@@ -4391,6 +4391,7 @@ const makeStyles = (B = bubbleLayout()) =>
   resultMeta: { color: colors.textMuted, fontSize: 11 },
   resultMetaRow: { marginBottom: 2 },
   resultSnippet: { color: colors.text, fontSize: 13 },
+  messagePair: B.messagePair,
   messageRow: B.messageRow,
   sentRow: B.sentRow,
   foreignRow: B.replyRow,

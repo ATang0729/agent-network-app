@@ -323,4 +323,33 @@ if (process.env.BUBBLE_DUMP) (await import('node:fs')).writeFileSync(process.env
 const basis0 = [...Object.entries(bubbleLayout()), ...Object.entries(markdownLayout())].filter(([, s]) => (s as Style).flexBasis === 0 || ((s as Style).flex ?? 0) > 0).map(([k]) => k);
 ck('no bubble / markdown fragment uses flexBasis 0 or flex: n', basis0.length === 0, basis0.join(','));
 
+// ── sent → reply vertical separation within one task (admin 2026-11-29 mobile screenshot) ─────────
+// ChatScreen wraps sentRow/foreignRow + replyRow inside a wrapper shared with selectionMode;
+// without `messagePair`, `bubbleWrap`'s gap is swallowed and replyRow collides at 0dp below sentRow.
+{
+  const B = bubbleLayout(), L = markdownLayout();
+  const measurePairGap = (pairStyle: Style | Style[]) => {
+    const T = new Tree();
+    const sentNode = row(T, { id: 'pair-sent', side: 'sent', md: '注：运维侧已切入 user systemd。' }, false, 390, B, L);
+    const replyNode = row(T, { id: 'pair-reply', side: 'reply', md: '收到，已核验上线。' }, false, 390, B, L);
+    const list = T.view({ padding: 16, width: 390 }, [
+      T.view({ marginBottom: 12, gap: 4 }, [
+        T.view({}, [T.view(pairStyle, [sentNode, replyNode])]),
+      ]),
+    ]);
+    list.calculateLayout(390, undefined, Direction.LTR);
+    const gap = Math.round(abs(replyNode).t - abs(sentNode).b);
+    list.freeRecursive();
+    return gap;
+  };
+  const fixedGap = measurePairGap(B.messagePair);
+  const selectModeGap = measurePairGap([B.messagePair, { flex: 1, minWidth: 0 }]);
+  const preFixGap = measurePairGap({});
+  ck('paired sent→reply rows keep spacing.md (12dp) vertical separation', fixedGap === 12, `got ${fixedGap}dp`);
+  ck('paired sent→reply rows keep 12dp separation in selection mode too', selectModeGap === 12, `got ${selectModeGap}dp`);
+  ck('control: old unstyled select wrapper collapses sent→reply gap to 0dp', preFixGap === 0, `got ${preFixGap}dp`);
+  const chatSrc = (await import('node:fs')).readFileSync(new URL('./ChatScreen.tsx', import.meta.url), 'utf8');
+  ck('ChatScreen wires styles.messagePair onto the sent+reply wrapper', chatSrc.includes('[styles.messagePair, selectionMode && styles.selectBody]') && chatSrc.includes('messagePair: B.messagePair'));
+}
+
 console.log(`\n${p}/${t} passed`); process.exit(p === t ? 0 : 1);

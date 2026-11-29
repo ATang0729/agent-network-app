@@ -820,7 +820,7 @@ export default function NodeDetailScreen({
               onStop={() => setPendingAction('stop_node')}
               onAdopt={() => setAdoptOpen(true)}
               adoptOpen={adoptOpen && control.mode !== 'managed'}
-              adoptSlot={node ? <NodeAdoptionControls key={JSON.stringify(['overview', cfg.serverUrl, cfg.token, cfg.networkId, node.node_id])} cfg={cfg} node={node} online={online} initialDialog="adopt" onRefresh={() => { void load(); }} /> : null}
+              adoptSlot={node ? <NodeAdoptionControls key={JSON.stringify(['overview', cfg.serverUrl, cfg.token, cfg.networkId, node.node_id])} cfg={cfg} node={node} online={online} hostname={node.hostname ?? s.hostname} initialDialog="adopt" onRefresh={() => { void load(); }} /> : null}
               message={actionMessage && section === 'overview' ? (
                 <Text testID="node-control-action-message" style={{ color: { ok: colors.running, warn: colors.blocked, error: colors.failed }[actionMessageTone(actionMessage)], fontSize: typeScale.small, lineHeight: 18 }}>{actionMessage}</Text>
               ) : null}
@@ -1049,7 +1049,7 @@ export default function NodeDetailScreen({
       <View>
         <SectionTitle title="危险操作" hint="操作通过公开 CommHub/anet 契约执行。停止不会删除配置；有任务处理中时 Hub 会拒绝，不会自动强制。" />
         {!readOnly ? <View style={[localStyles.dangerZone, { borderColor: colors.failed }]}>
-          {node && <NodeAdoptionControls key={JSON.stringify([cfg.serverUrl, cfg.token, cfg.networkId, node.node_id])} cfg={cfg} node={node} online={online} onRefresh={() => { void load(); }} />}
+          {node && <NodeAdoptionControls key={JSON.stringify([cfg.serverUrl, cfg.token, cfg.networkId, node.node_id])} cfg={cfg} node={node} online={online} hostname={node.hostname ?? s.hostname} onRefresh={() => { void load(); }} />}
           {node && isAdopted(node) ? null : node ? (
             <View style={{ gap: spacing.md }}>
               {/* app#196 —— hub 明确说不可控时置灰。

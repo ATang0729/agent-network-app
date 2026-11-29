@@ -16,7 +16,10 @@ registerTranslations({
   'adopt.pending': ['请求已提交，等待 daemon 确认…', 'Request submitted. Waiting for daemon confirmation…'],
   'adopt.success': ['操作已完成', 'Operation completed'],
   'adopt.uncertain': ['暂时无法确认结果。请刷新节点状态，勿重复提交。', 'Result is not confirmed. Refresh node status before retrying.'],
-  'adopt.empty': ['没有报告支持收编的 daemon。', 'No daemon reports adoption support.'],
+  'adopt.empty': ['没有报告支持收编的在线 daemon。', 'No online daemon reports adoption support.'],
+  'adopt.emptyNoHostDaemon': ['这台机器（{host}）上还没有 daemon，无法收编。请先在该机器上安装并启动 anet daemon。', 'No daemon is registered on this host ({host}). Install and start anet daemon on this machine first.'],
+  'adopt.emptyHostOffline': ['这台机器（{host}）上的 daemon 当前离线，请先启动 daemon 后再收编。', 'The daemon on this host ({host}) is currently offline. Start it before adopting.'],
+  'adopt.emptyHostUnsupported': ['这台机器（{host}）上的 daemon 暂不支持收编（请升级 anet 或配置允许收编的工作目录）。', 'The daemon on this host ({host}) does not report adoption support yet (upgrade anet or configure adoption roots).'],
   'adopt.loadingDaemons': ['正在读取 daemon 列表…', 'Loading daemons…'],
   'adopt.listFailed': ['读取 daemon 列表失败：{error}。这不代表没有可用 daemon，请重试。', 'Could not load daemons: {error}. This does not mean none are available; retry.'],
   'adopt.retry': ['重试', 'Retry'],
@@ -49,13 +52,59 @@ export function adoptionError(error: unknown): string {
   return t(`adopt.${key}`);
 }
 
+/** 主机名比较：忽略大小写和域名后缀（daemon 可能报 FQDN，节点报短名）。 */
+export function sameHost(a: string | null | undefined, b: string | null | undefined): boolean {
+  const norm = (h: string | null | undefined) => (h ?? '').trim().toLowerCase().split('.')[0];
+  return !!norm(a) && norm(a) === norm(b);
+}
+
+/** 节点所在机器上的 daemon。节点没报主机名时不按机器筛（由人挑）。 */
+export function daemonsOnHost(daemons: readonly HostSupervisorDaemon[], hostname: string | null | undefined): HostSupervisorDaemon[] {
+  return hostname && hostname.trim() ? daemons.filter(d => sameHost(d.hostname, hostname)) : [...daemons];
+}
+
+export type AdoptEmptyReason = 'no_daemon_on_host' | 'host_daemon_offline' | 'host_daemon_not_capable' | 'no_adopt_capable';
+
 /** Daemon picker state. A failed/timed-out list read is NOT "no daemon supports adoption":
  * a slow Hub (12 s client timeout) used to show that sentence and grey out the confirm button. */
 export type AdoptDaemonList =
   | { kind: 'loading' }
   | { kind: 'failed'; error: string }
-  | { kind: 'ready'; daemons: HostSupervisorDaemon[] };
-export function adoptDaemonList(result: { ok: true; daemons: HostSupervisorDaemon[] } | { ok: false; error?: string }): AdoptDaemonList {
+  | { kind: 'ready'; daemons: HostSupervisorDaemon[]; emptyReason?: AdoptEmptyReason; hostname?: string };
+
+/**
+ * 筛选可收编当前节点的候选 daemon（admin 2026-11-29 截图：Windows 节点收编弹窗列出了 3 台别的 Linux daemon，含离线）：
+ * 1. 节点有主机名时，只保留同一台机器上的 daemon（跨机不可能收编）；
+ * 2. 排除明确离线的 daemon（online === false）；
+ * 3. 只保留上报了 adopt_capable === true 的 daemon；
+ * 4. 结果为空时给出具体原因（本机无 daemon / 本机 daemon 离线 / 本机 daemon 不支持收编），不再误列跨机或离线 daemon。
+ */
+export function adoptDaemonList(
+  result: { ok: true; daemons: HostSupervisorDaemon[] } | { ok: false; error?: string },
+  hostname?: string | null,
+): AdoptDaemonList {
   if (!result.ok) return { kind: 'failed', error: result.error || 'unknown' };
-  return { kind: 'ready', daemons: result.daemons.filter(d => d.adopt_capable === true) };
+  const host = hostname?.trim() || '';
+  const onHost = daemonsOnHost(result.daemons, host || null);
+  const onlineOnHost = onHost.filter(d => d.online !== false);
+  const capable = onlineOnHost.filter(d => d.adopt_capable === true);
+  if (capable.length > 0) return { kind: 'ready', daemons: capable };
+  if (host) {
+    const emptyReason: AdoptEmptyReason =
+      onHost.length === 0 ? 'no_daemon_on_host'
+        : onlineOnHost.length === 0 ? 'host_daemon_offline'
+          : 'host_daemon_not_capable';
+    return { kind: 'ready', daemons: [], emptyReason, hostname: host };
+  }
+  return { kind: 'ready', daemons: [], emptyReason: 'no_adopt_capable' };
+}
+
+export function adoptEmptyMessage(list: Extract<AdoptDaemonList, { kind: 'ready' }>): string {
+  const host = list.hostname ?? '';
+  switch (list.emptyReason) {
+    case 'no_daemon_on_host': return t('adopt.emptyNoHostDaemon', { host });
+    case 'host_daemon_offline': return t('adopt.emptyHostOffline', { host });
+    case 'host_daemon_not_capable': return t('adopt.emptyHostUnsupported', { host });
+    default: return t('adopt.empty');
+  }
 }

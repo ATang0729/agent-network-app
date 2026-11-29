@@ -2,23 +2,31 @@ import { useEffect, useRef, useState } from 'react';
 import { Pressable, View } from 'react-native';
 import { Text, TextInput } from './ui-text';
 import { adoptKnownNode, fetchHostSupervisors, fetchNodeLifecycleRequest, runNodeLifecycleAction, type HostSupervisorDaemon, type HubConfig, type HubNode, type NodeLifecycleRequest } from './api';
-import { adoptDaemonList, adoptionError, adoptionOutcome, adoptionSupported, isAdopted, type AdoptDaemonList } from './node-adoption';
+import { adoptDaemonList, adoptEmptyMessage, adoptionError, adoptionOutcome, adoptionSupported, isAdopted, type AdoptDaemonList } from './node-adoption';
 import { useTranslation } from './i18n-react';
 import { colors, radius } from './theme';
 import { nodeIsDown } from './node-danger-actions';
 
 /** Parent keys this component by Hub/account/network/node, isolating late results. */
 /** initialDialog:从「概览 → 交给守护进程管理」进来时直接打开收编对话框(board #694),不用再点一次入口。 */
-export default function NodeAdoptionControls({ cfg, node, online, onRefresh, initialDialog, initialPath }: { cfg: HubConfig; node: HubNode; online: boolean; onRefresh: () => void; initialDialog?: 'adopt'; /** 节点自报的工作目录：有就预填，用户不用自己输。 */ initialPath?: string | null }) {
+export default function NodeAdoptionControls({ cfg, node, online, onRefresh, initialDialog, initialPath, hostname }: { cfg: HubConfig; node: HubNode; online: boolean; onRefresh: () => void; initialDialog?: 'adopt'; /** 节点自报的工作目录：有就预填，用户不用自己输。 */ initialPath?: string | null; /** 节点所在主机名（node.hostname ?? session.hostname）：只列同机在线 daemon。 */ hostname?: string | null }) {
   const { t } = useTranslation();
+  const targetHostname = hostname ?? node.hostname ?? null;
   const [dialog, setDialog] = useState<'adopt' | 'start' | 'stop' | null>(initialDialog ?? null);
   const [list, setList] = useState<AdoptDaemonList>({ kind: 'loading' });
   const [listAttempt, setListAttempt] = useState(0);
   const daemons: HostSupervisorDaemon[] = list.kind === 'ready' ? list.daemons : [];
   const [daemon, setDaemon] = useState(''), [path, setPath] = useState(initialPath ?? '');
   const [message, setMessage] = useState('');
-  // 只有一台能收编的守护进程时直接选上（少问一步）；多台时仍让用户选。
-  useEffect(() => { if (!daemon && list.kind === 'ready' && list.daemons.length === 1) setDaemon(list.daemons[0].daemon_node_id); }, [list, daemon]);
+  // 只有一台能收编的同机守护进程时直接选上（少问一步）；候选变化后若旧选择不在列表里则清掉。
+  useEffect(() => {
+    if (list.kind !== 'ready') return;
+    if (daemon && !list.daemons.some(d => d.daemon_node_id === daemon)) {
+      setDaemon(list.daemons.length === 1 ? list.daemons[0].daemon_node_id : '');
+    } else if (!daemon && list.daemons.length === 1) {
+      setDaemon(list.daemons[0].daemon_node_id);
+    }
+  }, [list, daemon]);
   const [pending, setPending] = useState<{ kind: NodeLifecycleRequest['kind']; id: string } | null>(node.adoption?.status === 'pending' ? { kind: 'adopt', id: node.adoption.request_id } : null);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false), alive = useRef(true), refresh = useRef(onRefresh);
@@ -29,10 +37,10 @@ export default function NodeAdoptionControls({ cfg, node, online, onRefresh, ini
     let cancelled = false;
     setList({ kind: 'loading' });
     void fetchHostSupervisors(cfg).then(r => {
-      if (!cancelled) setList(adoptDaemonList(r));
+      if (!cancelled) setList(adoptDaemonList(r, targetHostname));
     }).catch((e: unknown) => { if (!cancelled) setList({ kind: 'failed', error: e instanceof Error ? e.message : String(e) }); });
     return () => { cancelled = true; };
-  }, [dialog, listAttempt, cfg.serverUrl, cfg.token, cfg.networkId]);
+  }, [dialog, listAttempt, cfg.serverUrl, cfg.token, cfg.networkId, targetHostname]);
   useEffect(() => {
     if (!pending) return;
     let cancelled = false; let timer: ReturnType<typeof setTimeout>;
@@ -85,7 +93,7 @@ export default function NodeAdoptionControls({ cfg, node, online, onRefresh, ini
       {dialog === 'adopt' && <>
         {list.kind === 'loading' ? <Text testID="adopt-daemons-loading" style={{ color: colors.textMuted }}>{t('adopt.loadingDaemons')}</Text>
           : list.kind === 'failed' ? <><Text testID="adopt-daemons-failed" style={{ color: colors.text }}>{t('adopt.listFailed', { error: list.error })}</Text>{button('adopt-daemons-retry', t('adopt.retry'), () => setListAttempt(n => n + 1), busy)}</>
-          : daemons.length ? daemons.map(d => button(`adopt-daemon-${d.daemon_node_id}`, `${daemon === d.daemon_node_id ? '✓ ' : ''}${d.alias}`, () => setDaemon(d.daemon_node_id), busy)) : <Text style={{ color: colors.textMuted }}>{t('adopt.empty')}</Text>}
+          : daemons.length ? daemons.map(d => button(`adopt-daemon-${d.daemon_node_id}`, `${daemon === d.daemon_node_id ? '✓ ' : ''}${d.alias}`, () => setDaemon(d.daemon_node_id), busy)) : <Text testID="adopt-daemons-empty" style={{ color: colors.textMuted }}>{adoptEmptyMessage(list)}</Text>}
         <TextInput testID="adopt-workdir" accessibilityLabel={t('adopt.path')} placeholder={t('adopt.path')} value={path} onChangeText={setPath} editable={!busy} style={{ color: colors.text, borderColor: colors.border, borderWidth: 1, borderRadius: radius.item, minHeight: 44, padding: 10 }} />
       </>}
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>{button('adopt-confirm', t(dialog === 'adopt' ? 'adopt.confirm' : `adopt.${dialog}`), () => void submit(), busy || (dialog === 'adopt' && (!daemon || !path.trim())))}{button('adopt-cancel', t('adopt.cancel'), () => setDialog(null), busy)}</View>

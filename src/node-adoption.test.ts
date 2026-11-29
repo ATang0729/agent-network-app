@@ -1,4 +1,4 @@
-import { adoptionSupported, isAdopted, adoptionOutcome, adoptionError, adoptDaemonList } from './node-adoption';
+import { adoptionSupported, isAdopted, adoptionOutcome, adoptionError, adoptDaemonList, adoptEmptyMessage } from './node-adoption';
 import { adoptKnownNode, fetchNodeLifecycleRequest, runNodeLifecycleAction, type HubConfig, type HubNode } from './api';
 import { readFileSync } from 'node:fs';
 import { nodeIsDown } from './node-danger-actions';
@@ -65,6 +65,50 @@ ck('list failure without text still failed',adoptDaemonList({ok:false}).kind==='
 const ready=adoptDaemonList({ok:true,daemons:[{daemon_node_id:'d1',alias:'a',hostname:'h',adopt_capable:true} as any,{daemon_node_id:'d2',alias:'b',hostname:'h',adopt_capable:false} as any,{daemon_node_id:'d3',alias:'c',hostname:'h'} as any]});
 ck('ready keeps only adopt_capable daemons',ready.kind==='ready'&&ready.daemons.map(d=>d.daemon_node_id).join()==='d1');
 ck('empty ready list is a real empty',(()=>{const r=adoptDaemonList({ok:true,daemons:[]});return r.kind==='ready'&&r.daemons.length===0;})());
+
+// admin 2026-11-29 截图：收编只应列出当前节点所在机器且在线的支持收编 daemon，不该倒出跨机或离线 daemon。
+{
+  const fleet = [
+    { daemon_node_id: 'd-aws', alias: 'daemon-aws-dev', hostname: 'ip-172-31-32-91', online: true, adopt_capable: true },
+    { daemon_node_id: 'd-dev', alias: 'daemon-dev', hostname: 'iZrj93pr2rcf5r2y9uo1oyZ', online: true, adopt_capable: true },
+    { daemon_node_id: 'd-vdev', alias: 'daemon-vdev', hostname: 'vansin-dev-64g-1t', online: false, adopt_capable: true },
+    { daemon_node_id: 'd-win', alias: 'daemon-tmwork', hostname: 'T03G2601136719', online: true, adopt_capable: false },
+  ] as any[];
+  const winUnsupported = adoptDaemonList({ ok: true, daemons: fleet }, 'T03G2601136719');
+  ck('cross-host Linux daemons excluded for Windows host; reports host_daemon_not_capable',
+    winUnsupported.kind === 'ready' && winUnsupported.daemons.length === 0 && winUnsupported.emptyReason === 'host_daemon_not_capable' && adoptEmptyMessage(winUnsupported).includes('T03G2601136719'));
+
+  const sameHostCapable = adoptDaemonList({ ok: true, daemons: [...fleet, { daemon_node_id: 'd-win-ok', alias: 'daemon-win-ok', hostname: 't03g2601136719.corp.local', online: true, adopt_capable: true } as any] }, 'T03G2601136719');
+  ck('same-host matching ignores case and FQDN suffix and excludes other hosts',
+    sameHostCapable.kind === 'ready' && sameHostCapable.daemons.map(d => d.daemon_node_id).join() === 'd-win-ok');
+
+  const noHostDaemon = adoptDaemonList({ ok: true, daemons: fleet }, 'MY-LAPTOP');
+  ck('no daemon on node host → empty with no_daemon_on_host',
+    noHostDaemon.kind === 'ready' && noHostDaemon.daemons.length === 0 && noHostDaemon.emptyReason === 'no_daemon_on_host' && adoptEmptyMessage(noHostDaemon).includes('MY-LAPTOP'));
+
+  const hostOffline = adoptDaemonList({ ok: true, daemons: fleet }, 'vansin-dev-64g-1t');
+  ck('offline daemon on same host excluded → host_daemon_offline',
+    hostOffline.kind === 'ready' && hostOffline.daemons.length === 0 && hostOffline.emptyReason === 'host_daemon_offline' && adoptEmptyMessage(hostOffline).includes('离线'));
+
+  const unknownHost = adoptDaemonList({ ok: true, daemons: fleet }, null);
+  ck('without hostname, offline daemons are still excluded',
+    unknownHost.kind === 'ready' && unknownHost.daemons.map(d => d.daemon_node_id).join() === 'd-aws,d-dev');
+
+  setLanguagePreference('en');
+  ck('en empty messages include host',
+    adoptEmptyMessage(noHostDaemon as any).includes('MY-LAPTOP')
+    && adoptEmptyMessage(hostOffline as any).includes('offline')
+    && adoptEmptyMessage(winUnsupported as any).includes('T03G2601136719'));
+  setLanguagePreference('zh');
+}
+
 const src=readFileSync(new URL('./NodeAdoptionControls.tsx',import.meta.url),'utf8');
 ck('controls render failed state with retry',src.includes("adopt-daemons-failed")&&src.includes("adopt-daemons-retry")&&src.includes("adopt.listFailed"));
+ck('controls pass node hostname to adoptDaemonList and render specific empty message',
+  src.includes('adoptDaemonList(r, targetHostname)') && src.includes('adoptEmptyMessage(list)') && src.includes('adopt-daemons-empty'));
+const forkSrc=readFileSync(new URL('./ChatForkPalette.tsx',import.meta.url),'utf8');
+ck('ChatForkPalette passes node/session hostname to NodeAdoptionControls',
+  forkSrc.includes('hostname={sourceNode!.hostname ?? sessionHostname}'));
+ck('NodeDetailScreen passes node/session hostname to both NodeAdoptionControls slots',
+  (source.match(/<NodeAdoptionControls\b[^>]*hostname=\{node\.hostname \?\? s\.hostname\}/g) ?? []).length === 2);
 console.log(`${p}/${t}`);

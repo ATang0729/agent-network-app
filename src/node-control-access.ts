@@ -15,7 +15,8 @@
 import type { HostSupervisorDaemon, HubNode } from './api';
 import type { DangerActions } from './node-danger-actions';
 import { nodeIsDown } from './node-danger-actions';
-import { adoptionSupported, isAdopted } from './node-adoption';
+import { adoptionSupported, daemonsOnHost, isAdopted, sameHost } from './node-adoption';
+export { daemonsOnHost, sameHost };
 import { registerTranslations, t } from './i18n';
 
 registerTranslations({
@@ -56,17 +57,6 @@ export interface NodeControlInput {
   daemons: readonly HostSupervisorDaemon[] | undefined;
   /** 收编要求明确的网络(NodeAdoptionControls 同样要求)。 */
   networkId?: string | null;
-}
-
-/** 主机名比较:忽略大小写和域名后缀(daemon 可能报 FQDN,节点报短名)。 */
-export function sameHost(a: string | null | undefined, b: string | null | undefined): boolean {
-  const norm = (h: string | null | undefined) => (h ?? '').trim().toLowerCase().split('.')[0];
-  return !!norm(a) && norm(a) === norm(b);
-}
-
-/** 节点所在机器上的 daemon。节点没报主机名时不按机器筛(收编对话框里由人挑)。 */
-export function daemonsOnHost(daemons: readonly HostSupervisorDaemon[], hostname: string | null | undefined): HostSupervisorDaemon[] {
-  return hostname && hostname.trim() ? daemons.filter(d => sameHost(d.hostname, hostname)) : [...daemons];
 }
 
 export function nodeControlView(input: NodeControlInput): NodeControlView {

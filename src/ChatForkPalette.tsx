@@ -21,6 +21,7 @@ export default function ChatForkPalette({ cfg, alias, onClose }: { cfg: HubConfi
   const [sourceNode, setSourceNode] = useState<HubNode | null>(null);
   const [online, setOnline] = useState(false);
   const [projectDir, setProjectDir] = useState<string | null>(null);
+  const [sessionHostname, setSessionHostname] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let live = true;
@@ -33,6 +34,7 @@ export default function ChatForkPalette({ cfg, alias, onClose }: { cfg: HubConfi
       setSourceNode(session?.node_id ? all.find(n => n.node_id === session.node_id) ?? null : null);
       setOnline(!!session && session.status !== 'offline');
       setProjectDir(session?.project_dir ?? null);
+      setSessionHostname(session?.hostname ?? null);
     }).catch(error => { if (live) setResult({ ok: false, error: String(error?.message ?? error) }); });
     return () => { live = false; };
   }, [cfg, alias, attempt]);
@@ -42,6 +44,7 @@ export default function ChatForkPalette({ cfg, alias, onClose }: { cfg: HubConfi
     <View style={{ gap: 8, paddingHorizontal: 16, paddingBottom: 8 }}>
       <Text style={{ color: colors.textSecondary, fontSize: 13, lineHeight: 18 }} testID="chat-fork-adopt-hint">{t('chat.forkAdoptHint')}</Text>
       <NodeAdoptionControls key={`fork-adopt:${sourceNode!.node_id}`} cfg={cfg} node={sourceNode!} online={online}
+        hostname={sourceNode!.hostname ?? sessionHostname}
         onRefresh={() => setAttempt(a => a + 1)} initialDialog="adopt" initialPath={projectDir} />
     </View>
   ) : null;

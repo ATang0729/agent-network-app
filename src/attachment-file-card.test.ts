@@ -161,5 +161,5 @@ assert.ok(card.includes('<Ionicons name={file.icon}') && card.includes('file.bad
 assert.ok(!card.includes('foldCut'), 'legacy CSS dog-ear fold hack is removed');
 assert.ok(desktop.indexOf('busy.current = true') < desktop.indexOf('await chooseSavePath(name)'));
 assert.ok(!desktop.includes('openPath') && !desktop.includes('shell'));
-assert.ok(native.includes('await runNativeDownload(serverUrl, token, fileId, name, resolvedMime, size, etaLabel)') && native.includes('await Sharing.shareAsync(local'));
+assert.ok(native.includes('await runNativeDownload(serverUrl, token, fileId, name, resolvedMime, size, etaLabel)') && native.includes('await prepareNativeShareUri(local, serverUrl, token, fileId, name, resolvedMime)') && native.includes('await Sharing.shareAsync(shareUri'));
 console.log('attachment file card: pure model, metadata, browser transport and wiring checks passed');

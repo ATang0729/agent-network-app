@@ -25,10 +25,13 @@
 import {
   ATTACHMENT_CACHE_SCHEMA,
   downloadAttachmentWith,
+  prepareNamedShareUriWith,
   purgeLegacyAttachmentCacheWith,
+  sanitizeShareFilename,
   cachePathIn,
   attachmentCacheScope,
   type DownloadFs,
+  type ShareFs,
 } from './attach-download';
 
 let pass = 0, total = 0;
@@ -318,6 +321,119 @@ const run = async () => {
     ck('并发失败 → 两个调用都拿到失败', r.every(x => x.status === 'rejected'));
     await downloadAttachmentWith(fs, CACHE, 'http://h', 'tok', 'vid2', 'v.mp4', 'video/mp4').catch(() => {});
     ck('失败后重试 → 不会挂在已结束的那一份上, 真的重下', calls.download === 2);
+  }
+
+  // ── 10) admin 2026-11-29「点击文件出来之后那个名字不对劲」：原生分享用真实文件名而非 att-<hash> ──
+  {
+    const cnPptx = 'ANet_AWS_S3中转现状测试密钥与风险全景汇报_2026-11-29.pptx';
+    ck('sanitizeShareFilename 保留中文真实文件名与后缀',
+      sanitizeShareFilename(cnPptx, 'application/vnd.openxmlformats-officedocument.presentationml.presentation') === cnPptx);
+    ck('sanitizeShareFilename 剥离路径穿越与非法字符',
+      sanitizeShareFilename('../../evil/dir/a:b*c?d<e>f|g\0.pdf', 'application/pdf') === 'a_b_c_d_e_f_g.pdf');
+    ck('sanitizeShareFilename 无后缀时从缓存路径/MIME 补齐扩展名',
+      sanitizeShareFilename('季度总结', 'application/pdf', '/cache/att-abc.pdf') === '季度总结.pdf');
+    ck('sanitizeShareFilename 空名或纯点回退 attachment<ext>',
+      sanitizeShareFilename('.../', 'application/pdf', '/cache/att-abc.pdf') === 'attachment.pdf');
+    const longCn = `${'长标题测试'.repeat(30)}.pptx`;
+    const clamped = sanitizeShareFilename(longCn, undefined, '/cache/att-x.pptx');
+    ck('sanitizeShareFilename 超长中文名按 UTF-8 字节截断并保留 .pptx 后缀',
+      clamped.endsWith('.pptx') && Buffer.byteLength(clamped, 'utf8') <= 180);
+
+    const shareFiles = new Map<string, string>();
+    const cachedPpt = scopedPath(CACHE, '73fe268a7e134f48', cnPptx);
+    shareFiles.set(cachedPpt, GOOD_BODY);
+    let copyCount = 0;
+    const shareFs: ShareFs = {
+      async getInfoAsync(uri) {
+        const b = shareFiles.get(uri);
+        return b !== undefined ? { exists: true, size: Buffer.byteLength(b) } : { exists: false };
+      },
+      async makeDirectoryAsync() {},
+      async copyAsync({ from, to }) {
+        copyCount++;
+        const b = shareFiles.get(from);
+        if (b === undefined) throw new Error('ENOENT');
+        shareFiles.set(to, b);
+      },
+      async deleteAsync(uri) { shareFiles.delete(uri); },
+    };
+
+    const staged = await prepareNamedShareUriWith(shareFs, CACHE, cachedPpt, {
+      serverUrl: 'http://h',
+      token: 'tok',
+      fileId: '73fe268a7e134f48',
+      name: cnPptx,
+      mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    });
+    ck('prepareNamedShareUriWith 产出真实文件名 basename（不再露出 att-<scope>-<id>）',
+      staged.endsWith(`/${cnPptx}`) && staged.includes('/att-share/') && !staged.endsWith('.v'));
+    ck('prepareNamedShareUriWith 字节内容完整复制', shareFiles.get(staged) === GOOD_BODY && copyCount === 1);
+
+    const stagedAgain = await prepareNamedShareUriWith(shareFs, CACHE, cachedPpt, {
+      serverUrl: 'http://h',
+      token: 'tok',
+      fileId: '73fe268a7e134f48',
+      name: cnPptx,
+      mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    });
+    ck('prepareNamedShareUriWith 二次点击同大小直接复用不重复拷贝', stagedAgain === staged && copyCount === 1);
+
+    const otherCached = scopedPath(CACHE, 'other99999999999', cnPptx);
+    shareFiles.set(otherCached, `${GOOD_BODY}diff`);
+    const otherStaged = await prepareNamedShareUriWith(shareFs, CACHE, otherCached, {
+      serverUrl: 'http://h',
+      token: 'tok',
+      fileId: 'other99999999999',
+      name: cnPptx,
+    });
+    ck('prepareNamedShareUriWith 同名不同 fileId 目录隔离不互撞',
+      otherStaged !== staged && otherStaged.endsWith(`/${cnPptx}`));
+
+    const failingFs: ShareFs = {
+      ...shareFs,
+      async copyAsync() { throw new Error('ENOSPC'); },
+    };
+    const fallbackUri = await prepareNamedShareUriWith(failingFs, CACHE, cachedPpt, {
+      serverUrl: 'http://h',
+      token: 'tok',
+      fileId: 'failcopy12345678',
+      name: cnPptx,
+    });
+    ck('prepareNamedShareUriWith 拷贝失败时优雅降级回原缓存路径不阻断打开', fallbackUri === cachedPpt);
+
+    // URI-aware Android/iOS file:// mock reproducing Uri.parse(url).path decoding
+    const uriDisk = new Map<string, string>();
+    const parseFileUriPath = (u: string): string => {
+      const parsed = new URL(u);
+      return decodeURIComponent(parsed.pathname);
+    };
+    const fileCacheDir = 'file:///data/user/0/app/cache/';
+    const fileCachedSrc = `${fileCacheDir}att-scope-hash1.pdf`;
+    uriDisk.set(parseFileUriPath(fileCachedSrc), GOOD_BODY);
+    const uriAwareFs: ShareFs = {
+      async getInfoAsync(u) {
+        const b = uriDisk.get(parseFileUriPath(u));
+        return b !== undefined ? { exists: true, size: Buffer.byteLength(b) } : { exists: false };
+      },
+      async makeDirectoryAsync() {},
+      async copyAsync({ from, to }) {
+        const b = uriDisk.get(parseFileUriPath(from));
+        if (b === undefined) throw new Error('ENOENT');
+        uriDisk.set(parseFileUriPath(to), b);
+      },
+      async deleteAsync(u) { uriDisk.delete(parseFileUriPath(u)); },
+    };
+    const trickyName = 'report#1 100%完成%20final.pdf';
+    const trickyUri = await prepareNamedShareUriWith(uriAwareFs, fileCacheDir, fileCachedSrc, {
+      serverUrl: 'http://h',
+      token: 'tok',
+      fileId: 'tricky1234567890',
+      name: trickyName,
+      mime: 'application/pdf',
+    });
+    const decodedDiskPath = parseFileUriPath(trickyUri);
+    ck('file:// URI 编码：含 # / % / 空格 / 中文的文件名经 Uri.parse 解码后落盘与原名逐字一致',
+      trickyUri.includes('%23') && trickyUri.includes('%2520') && decodedDiskPath.endsWith(`/${trickyName}`) && uriDisk.get(decodedDiskPath) === GOOD_BODY);
   }
 
   console.log(`\n${pass}/${total} passed`);

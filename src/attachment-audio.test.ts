@@ -142,7 +142,7 @@ assert.ok(chat.includes('a.isAudio && a.needsAuth && a.uri && Platform.OS === \'
 assert.ok(dm.includes('if (a.needsAuth && isPlayableAudio(a.name, a.mime))') && dm.includes('<AuthedAudio') && dm.includes('<AttachmentAudioDesktop'));
 assert.ok(sched.includes('if (a.isAudio && Platform.OS !== \'web\')') && sched.includes('<AuthedAudio') && sched.includes('<AttachmentAudioDesktop'));
 assert.ok(nativeAudio.includes('playsInSilentMode: true') && nativeAudio.includes('allowsRecording: false'), 'iOS silent switch & post-recording speaker routing must be configured');
-assert.ok(nativeAudio.includes('runNativeDownload(') && nativeAudio.includes('Sharing.shareAsync('), 'native audio reuses shared download cache and keeps Share/Save');
+assert.ok(nativeAudio.includes('runNativeDownload(') && nativeAudio.includes('prepareNativeShareUri(') && nativeAudio.includes('Sharing.shareAsync(shareUri'), 'native audio reuses shared download cache and stages human filename before Share/Save');
 assert.ok(desktopAudio.includes('downloadAuthedBytes(appFetch, uri, token') && desktopAudio.includes('URL.revokeObjectURL'), 'desktop/web audio uses authed bytes + blob URL cleanup');
 assert.ok(!audioCard.includes('@expo/vector-icons'), 'AttachmentAudioCard must import Ionicons from ./icons');
 assert.ok(recorder.includes('stopAllAudioPlayback()'), 'voice recorder pauses inline audio playback on start');

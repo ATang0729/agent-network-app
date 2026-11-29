@@ -122,7 +122,7 @@ import { elevated } from './elevation';
 import { actionMessageTone, dangerActions, START_OUTCOME_MESSAGE, START_SUBMITTED_MESSAGE, START_WAIT_MS, startErrorMessage, startWatchOutcome } from './node-danger-actions';
 import CloneNodeDialog, { CloneNodeButton } from './CloneNodeDialog';
 import SourceForkDialog from './SourceForkDialog';
-import { cloneAvailability, cloneNoticeMessage } from './node-clone';
+import { cloneAvailability, cloneNoticeMessage, supportsNodeSourceFork } from './node-clone';
 import { isHostSupervisorNode } from './daemon-node';
 import { getHubStorageSnapshot, subscribeHubStorage } from './hub-storage';
 import './i18n-node-clone';
@@ -835,9 +835,11 @@ export default function NodeDetailScreen({
             <SectionTitle title={t('nodeClone.title')} hint={t('nodeClone.sectionHint')} />
             <View testID="node-clone-card" style={[card, { paddingVertical: spacing.md, gap: spacing.sm }]}>
               <Text style={{ color: colors.textSecondary, fontSize: typeScale.body, lineHeight: 20 }}>{t('nodeClone.cardBody')}</Text>
-              <View style={{ flexDirection: 'row' }}>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
                 <CloneNodeButton testID="node-clone-open" disabled={!cloneGate.enabled} onPress={() => { setCloneNotice(null); setCloneOpen(true); }} />
-                <CloneNodeButton testID="node-clone-fork-open" disabled={false} onPress={() => setSourceForkOpen(true)} />
+                {supportsNodeSourceFork({ runtime: node?.runtime, agent: s?.agent, opencodeGeneration: node?.opencode_generation, sessionId: s?.session_id }) ? (
+                  <CloneNodeButton testID="node-clone-fork-open" label={t('nodeClone.forkOpen')} tone="neutral" disabled={false} onPress={() => setSourceForkOpen(true)} />
+                ) : null}
               </View>
               {cloneGate.reasonKey ? (
                 <Text testID="node-clone-reason" style={{ color: colors.textMuted, fontSize: typeScale.small, lineHeight: 18 }}>{t(cloneGate.reasonKey)}</Text>

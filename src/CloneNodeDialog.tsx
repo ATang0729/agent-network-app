@@ -27,18 +27,30 @@ import { buttonStyle, buttonTextStyle } from './elevation';
 import { nodeActionVisual } from './node-action-visual';
 import { PaletteOverlay, makePaletteStyles } from './palette-kit';
 
-export function CloneNodeButton({ testID, disabled, onPress }: { testID: string; disabled?: boolean; onPress: () => void }) {
+export function CloneNodeButton({
+  testID,
+  disabled,
+  label,
+  tone = 'primary',
+  onPress,
+}: {
+  testID: string;
+  disabled?: boolean;
+  label?: string;
+  tone?: 'primary' | 'neutral';
+  onPress: () => void;
+}) {
   useTranslation();
   const visual = nodeActionVisual({
     card: colors.card, border: colors.border, textSecondary: colors.textSecondary,
     blocked: colors.blocked, failed: colors.failed, accent: colors.accent,
-  }, 'primary');
-  const label = t('nodeClone.title');
+  }, tone);
+  const text = label ?? t('nodeClone.title');
   return (
     <Pressable
       testID={testID}
       accessibilityRole="button"
-      accessibilityLabel={label}
+      accessibilityLabel={text}
       accessibilityState={{ disabled: !!disabled }}
       disabled={disabled}
       onPress={disabled ? undefined : onPress}
@@ -54,7 +66,7 @@ export function CloneNodeButton({ testID, disabled, onPress }: { testID: string;
         backgroundColor: visual.backgroundColor,
       }, disabled && { opacity: 0.4 }, pressed && !disabled && { opacity: 0.85 }]}
     >
-      <Text style={{ color: visual.textColor, fontSize: typeScale.body, fontWeight: weight.strong }}>{label}</Text>
+      <Text style={{ color: visual.textColor, fontSize: typeScale.body, fontWeight: weight.strong }}>{text}</Text>
     </Pressable>
   );
 }

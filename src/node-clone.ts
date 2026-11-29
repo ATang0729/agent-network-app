@@ -110,6 +110,23 @@ export function cloneAvailability(input: {
   return { enabled: true, reasonKey: null };
 }
 
+/**
+ * Only OpenCode V2 nodes with an active session can use SourceForkDialog (NodeSourcePalette).
+ * Non-OpenCode runtimes (Antigravity / Claude / Codex / Grok) clone via CloneNodeDialog instead;
+ * hiding the secondary fork button avoids showing two confusing clone buttons side-by-side.
+ */
+export function supportsNodeSourceFork(input: {
+  runtime?: string | null;
+  agent?: string | null;
+  opencodeGeneration?: string | null;
+  sessionId?: string | null;
+}): boolean {
+  if (!input.sessionId?.trim()) return false;
+  if (input.opencodeGeneration === 'v2') return true;
+  const rt = `${input.runtime ?? ''} ${input.agent ?? ''}`.toLowerCase();
+  return rt.includes('opencode');
+}
+
 function fitName(base: string, suffix: string): string | null {
   const budget = NODE_NAME_MAX_CHARS - [...suffix].length;
   if (budget < 1) return null;

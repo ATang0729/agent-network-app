@@ -12,6 +12,7 @@ import {
   interpretCloneReply,
   isCloneToolMissing,
   suggestCloneName,
+  supportsNodeSourceFork,
   type CloneDialogResult,
   type CloneNodeArgs,
   type CloneSource,
@@ -113,6 +114,18 @@ const secretDenied = interpretCloneReply({ kind: 'payload', payload: { ok: false
 const okWithSecrets = interpretCloneReply({ kind: 'payload', payload: { ok: true, request_id: 'req_2', child_name: 'planner-copy-2', copy_session: false, copy_secrets: false, workdir_policy: 'share_source' } }, { ...preview, copy_secrets: true });
 ck('secret_admin_required maps to nodeClone.error.secretAdmin and reply propagates copy_secrets', !secretDenied.ok && !secretDenied.demo && secretDenied.errorKey === 'nodeClone.error.secretAdmin' && cloneErrorKey('secret_admin_required') === 'nodeClone.error.secretAdmin' && okWithSecrets.ok && okWithSecrets.copy_secrets === false);
 ck('dialog renders copy_secrets toggle defaulting ON and api forwards copy_secrets', dialog.includes('useState(true)') && dialog.includes('testID="clone-node-copy-secrets"') && dialog.includes("t('nodeClone.copySecrets')") && api.includes('copy_secrets: req.copy_secrets') && nodeCloneTranslations['nodeClone.copySecrets'][0].length > 0 && nodeCloneTranslations['nodeClone.copySecrets'][1].length > 0 && nodeCloneTranslations['nodeClone.error.secretAdmin'][0].length > 0 && nodeCloneTranslations['nodeClone.error.secretAdmin'][1].length > 0);
+
+ck('supportsNodeSourceFork enables secondary fork button only for OpenCode V2 with active session',
+  supportsNodeSourceFork({ runtime: 'opencode-cli', opencodeGeneration: 'v2', sessionId: 'ses_1' }) === true
+  && supportsNodeSourceFork({ runtime: 'antigravity-acp', agent: 'agent-node:antigravity', sessionId: 'uuid-1' }) === false
+  && supportsNodeSourceFork({ runtime: 'claude-code-cli', sessionId: 'uuid-2' }) === false
+  && supportsNodeSourceFork({ runtime: 'opencode-cli', opencodeGeneration: 'v2', sessionId: null }) === false);
+ck('node detail gives fork button a distinct label + neutral tone and gates it via supportsNodeSourceFork',
+  nodeCloneTranslations['nodeClone.forkOpen'][0] !== nodeCloneTranslations['nodeClone.title'][0]
+  && nodeCloneTranslations['nodeClone.forkOpen'][1] !== nodeCloneTranslations['nodeClone.title'][1]
+  && detail.includes('supportsNodeSourceFork(')
+  && detail.includes("label={t('nodeClone.forkOpen')}")
+  && detail.includes('tone="neutral"'));
 
 console.log(`${passed}/${total} passed`);
 process.exit(passed === total ? 0 : 1);

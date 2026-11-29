@@ -642,6 +642,11 @@ jobs:
           releaseBody: |-
             macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.
 
+            What's new in 0.2.639:
+
+            - 改进：折叠屏/平板的左栏可在 180–320dp 间拖动，拖到最左松手即收起；顶栏新增一键收起/展开按钮，折叠后从左边缘右滑可恢复；宽窄与收起状态按横竖屏分别记住。
+            - 修复：同一个任务里「发送气泡」与「回复行」之间的间距恢复 12dp（多选模式下原本被吃成 0dp，导致作者·时间贴近上一条气泡）；节点详情里重复出现的「复制节点」按钮也去掉了。
+
             What's new in 0.2.638:
 
             - 新功能：聊天 Fork 支持 Antigravity（agy），优化密钥、Skills、规则与上下文默认项的交互。

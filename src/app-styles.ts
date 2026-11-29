@@ -112,11 +112,14 @@ const makeStyles = () =>
   navContent: { flex: 1, minWidth: 0 },
   // Android wide (foldable unfolded / tablet) list + detail — see src/wide-layout.ts.
   twoPane: { flex: 1, flexDirection: 'row', minHeight: 0 },
-  twoPaneList: { borderRightWidth: 1, borderRightColor: colors.border },
+  twoPaneList: { borderRightWidth: 1, borderRightColor: colors.border, overflow: 'hidden' },
+  twoPaneListCollapsed: { borderRightWidth: 0, overflow: 'hidden' },
   twoPaneDetail: { flex: 1, minWidth: 0 },
   twoPaneEmpty: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: spacing.sm, paddingHorizontal: spacing.lg },
   twoPaneEmptyTitle: { color: colors.textSecondary, fontSize: 16, fontWeight: '600' },
   twoPaneEmptyHint: { color: colors.textMuted, fontSize: 13, textAlign: 'center' },
+  twoPaneExpandBtn: { ...buttonStyle('primary'), marginTop: spacing.sm, flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
+  twoPaneExpandBtnText: { ...buttonTextStyle('primary') },
   card: {
     flexDirection: 'row',
     alignItems: 'center',

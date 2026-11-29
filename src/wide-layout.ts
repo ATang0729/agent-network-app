@@ -114,15 +114,25 @@ export function chooseAppLayout({ os, tauri, userAgent = '', width, height, isPa
 
 /** Default list pane width (dp) before the user drags the divider. */
 export const LIST_PANE_DEFAULT_WIDTH = 320;
-/** Narrowest list: 44 dp avatar + a readable name + the time column. */
-export const LIST_PANE_MIN_WIDTH = 260;
+/** Narrowest expanded list: compact avatar + name strip (hides search box & long preview). */
+export const LIST_PANE_MIN_WIDTH = 180;
+/** Below or equal to this width (dp), AgentsScreen switches to compact narrow rows (avatar + name). */
+export const LIST_PANE_COMPACT_MAX_WIDTH = 210;
+/** Dragging left past this threshold (dp) snaps the list pane collapsed to 0 dp. */
+export const LIST_PANE_COLLAPSE_THRESHOLD = 140;
+/** Swiping right from the collapsed left edge by at least this distance (dp) snaps the list back open. */
+export const LIST_PANE_EDGE_EXPAND_THRESHOLD = 48;
 export const LIST_PANE_MAX_WIDTH = 420;
 /** The chat never gets narrower than this because of the list (a phone-width column). */
 export const CHAT_PANE_MIN_WIDTH = 320;
 
+/** True when an expanded two-pane list is narrowed into its compact avatar + name mode. */
+export const isCompactListPaneWidth = (width: number): boolean =>
+  Number.isFinite(width) && width > 0 && width <= LIST_PANE_COMPACT_MAX_WIDTH;
+
 /**
  * Left (list) pane width for an area `areaWidth` dp wide (the width beside the rail).
- * `preferred` is the user's dragged width (or the default). Always within
+ * `preferred` is the user's dragged expanded width (or the default). Always within
  * [LIST_PANE_MIN_WIDTH, LIST_PANE_MAX_WIDTH]; below that, also leaves the chat at least
  * CHAT_PANE_MIN_WIDTH — except that the list never drops under its own minimum.
  */
@@ -133,11 +143,49 @@ export function twoPaneListWidth(areaWidth: number, preferred: number = LIST_PAN
   return Math.round(Math.max(LIST_PANE_MIN_WIDTH, Math.min(hi, want)));
 }
 
-/** Divider drag: finger moved `dx` dp since the press (right = wider list). */
+/** Divider drag without collapse: finger moved `dx` dp since the press (right = wider list). */
 export function listWidthFromDrag(startWidth: number, dx: number, areaWidth: number): number {
   // Floor at the minimum *before* the clamp: a drag far past the left edge gives a negative
   // raw width, which twoPaneListWidth would read as "no preference" and snap back to 320.
   return twoPaneListWidth(areaWidth, Math.max(LIST_PANE_MIN_WIDTH, startWidth + (Number.isFinite(dx) ? dx : 0)));
+}
+
+export interface TwoPaneDragOutcome {
+  /** Committed / previewed list width (0 = collapsed). */
+  width: number;
+  /** True while dragging an expanded pane past the left snap-to-collapse threshold. */
+  snapCollapse: boolean;
+  /** True while dragging a collapsed pane right past the edge-expand threshold. */
+  willExpand: boolean;
+}
+
+/**
+ * Full divider drag resolution with snap-to-collapse (< 140 dp → 0 dp) and left-edge expand
+ * (swiping right ≥ 48 dp from collapsed restores the saved expanded width or dragged width).
+ */
+export function dragTwoPaneOutcome(
+  startWidth: number,
+  restoreWidth: number,
+  dx: number,
+  areaWidth: number,
+): TwoPaneDragOutcome {
+  const delta = Number.isFinite(dx) ? dx : 0;
+  if (startWidth <= 0) {
+    if (delta < LIST_PANE_EDGE_EXPAND_THRESHOLD) {
+      return { width: 0, snapCollapse: false, willExpand: false };
+    }
+    const target = Math.max(twoPaneListWidth(areaWidth, restoreWidth), delta);
+    return { width: twoPaneListWidth(areaWidth, target), snapCollapse: false, willExpand: true };
+  }
+  const raw = startWidth + delta;
+  if (raw < LIST_PANE_COLLAPSE_THRESHOLD) {
+    return { width: 0, snapCollapse: true, willExpand: false };
+  }
+  return {
+    width: twoPaneListWidth(areaWidth, Math.max(LIST_PANE_MIN_WIDTH, raw)),
+    snapCollapse: false,
+    willExpand: false,
+  };
 }
 
 /** A persisted width: anything that is not a positive finite number reads as "never saved". */
@@ -146,6 +194,80 @@ export function parseStoredListWidth(raw: string | null | undefined): number | n
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return null;
   return Math.round(Math.max(LIST_PANE_MIN_WIDTH, Math.min(LIST_PANE_MAX_WIDTH, n)));
+}
+
+/** Orientation bucket so unfolded portrait / landscape remember width + collapsed state independently. */
+export type TwoPaneOrientationBucket = 'landscape' | 'portrait';
+
+export function twoPaneOrientationBucket(width: number, height: number): TwoPaneOrientationBucket {
+  return Number.isFinite(width) && Number.isFinite(height) && width > height ? 'landscape' : 'portrait';
+}
+
+export interface TwoPaneBucketPref {
+  /** Last expanded width (always within [LIST_PANE_MIN_WIDTH, LIST_PANE_MAX_WIDTH]). */
+  width: number;
+  /** Whether the user collapsed the list pane to 0 dp in this orientation. */
+  collapsed: boolean;
+}
+
+export type TwoPanePrefsByBucket = Partial<Record<TwoPaneOrientationBucket, TwoPaneBucketPref>>;
+
+function parseBucketPref(raw: unknown): TwoPaneBucketPref | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as { width?: unknown; collapsed?: unknown };
+  const w = typeof obj.width === 'number' ? parseStoredListWidth(String(obj.width)) : null;
+  const collapsed = obj.collapsed === true;
+  if (w === null && !collapsed) return null;
+  return { width: w ?? LIST_PANE_DEFAULT_WIDTH, collapsed };
+}
+
+/**
+ * Parse orientation-scoped two-pane preferences (JSON). Falls back to legacy single width
+ * (`agent_list_pane_width_v1`) when no v2 record has been stored yet.
+ */
+export function parseStoredTwoPanePrefs(
+  raw: string | null | undefined,
+  legacyWidthRaw?: string | null | undefined,
+): TwoPanePrefsByBucket {
+  const out: TwoPanePrefsByBucket = {};
+  if (raw && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        const land = parseBucketPref((parsed as any).landscape);
+        const port = parseBucketPref((parsed as any).portrait);
+        if (land) out.landscape = land;
+        if (port) out.portrait = port;
+        if (land || port) return out;
+      }
+    } catch { /* fall through to legacy */ }
+  }
+  const legacy = parseStoredListWidth(legacyWidthRaw);
+  if (legacy !== null) {
+    out.landscape = { width: legacy, collapsed: false };
+    out.portrait = { width: legacy, collapsed: false };
+  }
+  return out;
+}
+
+export function resolveTwoPanePref(
+  prefs: TwoPanePrefsByBucket,
+  bucket: TwoPaneOrientationBucket,
+): TwoPaneBucketPref {
+  const hit = prefs[bucket];
+  if (hit) return { width: parseStoredListWidth(String(hit.width)) ?? LIST_PANE_DEFAULT_WIDTH, collapsed: hit.collapsed === true };
+  return { width: LIST_PANE_DEFAULT_WIDTH, collapsed: false };
+}
+
+export function withUpdatedTwoPanePref(
+  prefs: TwoPanePrefsByBucket,
+  bucket: TwoPaneOrientationBucket,
+  next: Partial<TwoPaneBucketPref>,
+): TwoPanePrefsByBucket {
+  const cur = resolveTwoPanePref(prefs, bucket);
+  const width = next.width !== undefined ? (parseStoredListWidth(String(next.width)) ?? cur.width) : cur.width;
+  const collapsed = next.collapsed !== undefined ? next.collapsed === true : cur.collapsed;
+  return { ...prefs, [bucket]: { width, collapsed } };
 }
 
 // ── selected-item mapping between the phone stack and the two panes ──

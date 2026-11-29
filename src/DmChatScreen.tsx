@@ -67,6 +67,7 @@ import { emitHumanDm, setActiveDmPeer, subscribeHumanDm } from './human-dm-bus';
 import { keyboardAvoidEnabled, useKeyboardVisible } from './keyboard-visibility';
 import { useScreenKeyboardInset } from './screen-keyboard-inset';
 import { bubbleLayout, desktopBubbleCap } from './bubble-layout';
+import ListPaneToggleButton from './ListPaneToggleButton';
 
 /** 本地那条(还在发 / 没发出去):记住草稿里的文件和原图档,「点击重试」原样再发一次。 */
 type LocalDm = GroupMessage & { _files?: PickedImage[]; _original?: boolean; _uploads?: UploadState[]; _uploadError?: string };
@@ -83,7 +84,7 @@ export type GroupChatRef = { group_id: string; name: string };
 
 // 私信和群聊共用这一页(输入区、附件、乐观发送 + client_request_id 重试、看图都一样);不同的只有取数 / 发送 / 已读,
 // 以及群里收到的消息按各自的发信人画头像和名字。peer 与 group 二选一。
-export default function DmChatScreen({ cfg, networkId, peer: peerProp, group, onBack, desktop = false, hideBack = false, onOpenTask, onOpenSenderDm }: {
+export default function DmChatScreen({ cfg, networkId, peer: peerProp, group, onBack, desktop = false, hideBack = false, listPaneCollapsed = false, onToggleListPane, onOpenTask, onOpenSenderDm }: {
   cfg: HubConfig;
   networkId: string;
   peer?: Human;
@@ -91,6 +92,8 @@ export default function DmChatScreen({ cfg, networkId, peer: peerProp, group, on
   onBack: () => void;
   desktop?: boolean;
   hideBack?: boolean;
+  listPaneCollapsed?: boolean;
+  onToggleListPane?: () => void;
   /** 任务通知私信(meta.task_notice):气泡下「查看任务 ›」打开那张任务。不传 = 不画。 */
   onOpenTask?: (requirementId: string) => void;
   /** 群聊里点他人头像跳转到私信。 */
@@ -504,6 +507,13 @@ export default function DmChatScreen({ cfg, networkId, peer: peerProp, group, on
           >
             <Ionicons name="chevron-back" size={20} color={colors.text} />
           </Pressable>
+        ) : null}
+        {!desktop && onToggleListPane ? (
+          <ListPaneToggleButton
+            testID="dm-toggle-list-pane"
+            collapsed={listPaneCollapsed}
+            onPress={onToggleListPane}
+          />
         ) : null}
         {isGroup ? <GroupAvatar size={32} /> : <HumanAvatar hubUrl={cfg.serverUrl} token={cfg.token} person={peer} size={32} testID="dm-peer-avatar" />}
         <View style={styles.headerTitleCol}>

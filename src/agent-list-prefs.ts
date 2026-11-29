@@ -9,9 +9,10 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { parseCollapsed } from './agents-list';
 import { GROUP_BY_KEY, parseGroupBy, type GroupBy } from './agent-list-grouping';
 import { parseConversationTab, type ConversationTab } from './conversation-tab';
-import { parseStoredListWidth } from './wide-layout';
+import { parseStoredListWidth, parseStoredTwoPanePrefs, type TwoPanePrefsByBucket } from './wide-layout';
 
 export const LIST_WIDTH_KEY = 'agent_list_pane_width_v1';
+export const TWO_PANE_PREFS_KEY = 'agent_list_two_pane_prefs_v2';
 export const COLLAPSED_KEY = 'agent_list_collapsed_v1';
 export const CONVERSATION_TAB_KEY = 'agent_list_tab_v1';
 // 折叠屏 / 平板左侧导航的形态:纯图标(对齐桌面,0.296 起的默认)还是「图标 + 文字」。
@@ -29,7 +30,7 @@ export const LEGION3D_SPIN_KEY = 'agent_list_legion3d_spin_v1';
 export type RailLabels = 'icons' | 'labels';
 const PREFS_FILE = () => `${FileSystem.documentDirectory}agent_list_prefs_v1.json`;
 
-type Prefs = { [LIST_WIDTH_KEY]?: string; [COLLAPSED_KEY]?: string; [CONVERSATION_TAB_KEY]?: string; [RAIL_LABELS_KEY]?: string; [LEGION3D_OPEN_KEY]?: string; [LEGION3D_FOCUS_KEY]?: string; [LEGION3D_SPEED_KEY]?: string; [LEGION3D_SPIN_KEY]?: string; [GROUP_BY_KEY]?: string };
+type Prefs = { [LIST_WIDTH_KEY]?: string; [TWO_PANE_PREFS_KEY]?: string; [COLLAPSED_KEY]?: string; [CONVERSATION_TAB_KEY]?: string; [RAIL_LABELS_KEY]?: string; [LEGION3D_OPEN_KEY]?: string; [LEGION3D_FOCUS_KEY]?: string; [LEGION3D_SPEED_KEY]?: string; [LEGION3D_SPIN_KEY]?: string; [GROUP_BY_KEY]?: string };
 
 const webStorage = (): Storage | null => {
   try {
@@ -125,6 +126,14 @@ export const setRailLabels = (v: RailLabels): void => {
 export const loadListPaneWidth = async (): Promise<number | null> => parseStoredListWidth(await readKey(LIST_WIDTH_KEY));
 export const saveListPaneWidth = (width: number): Promise<void> =>
   parseStoredListWidth(String(width)) === null ? Promise.resolve() : writeKey(LIST_WIDTH_KEY, String(Math.round(width)));
+
+/** Per-orientation two-pane width + collapsed state (v2; falls back to legacy single width). */
+export const loadTwoPanePrefs = async (): Promise<TwoPanePrefsByBucket> => {
+  const [raw, legacy] = await Promise.all([readKey(TWO_PANE_PREFS_KEY), readKey(LIST_WIDTH_KEY)]);
+  return parseStoredTwoPanePrefs(raw, legacy);
+};
+export const saveTwoPanePrefs = (prefs: TwoPanePrefsByBucket): Promise<void> =>
+  writeKey(TWO_PANE_PREFS_KEY, JSON.stringify(prefs));
 
 export const loadCollapsedGroups = async (): Promise<string[]> => parseCollapsed(await readKey(COLLAPSED_KEY));
 export const saveCollapsedGroups = (titles: readonly string[]): Promise<void> => writeKey(COLLAPSED_KEY, JSON.stringify(parseCollapsed([...titles])));

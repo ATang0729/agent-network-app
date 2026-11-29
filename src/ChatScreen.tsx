@@ -102,6 +102,7 @@ import { nodeInfoSectionKey, requestNodeSection } from './node-section-request';
 import { turnCapabilities } from './turn-capabilities';
 import { chatComposerKind, isHostSupervisorAlias, nodeRolesVersion, subscribeNodeRoles } from './daemon-node';
 import DaemonManagementScreen from './DaemonManagementScreen';
+import ListPaneToggleButton from './ListPaneToggleButton';
 import { echoSupersededByFetched } from './chat-echo';
 import { messageMenuGroups, selectionBarActions, type MessageMenuKey } from './message-menu-model';
 import { agentStatusLabel, buildQuote, compactQuoteText, confirmedOutboxIds, copyTextOf, copiedToastVisible, COPIED_TOAST_MS, parseQuoted, quoteLabel, type QuoteRef, mergeMessagesNewestFirst, msgKey, removeMessage, shouldShowJumpPill, nextUnread, jumpPillLabel, canSend, shouldSendOnEnter, composerShortcutHint } from './chat-actions';
@@ -340,6 +341,10 @@ interface Props {
   onToggleMute?: () => void;
   /** Android two-pane: the conversation sits next to the list, so no back chevron. */
   hideBack?: boolean;
+  /** Android / tablet two-pane: whether the left agent list pane is currently collapsed. */
+  listPaneCollapsed?: boolean;
+  /** Android / tablet two-pane: one-click toggle in the chat header left slot to collapse / expand the list. */
+  onToggleListPane?: () => void;
   estimatedPaneWidth?: number;
   /** 语音输入未配置时「去设置」跳到 设置 → 语音输入。不传(独立聊天窗口)就只提示位置。 */
   onOpenVoiceSettings?: () => void;
@@ -382,7 +387,7 @@ export const clearChatConversationCache = (profileId?: string, serverUrl = ''): 
   }
 };
 
-export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, desktop = false, onOpenNodeSettings, pinned = false, onTogglePin, muted = false, onToggleMute, hideBack = false, estimatedPaneWidth, onOpenVoiceSettings, focusTaskId, focusSilent = false, windowChrome = null, onOpenTask, onCreateNode, onOpenManagedChat, onOpenSenderChat, daemonMgmt = false }: Props) {
+export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, desktop = false, onOpenNodeSettings, pinned = false, onTogglePin, muted = false, onToggleMute, hideBack = false, listPaneCollapsed = false, onToggleListPane, estimatedPaneWidth, onOpenVoiceSettings, focusTaskId, focusSilent = false, windowChrome = null, onOpenTask, onCreateNode, onOpenManagedChat, onOpenSenderChat, daemonMgmt = false }: Props) {
   useTranslation();
   // #769: everything below is agent-scoped — use THIS agent's network, not the account's current one.
   const cfg = useMemo(() => cfgForAgent(accountCfg, alias, networkId), [accountCfg, alias, networkId]);
@@ -3035,6 +3040,8 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
         alias={alias}
         desktop={desktop}
         hideBack={hideBack}
+        listPaneCollapsed={listPaneCollapsed}
+        onToggleListPane={onToggleListPane}
         onBack={onBack}
         onOpenNodeSettings={onOpenNodeSettings}
         onOpenLogs={onOpenNodeSettings ? () => { requestNodeSection(nodeInfoSectionKey(cfg.profileId ?? cfg.serverUrl, alias), 'logs'); onOpenNodeSettings(); } : undefined}
@@ -3084,6 +3091,13 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
           >
             <Ionicons name="chevron-back" size={20} color={colors.text} />
           </Pressable>
+        ) : null}
+        {!desktop && onToggleListPane ? (
+          <ListPaneToggleButton
+            testID="chat-toggle-list-pane"
+            collapsed={listPaneCollapsed}
+            onPress={onToggleListPane}
+          />
         ) : null}
         {/* admin 2026-11-21「点击节点进去就能快速调整组织」：「所属部门」早就是聊天信息面板打开后
             的第一行（#4863），但那一行藏在 ⋯ 里，admin 下意识点的是头像/名字本身——两边都指向

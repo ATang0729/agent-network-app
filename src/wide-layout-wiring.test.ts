@@ -25,14 +25,14 @@ const phoneEndRel = app.slice(phoneStart + 1).search(/\n *\) : screen\.name === 
 const phoneEnd = phoneEndRel < 0 ? -1 : phoneStart + 1 + phoneEndRel;
 const phone = app.slice(phoneStart, phoneEnd);
 ck('phone chat/node branch located', phoneStart > 0 && phoneEnd > phoneStart && phone.includes('<ChatScreen') && phone.includes('<NodeDetailScreen'));
-ck('phone ChatScreen keeps its back chevron (no hideBack)', !phone.includes('hideBack'));
+ck('phone ChatScreen keeps its back chevron (no hideBack / no two-pane list toggle)', !phone.includes('hideBack') && !phone.includes('onToggleListPane'));
 ck('phone NodeDetailScreen sizes by window (no layoutWidth / touch)', !phone.includes('layoutWidth') && !/\btouch\b/.test(phone));
 
 // Desktop workspace unchanged: still the desktop ChatScreen, no Android props.
 const desk = app.slice(app.indexOf('function DesktopWorkspace('), app.indexOf('function RailButton('));
 ck('desktop workspace located', desk.length > 100);
 ck('desktop ChatScreen still desktop', desk.includes('desktop\n    />'));
-ck('desktop workspace gets no Android props', !desk.includes('hideBack') && !desk.includes('layoutWidth') && !/\btouch\b/.test(desk));
+ck('desktop workspace gets no Android props', !desk.includes('hideBack') && !desk.includes('layoutWidth') && !/\btouch\b/.test(desk) && !desk.includes('onToggleListPane'));
 
 // Two-pane: touch-sized screens, not the desktop (mouse) variants.
 const twoStart = app.indexOf('<View style={styles.twoPane} testID="android-two-pane">');
@@ -40,11 +40,16 @@ const twoEndRel = app.slice(twoStart).search(/\n *\) : screen\.name === 'chat' \
 const two = twoEndRel < 0 ? '' : app.slice(twoStart, twoStart + twoEndRel);
 ck('two-pane branch located', twoStart > 0 && two.includes('<AgentsScreen') && two.includes('<ChatScreen'));
 ck('two-pane list is the phone (non-compact) list: rows stay finger-sized, long-press opens node', !/<AgentsScreen[^>]*\bcompact\b/.test(two));
+ck('two-pane list enters compact narrow mode via narrow={paneNarrow} (<= 210 dp)', two.includes('narrow={paneNarrow}') && app.includes('const paneNarrow = isCompactListPaneWidth(paneListWidth);'));
+ck('two-pane ChatScreen / DmChatScreen wire one-click list collapse toggle', two.includes('listPaneCollapsed={paneCollapsed}') && two.includes('onToggleListPane={onToggleListPane}'));
 ck('two-pane ChatScreen is not the desktop (hover) variant', !/<ChatScreen[\s\S]*?\bdesktop\b[\s\S]*?\/>/.test(two.slice(two.indexOf('<ChatScreen'), two.indexOf('/>', two.indexOf('<ChatScreen')) + 2)));
 ck('two-pane list highlights the selection', two.includes('selectedAlias={twoPaneSelection.selectedAlias}'));
 // With the rail, the panes split the width beside it (not the whole window).
 ck('two-pane node screens get pane width + touch', (two.match(/layoutWidth=\{paneAreaWidth - paneListWidth\} touch/g) ?? []).length === 2);
-ck('two-pane list width is computed from the area beside the rail (and the dragged preference)', two.includes('{ width: paneListWidth, paddingBottom: tabBarInset }') && app.includes('const paneListWidth = twoPaneListWidth(paneAreaWidth, listPaneWidth);'));
+ck('two-pane list width is computed from the area beside the rail and orientation-scoped collapsed/width preference',
+  two.includes('{ width: paneListWidth, paddingBottom: tabBarInset }')
+  && app.includes('const expandedListWidth = twoPaneListWidth(paneAreaWidth, activePanePref.width);')
+  && app.includes('const paneListWidth = paneCollapsed ? 0 : expandedListWidth;'));
 // 0.2.296: the rail is 64 dp on a wide window (railIconsOnly) and 72+ otherwise, so the pane area has to
 // subtract whichever one is actually drawn — never the labelled width unconditionally.
 ck('pane area = window minus the rail that is drawn and the insets',

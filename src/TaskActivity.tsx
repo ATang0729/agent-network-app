@@ -25,7 +25,8 @@ import type { RequirementPerson, RequirementPersonRef } from './requirement-peop
 import { fetchRequirementEvents } from './requirements-hub';
 import { usePoll } from './usePoll';
 import { taskText } from './i18n-tasks';
-import { personDisplay } from './task-board-model';
+import { activeProjects, personDisplay } from './task-board-model';
+import { aggregateCounts, projectPickPatch, projectRows } from './task-tree';
 import { PRIORITY_CODE } from './task-priority';
 import { PriorityBadge, STATUS_TONE, Segmented, a11yState, type TaskStyles } from './TaskBoardParts';
 import {
@@ -385,7 +386,7 @@ function FilterPopover({ all, filter, setFilter, menu, onClose, ...v }: ViewCtx 
           <ScrollView style={{ flexGrow: 0, flexShrink: 1 }}>
             {opts.map(o => (
               <Pressable key={o.key} accessibilityRole="checkbox" {...a11yState({ checked: o.on })} onPress={() => { setFilter(o.toggle()); if (menu.kind === 'project') onClose(); }}
-                style={state => [c.popRow, ((state as { hovered?: boolean }).hovered || state.pressed) && { backgroundColor: colors.rowHover }]} testID={`activity-opt-${o.key}`}>
+                style={state => [c.popRow, o.depth ? { paddingLeft: spacing.md + o.depth * 14 } : null, ((state as { hovered?: boolean }).hovered || state.pressed) && { backgroundColor: colors.rowHover }]} testID={`activity-opt-${o.key}`}>
                 <Ionicons name={o.on ? 'checkbox' : 'square-outline'} size={16} color={o.on ? colors.accent : colors.textMuted} />
                 {o.lead}
                 <Text style={c.popLabel} numberOfLines={1}>{o.label}</Text>
@@ -404,9 +405,9 @@ function FilterPopover({ all, filter, setFilter, menu, onClose, ...v }: ViewCtx 
 }
 
 const clearKind = (f: ActivityFilter, kind: 'project' | 'people' | 'type'): ActivityFilter =>
-  kind === 'project' ? { ...f, project: '' } : kind === 'people' ? { ...f, actors: [] } : { ...f, types: [] };
+  kind === 'project' ? { ...f, project: '', projectDescendants: undefined } : kind === 'people' ? { ...f, actors: [] } : { ...f, types: [] };
 
-type Opt = { key: string; label: string; n: number; on: boolean; lead: ReactNode; toggle: () => ActivityFilter };
+type Opt = { key: string; label: string; n: number; on: boolean; lead: ReactNode; depth?: number; toggle: () => ActivityFilter };
 /** 一个下拉 / 一组筛选里的选项;条数 = 其余筛选不变、只放开这一项时有几条。 */
 function menuOptions(kind: 'project' | 'people' | 'type', all: readonly ActivityEvent[], f: ActivityFilter, v: ViewCtx): Opt[] {
   const base = filterEvents(all, clearKind(f, kind), v.cards, v.meId);
@@ -431,10 +432,33 @@ function menuOptions(kind: 'project' | 'people' | 'type', all: readonly Activity
     }).sort((a, b) => b.n - a.n || (a.label < b.label ? -1 : 1));
   }
   const n = countBy(base, e => { const card = v.cards.get(e.requirementId); return card ? card.projectId ?? 'none' : ''; });
-  return [...(v.projects ?? []).filter(p => !p.archived), { id: 'none', name: tr('act.noProject'), color: colors.textMuted } as RequirementProject].map(p => ({
-    key: p.id, label: p.name, n: n.get(p.id) ?? 0, on: f.project === p.id, lead: <View style={[v.c.dot, { backgroundColor: p.color }]} />,
-    toggle: () => ({ ...f, project: f.project === p.id ? '' : p.id }),
-  }));
+  const active = activeProjects(v.projects ?? []);
+  const rows = projectRows(active);
+  const totals = aggregateCounts(rows, p => n.get(p.id) ?? 0);
+  const toggleProject = (id: string): ActivityFilter => {
+    const next = f.project === id ? '' : id;
+    const patch = projectPickPatch(next === 'none' ? '' : next, active);
+    return { ...f, project: next, projectDescendants: patch.projectDescendants };
+  };
+  return [
+    ...rows.map(r => ({
+      key: r.node.id,
+      label: r.node.name,
+      n: totals.get(r.node.id) ?? 0,
+      on: f.project === r.node.id,
+      lead: <View style={[v.c.dot, { backgroundColor: r.node.color }]} />,
+      depth: r.depth,
+      toggle: () => toggleProject(r.node.id),
+    })),
+    {
+      key: 'none',
+      label: tr('act.noProject'),
+      n: n.get('none') ?? 0,
+      on: f.project === 'none',
+      lead: <View style={[v.c.dot, { backgroundColor: colors.textMuted }]} />,
+      toggle: () => toggleProject('none'),
+    },
+  ];
 }
 
 // ── 手机 ──

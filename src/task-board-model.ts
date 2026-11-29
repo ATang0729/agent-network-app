@@ -21,7 +21,7 @@ import {
   type Requirement,
 } from './requirements-model';
 import { personKey, type RequirementPerson, type RequirementPersonRef } from './requirement-people';
-import { tagPickPatch, type TagParents } from './task-tree';
+import { projectPickPatch, tagPickPatch, type Parented, type TagParents } from './task-tree';
 
 // ── 筛选 ──────────────────────────────────────────────────────────────────
 
@@ -73,6 +73,11 @@ export interface BoardFilter {
    * 由 tag_entities 的父子关系算出;Hub 没有层级数据时不存在,行为与旧的精确匹配一致。
    */
   tagDescendants?: Record<string, string[]>;
+  /**
+   * 选中父项目时,「这个项目的子孙项目」也要算命中(与左栏 aggregateCounts 聚合计数口径一致)。
+   * 由未归档项目的 parentId 树算出;旧 Hub 没有层级数据时不存在,行为与精确匹配一致。
+   */
+  projectDescendants?: Record<string, string[]>;
 }
 
 export const NO_PROJECT = '__none__';
@@ -105,7 +110,12 @@ export function matchesFilter(item: Requirement, f: BoardFilter, at: DueAt = {})
   if (f.statuses?.length && !f.statuses.includes(item.column)) return false;
   if (item.column === 'abandoned' && !abandonedShown(f)) return false;
   if (f.project) {
-    if (f.project === NO_PROJECT ? !!item.projectId : item.projectId !== f.project) return false;
+    if (f.project === NO_PROJECT) {
+      if (item.projectId) return false;
+    } else {
+      const wanted = new Set([f.project, ...(f.projectDescendants?.[f.project] ?? [])]);
+      if (!item.projectId || !wanted.has(item.projectId)) return false;
+    }
   }
   if (f.topLevel && item.parentId) return false;
   return true;
@@ -157,7 +167,7 @@ export const pickableProjects = (projects: readonly RequirementProject[]): Requi
 /** 各项目的卡片数(按当前除项目以外的筛选算,左栏的数字才和点进去看到的一致)。 */
 export function projectCounts(items: readonly Requirement[], f: BoardFilter): Map<string, number> {
   const counts = new Map<string, number>();
-  for (const item of applyFilter(items, { ...f, project: '' })) {
+  for (const item of applyFilter(items, { ...f, project: '', projectDescendants: undefined })) {
     const key = item.projectId || NO_PROJECT;
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
@@ -213,6 +223,21 @@ export const applyFilter = (items: readonly Requirement[], f: BoardFilter, at: D
  */
 export function tagFilterAfterPick(current: BoardFilter, tag: string, parents: TagParents | null | undefined): BoardFilter {
   return { ...current, ...tagPickPatch(tag, parents) };
+}
+
+/**
+ * 点一个项目之后的**完整**筛选(与 tagFilterAfterPick 同构):左栏、顶部筛选菜单、仪表盘等入口都调这一个函数。
+ * 显式覆盖 projectDescendants:只从未归档项目树算后代(与左栏 aggregateCounts 口径一致);
+ * 没有后代(含「全部」/「未分项目」/旧 Hub 无层级)写成 undefined 清掉旧图。
+ */
+export function projectFilterAfterPick(
+  current: BoardFilter,
+  project: string,
+  projects: readonly (Parented & { archived?: boolean })[] | null | undefined,
+): BoardFilter {
+  const active = projects ? projects.filter(p => !p.archived) : null;
+  const patch = projectPickPatch(project === NO_PROJECT ? '' : project, active);
+  return { ...current, project, projectDescendants: patch.projectDescendants };
 }
 
 /**

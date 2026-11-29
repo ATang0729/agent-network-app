@@ -41,7 +41,8 @@ import { pointerUi } from './pointer-ui';
 import { useModalSafePadding } from './safe-area-runtime';
 import { usePoll } from './usePoll';
 import { statusChoices, supportsAbandoned, isClosedColumn, statusCapsuleText } from './requirement-columns';
-import { abandonedShown, hiddenAbandonedCount, applyFilter, EMPTY_FILTER, applyMove, boardColumns, createInput, DEFAULT_SORT, DRAG_IDLE, dragReduce, dropIndex, emptyDraft, activeProjects, defaultProjectFor, NO_PROJECT, projectCounts, filterActive, hasRoles, ownerFilterSections, roleKinds, localToday, addChecklistItem, moveChecklistItem, removeChecklistItem, setChecklistDone, neighbourColumn, nextSort, revertMove, sortRows, toggleIn, hidesDone, toggleHideDone, UNASSIGNED, quickFilterOn, toggleQuickFilter, type QuickFilter, type CreateDraft, type DragEvent, type DragState, type EditPatch, type SortKey, type SortSpec } from './task-board-model';
+import { abandonedShown, hiddenAbandonedCount, applyFilter, EMPTY_FILTER, applyMove, boardColumns, createInput, DEFAULT_SORT, DRAG_IDLE, dragReduce, dropIndex, emptyDraft, activeProjects, defaultProjectFor, NO_PROJECT, projectCounts, projectFilterAfterPick, filterActive, hasRoles, ownerFilterSections, roleKinds, localToday, addChecklistItem, moveChecklistItem, removeChecklistItem, setChecklistDone, neighbourColumn, nextSort, revertMove, sortRows, toggleIn, hidesDone, toggleHideDone, UNASSIGNED, quickFilterOn, toggleQuickFilter, type QuickFilter, type CreateDraft, type DragEvent, type DragState, type EditPatch, type SortKey, type SortSpec } from './task-board-model';
+import { aggregateCounts, descendantIds, projectRows } from './task-tree';
 import { applyChanges, checklistCounts, cursorAfterList, hasFullText, mergeListRows, needsFullText, planBoardRead, type BoardSyncState } from './board-sync';
 import { enterTaskScope, noteTagsUsed, patchTaskBoard, setCreatingProject, setManagingProjects, setManagingTags, setSideMenu, type ManagerOps, setTaskFilter, setTaskSearch, setTaskSection, taskBoardState, taskScopeKey, updateTaskItems, useTaskBoard, type TaskSection } from './task-board-store';
 import { recallBoard, rememberBoard } from './swr-cache';
@@ -55,6 +56,9 @@ import TaskCardMenu, { type TaskMenuTarget } from './TaskCardMenu';
 import TaskSwipeRow from './TaskSwipeRow';
 import { quickMenuAccess, swipeActions, UNDO_MS, type QuickUndo, type SwipeAction } from './task-quick-status';
 import TaskProjectManager from './TaskProjectManager';
+import ProjectDocPanel, { ProjectGoalBanner } from './ProjectDocView';
+import { hubSupportsProjectDoc } from './project-doc-model';
+import './i18n-project-doc';
 import TaskTagManager from './TaskTagManager';
 import TaskTagCreateDialog from './TaskTagCreateDialog';
 import { catalogWithCreatedTag, createTag } from './task-tag-create';
@@ -146,6 +150,27 @@ function ScopedRequirementBoard({ cfg, desktop, dispatch, onOpenVoiceSettings, s
   const hasCached = useTaskBoard(st => st.scope === scope && st.loaded);
   // 选着「动态」时换到一个不记改动的 Hub(或降级了):分段里没有这个视图了,回到看板。
   useEffect(() => { if (section === 'activity' && hasCached && !eventsCapable) setTaskSection('board'); }, [section, hasCached, eventsCapable]);
+  useEffect(() => {
+    if (section === 'doc' && (!filter.project || filter.project === NO_PROJECT)) setTaskSection('board');
+  }, [section, filter.project]);
+  // 项目层级变更(新建/移动/归档子项目或首次读到 projects)时,同步当前选中父项目的 projectDescendants,
+  // 保证桌面左栏、顶部筛选菜单与手机端筛选出的卡片与聚合计数始终一致。
+  const projectHierarchyKey = JSON.stringify(
+    projects ? projects.filter(p => !p.archived).map(p => [p.id, p.parentId ?? null]) : null,
+  );
+  useEffect(() => {
+    const current = taskBoardState().filter;
+    if (!current.project || current.project === NO_PROJECT) {
+      if (current.projectDescendants !== undefined) setTaskFilter({ ...current, projectDescendants: undefined });
+      return;
+    }
+    const active = projects ? projects.filter(p => !p.archived) : [];
+    const want = descendantIds(active, current.project);
+    const had = current.projectDescendants?.[current.project] ?? [];
+    const extraKeys = !!current.projectDescendants && Object.keys(current.projectDescendants).some(k => k !== current.project);
+    if (!extraKeys && want.length === had.length && want.every(id => had.includes(id))) return;
+    setTaskFilter({ ...current, projectDescendants: want.length ? { [current.project]: want } : undefined });
+  }, [projectHierarchyKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const people = mine ? storePeople : [];
   const pointer = pointerUi(desktop);
   const localKey = requirementsKey(cfg.profileId || cfg.username || 'local');
@@ -334,7 +359,7 @@ function ScopedRequirementBoard({ cfg, desktop, dispatch, onOpenVoiceSettings, s
   // 有卡片带稳定负责人时读一次成员(卡片上的名字 / 头像、筛选里的人都从这里来)。
   // 仪表盘也要:完成榜 / 最近完成 / 分享图上的完成者名字从这里来,没有负责人的看板上也得有。
   const hasOwners = items.some(item => item.owner || item.agentOwner || item.participants?.length);
-  const needPeople = hasOwners || section === 'dashboard' || section === 'activity';
+  const needPeople = hasOwners || section === 'dashboard' || section === 'activity' || section === 'doc';
   useEffect(() => {
     if (!needPeople || !cfg.networkId) return;
     let dead = false;
@@ -869,6 +894,9 @@ function ScopedRequirementBoard({ cfg, desktop, dispatch, onOpenVoiceSettings, s
     else done(spacing.xl, 400, 200, 32);
   };
 
+  const projectById = new Map((projects ?? []).map(p => [p.id, p]));
+  const selectedProject = filter.project && filter.project !== NO_PROJECT ? projectById.get(filter.project) : undefined;
+  const projectDocCapable = hubSupportsProjectDoc(projects);
   const sections: { key: TaskSection; label: string }[] = [
     { key: 'list', label: tr('tasks.copy.26') },
     { key: 'board', label: tr('tasks.copy.27') },
@@ -880,14 +908,14 @@ function ScopedRequirementBoard({ cfg, desktop, dispatch, onOpenVoiceSettings, s
     { key: 'dashboard', label: tr('dash.view') },
     // 动态(只读):谁在什么时候改了哪张卡的什么(TaskActivity.tsx 顶部写了为什么)。旧 Hub 不记改动,不给这个视图。
     ...(eventsCapable ? [{ key: 'activity' as const, label: tr('act.view') }] : []),
+    // 项目方向文档：仅在选中具体项目且 Hub 支持时露出，平时不占 Tab 栏。
+    ...(selectedProject && projectDocCapable ? [{ key: 'doc' as const, label: tr('projDoc.view') }] : []),
     // 桌面的派发记录在左栏(TaskFilterSidebar);手机 / 双栏没有左栏,放在分段里。
     ...(desktop ? [] : [{ key: 'dispatch' as const, label: tr('tasks.copy.28') }]),
   ];
   const ownerChipLabel = filter.owners.length === 0 ? tr('tasks.copy.15')
     : filter.owners.length === 1 ? (owners.find(o => o.key === filter.owners[0])?.name || (filter.owners[0] === UNASSIGNED ? tr('tasks.copy.6') : keyName(filter.owners[0], people)))
       : tr('tasks.copy.29', { v0: filter.owners.length });
-  const projectById = new Map((projects ?? []).map(p => [p.id, p]));
-  const selectedProject = filter.project && filter.project !== NO_PROJECT ? projectById.get(filter.project) : undefined;
   const projectChipLabel = !filter.project ? tr('tasks.copy.30') : filter.project === NO_PROJECT ? tr('tasks.copy.31') : selectedProject?.name || tr('tasks.copy.30');
   const counts = useMemo(() => projectCounts(items, filter), [items, filter]);
   const priorityChipLabel = filter.priorities.length === 0 ? tr('tasks.copy.32') : REQ_PRIORITIES.filter(p => filter.priorities.includes(p)).map(p => filter.priorities.length === 1 ? priorityLabel(p) : PRIORITY_CODE[p]).join('、');
@@ -909,7 +937,7 @@ function ScopedRequirementBoard({ cfg, desktop, dispatch, onOpenVoiceSettings, s
   ];
   // 仪表盘不看筛选(统计的是整个网络里看得见的任务),也不在那里新建。
   // 动态有自己的筛选(项目 / 成员 / 类型,作用在事件上),不用看板这一套。
-  const filters = section === 'dispatch' || section === 'dashboard' || section === 'activity' ? null : (
+  const filters = section === 'dispatch' || section === 'dashboard' || section === 'activity' || section === 'doc' ? null : (
     <>
       {!desktop ? <TaskTagFilter /> : null}
       {/* 快捷筛选(#493):我负责 / 我参与 / 已逾期。开关胶囊,与下面的下拉筛选同高同行;桌面在工具栏、手机在横向滑动的筛选行(同一个 filters)。 */}
@@ -976,7 +1004,7 @@ function ScopedRequirementBoard({ cfg, desktop, dispatch, onOpenVoiceSettings, s
         />
       </View>
       {filterActive(filter) ? (
-        <Pressable accessibilityRole="button" onPress={() => setTaskFilter({ owners: [], priorities: [], project: '', statuses: [], topLevel: filter.topLevel })} style={[s.iconButton, { width: 'auto', flexShrink: 0, paddingHorizontal: spacing.sm }]} testID="task-filter-clear">
+        <Pressable accessibilityRole="button" onPress={() => setTaskFilter({ owners: [], priorities: [], project: '', statuses: [], projectDescendants: undefined, topLevel: filter.topLevel })} style={[s.iconButton, { width: 'auto', flexShrink: 0, paddingHorizontal: spacing.sm }]} testID="task-filter-clear">
           <Text style={s.link} numberOfLines={1}>{tr('tasks.copy.38')}</Text>
         </Pressable>
       ) : null}
@@ -994,7 +1022,7 @@ function ScopedRequirementBoard({ cfg, desktop, dispatch, onOpenVoiceSettings, s
   );
 
   // 搜索:桌面宽窗口 = 工具栏里常驻的搜索框;触屏(手机 / 平板)和桌面窄窗口 = 放大镜,点开成搜索条 + 「取消」。
-  const canSearch = section !== 'dispatch' && section !== 'dashboard' && section !== 'activity';
+  const canSearch = section !== 'dispatch' && section !== 'dashboard' && section !== 'activity' && section !== 'doc';
   const inlineSearch = canSearch && pointer && !narrow;
   const closeSearch = () => { clearSearch(); setSearchOpen(false); };
   const searchField = (style: object, autoFocus: boolean) => (
@@ -1353,7 +1381,7 @@ function ScopedRequirementBoard({ cfg, desktop, dispatch, onOpenVoiceSettings, s
   };
 
   // 搜索时结果上方:数量 + 被筛选挡住了几个(一键清掉)+ 服务端的「加载更多」。
-  const searchBar = terms.length && section !== 'dispatch' && section !== 'dashboard' && section !== 'activity' && phase !== 'loading' ? (
+  const searchBar = terms.length && section !== 'dispatch' && section !== 'dashboard' && section !== 'activity' && section !== 'doc' && phase !== 'loading' ? (
     <SearchStatusBar
       shown={visible.length}
       hidden={filterHiddenCount(searched, visible)}
@@ -1361,7 +1389,7 @@ function ScopedRequirementBoard({ cfg, desktop, dispatch, onOpenVoiceSettings, s
       loading={serverCurrent && serverHits.loading}
       abandonedHidden={abandonedOk ? abandonedHidden : 0}
       onShowAbandoned={abandonedOk && abandonedHidden > 0 ? () => setShowAbandoned(true) : undefined}
-      onClearFilters={() => setTaskFilter({ ...EMPTY_FILTER, project: '', statuses: [] })}
+      onClearFilters={() => setTaskFilter({ ...EMPTY_FILTER, project: '', projectDescendants: undefined, statuses: [] })}
       onLoadMore={loadMoreHits}
       phone={narrow}
     />
@@ -1377,10 +1405,22 @@ function ScopedRequirementBoard({ cfg, desktop, dispatch, onOpenVoiceSettings, s
               ? <Text style={s.muted} testID="req-retrying">{tr('tasks.copy.56')}</Text>
               : <Pressable onPress={() => setReloadKey(n => n + 1)} testID="req-retry" accessibilityRole="button"><Text style={s.link}>{tr('tasks.copy.57')}</Text></Pressable>}
           </View>
-        ) : section !== 'dashboard' && section !== 'activity' && terms.length && !visible.length && !searchBlockedByAbandoned ? <SearchEmpty q={search.q} s={s} filtered={filterActive(filter)} partial={truncated && !serverSearchCap} onClear={closeSearch} />
+        ) : section !== 'dashboard' && section !== 'activity' && section !== 'doc' && terms.length && !visible.length && !searchBlockedByAbandoned ? <SearchEmpty q={search.q} s={s} filtered={filterActive(filter)} partial={truncated && !serverSearchCap} onClear={closeSearch} />
+        : section === 'doc' && selectedProject && projectDocCapable ? (
+          <ProjectDocPanel
+            cfg={cfg}
+            project={selectedProject}
+            projects={projects}
+            items={items}
+            people={people}
+            canEdit={selectedProject.canEdit !== false}
+            onSave={(id, patch) => updateProjectOp(id, patch)}
+            phone={narrow}
+          />
+        )
         : section === 'list' ? list()
           : section === 'calendar' ? <TaskCalendar items={visible} terms={terms} projects={projects} people={people} today={today} s={s} onOpen={openDetail} selectedId={selectedId} phone={narrow} onDue={pointer ? (id, due) => { void setDue(id, due); } : undefined} />
-          : section === 'dashboard' ? <TaskDashboard cfg={cfg} items={items} projects={projects} people={people} s={s} phone={narrow} statsCapable={statsCapable} projectFilter={statsProject(filter.project)} onProject={project => setTaskFilter({ ...filter, project: project === 'none' ? NO_PROJECT : project ?? '' })} onOpen={openFromDashboard} onTagStatus={(tag, status) => { clearSearch(); setTaskSearch({ ...EMPTY_SEARCH }); setTaskFilter(tagStatusFilter(tag, status, filter.project)); setTaskSection('list'); }} />
+          : section === 'dashboard' ? <TaskDashboard cfg={cfg} items={items} projects={projects} people={people} s={s} phone={narrow} statsCapable={statsCapable} projectFilter={statsProject(filter.project)} onProject={project => setTaskFilter(projectFilterAfterPick(filter, project === 'none' ? NO_PROJECT : project ?? '', projects))} onOpen={openFromDashboard} onTagStatus={(tag, status) => { clearSearch(); setTaskSearch({ ...EMPTY_SEARCH }); setTaskFilter(projectFilterAfterPick(tagStatusFilter(tag, status, filter.project), filter.project ?? '', projects)); setTaskSection('list'); }} />
           : section === 'activity' && eventsCapable ? <TaskActivity cfg={cfg} items={items} projects={projects} people={people} meId={meId} s={s} phone={narrow} onOpen={openFromDashboard} />
           : section === 'gantt' ? <TaskGantt items={visible} terms={terms} projects={projects} people={people} today={today} s={s} onOpen={openDetail} selectedId={selectedId} phone={narrow} startCapable={startCapable} onDue={pointer ? (id, due) => { void setDue(id, due); } : undefined} />
             : kanban();
@@ -1477,13 +1517,14 @@ function ScopedRequirementBoard({ cfg, desktop, dispatch, onOpenVoiceSettings, s
   );
 
   // 「管理项目 / 管理标签」写 Hub 的那两个处理函数;左栏右键菜单(#760)经 store 走同一对(registerManagerOps)。
-  const updateProjectOp = async (id: string, patch: { name?: string; color?: string; archived?: boolean; parentId?: string | null }): Promise<string | null> => {
+  const updateProjectOp = async (id: string, patch: { name?: string; color?: string; archived?: boolean; parentId?: string | null; goal?: string | null; doc?: string | null }): Promise<string | null> => {
     try {
       const updated = await updateProject(cfg, id, patch);
       const st = taskBoardState();
-      patchTaskBoard(scope, { projects: (st.projects ?? []).map(p => (p.id === id ? updated : p)) });
+      const nextProjects = (st.projects ?? []).map(p => (p.id === id ? updated : p));
+      patchTaskBoard(scope, { projects: nextProjects });
       // 归档了正在筛的项目:退回「全部项目」
-      if (updated.archived && st.filter.project === id) setTaskFilter({ ...st.filter, project: '' });
+      if (updated.archived && st.filter.project === id) setTaskFilter(projectFilterAfterPick(st.filter, '', nextProjects));
       return null;
     } catch (e) { return e instanceof Error ? e.message : tr('tasks.copy.59'); }
   };
@@ -1553,6 +1594,14 @@ function ScopedRequirementBoard({ cfg, desktop, dispatch, onOpenVoiceSettings, s
         </View>
       ) : null}
       {searchBar}
+      {selectedProject && projectDocCapable && section !== 'dispatch' && section !== 'dashboard' && section !== 'activity' && section !== 'doc' && phase !== 'loading' ? (
+        <ProjectGoalBanner
+          project={selectedProject}
+          canEdit={selectedProject.canEdit !== false}
+          onOpenDoc={() => setTaskSection('doc')}
+          narrow={narrow}
+        />
+      ) : null}
       {body}
       <Text style={{ position: 'absolute', width: 1, height: 1, opacity: 0 }} accessibilityLiveRegion="polite">{announce}</Text>
       {ghost}
@@ -1705,11 +1754,11 @@ function ScopedRequirementBoard({ cfg, desktop, dispatch, onOpenVoiceSettings, s
         statusOptions={statusOptions}
         showAbandoned={abandonedOk ? showAbandoned : null}
         onToggleShowAbandoned={() => setShowAbandoned(!showAbandoned)}
-        onClear={kind => setTaskFilter(kind === 'owner' ? { ...filter, owners: [] } : kind === 'project' ? { ...filter, project: '' } : kind === 'status' ? { ...filter, statuses: [] } : { ...filter, priorities: [] })}
+        onClear={kind => setTaskFilter(kind === 'owner' ? { ...filter, owners: [] } : kind === 'project' ? projectFilterAfterPick(filter, '', projects) : kind === 'status' ? { ...filter, statuses: [] } : { ...filter, priorities: [] })}
         projects={projects ?? []}
         projectCounts={counts}
         selectedProject={filter.project || ''}
-        onPickProject={id => setTaskFilter({ ...filter, project: id })}
+        onPickProject={id => setTaskFilter(projectFilterAfterPick(filter, id, projects))}
         onClose={() => setFilterMenu(null)}
       />
     </View>
@@ -1862,9 +1911,9 @@ function FilterMenu({ open, touch, owners, selectedOwners, priorities, selectedP
   const viewport = useWindowDimensions();
   const menuWidth = Math.min(260, viewport.width - safe.paddingLeft - safe.paddingRight - 16);
   const rowH = touch ? 44 : 36;
-  const row = (key: string, on: boolean, onPress: () => void, lead: ReactNode, label: string, count?: number, onLongPress?: (e: GestureResponderEvent) => void, strike = false) => (
+  const row = (key: string, on: boolean, onPress: () => void, lead: ReactNode, label: string, count?: number, onLongPress?: (e: GestureResponderEvent) => void, strike = false, depth = 0) => (
     <Pressable key={key} testID={`task-filter-opt-${key}`} accessibilityRole="checkbox" {...a11yState({ checked: on })} onPress={onPress} onLongPress={touch ? onLongPress : undefined}
-      style={state => ({ height: rowH, flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: spacing.md, borderRadius: radius.item, backgroundColor: (state as { hovered?: boolean }).hovered || state.pressed ? colors.rowHover : 'transparent' })}>
+      style={state => ({ height: rowH, flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: spacing.md, ...(depth > 0 ? { paddingLeft: spacing.md + depth * 14 } : {}), borderRadius: radius.item, backgroundColor: (state as { hovered?: boolean }).hovered || state.pressed ? colors.rowHover : 'transparent' })}>
       {lead}
       <Text style={[{ flex: 1, fontSize: 13 }, statusCapsuleText(strike ? 'abandoned' : 'pool', strike ? colors.textMuted : colors.text)]} numberOfLines={1}>{label}</Text>
       {count !== undefined ? <Text style={s.metaMuted}>{count}</Text> : null}
@@ -1879,13 +1928,24 @@ function FilterMenu({ open, touch, owners, selectedOwners, priorities, selectedP
         <View style={{ position: 'absolute', left: Math.max(8 + safe.paddingLeft, Math.min(open.x, viewport.width - safe.paddingRight - menuWidth - 8)), top: Math.max(open.y, safe.paddingTop + 8), width: menuWidth, maxHeight: menuMaxHeight(open.y, viewport.height, safe.paddingTop, safe.paddingBottom), padding: 6, borderRadius: radius.control, backgroundColor: colors.card, ...elevated('floating') }} testID={`task-filter-menu-${open.kind}`} accessibilityRole="menu">
           <ScrollView style={{ flexGrow: 0, flexShrink: 1 }}>
             {open.kind === 'project'
-              ? [...activeProjects(projects).map(p => ({ id: p.id, name: p.name, color: p.color as string | null })), { id: NO_PROJECT, name: tr('tasks.copy.31'), color: null }].map(p => row(
-                p.id, selectedProject === p.id, () => { onPickProject(selectedProject === p.id ? '' : p.id); onClose(); },
-                p.color ? <View style={{ width: 10, height: 10, borderRadius: radius.pill, backgroundColor: p.color }} /> : <Ionicons name="remove-circle-outline" size={14} color={colors.textMuted} />,
-                p.name, projectCounts.get(p.id) ?? 0,
-                // 手机长按项目 → 项目菜单(#760);有没有菜单项由菜单自己按权限定。
-                touch && canEditProject(projects.find(x => x.id === p.id)) ? e => { onClose(); setSideMenu({ kind: 'project', key: p.id, x: e.nativeEvent.pageX, y: e.nativeEvent.pageY, touch: true }); } : undefined,
-              ))
+              ? (() => {
+                  const active = activeProjects(projects);
+                  const rows = projectRows(active);
+                  const totals = aggregateCounts(rows, n => projectCounts.get(n.id) ?? 0);
+                  const entries = [
+                    ...rows.map(r => ({ id: r.node.id, name: r.node.name, color: r.node.color as string | null, count: totals.get(r.node.id) ?? 0, depth: r.depth })),
+                    { id: NO_PROJECT, name: tr('tasks.copy.31'), color: null as string | null, count: projectCounts.get(NO_PROJECT) ?? 0, depth: 0 },
+                  ];
+                  return entries.map(p => row(
+                    p.id, selectedProject === p.id, () => { onPickProject(selectedProject === p.id ? '' : p.id); onClose(); },
+                    p.color ? <View style={{ width: 10, height: 10, borderRadius: radius.pill, backgroundColor: p.color }} /> : <Ionicons name="remove-circle-outline" size={14} color={colors.textMuted} />,
+                    p.name, p.count,
+                    // 手机长按项目 → 项目菜单(#760);有没有菜单项由菜单自己按权限定。
+                    touch && canEditProject(projects.find(x => x.id === p.id)) ? e => { onClose(); setSideMenu({ kind: 'project', key: p.id, x: e.nativeEvent.pageX, y: e.nativeEvent.pageY, touch: true }); } : undefined,
+                    false,
+                    p.depth,
+                  ));
+                })()
               : open.kind === 'owner'
               // 分段:「人」(我第一)/「Agent」/ 未分配(任务页审计 M8:人和节点混排、「我」沉底)。
               ? ownerFilterSections(owners.filter(o => o.count > 0 || selectedOwners.includes(o.key)), meKey).flatMap((sec, i) => [

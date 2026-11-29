@@ -10,6 +10,7 @@ import './i18n-about';
 import './i18n-settings';
 import './i18n-rail';
 import './i18n-tasks';
+import './i18n-project-doc';
 import './i18n-task-issues';
 import './i18n-task-tags';
 import './i18n-tag-status';

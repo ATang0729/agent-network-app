@@ -90,6 +90,8 @@ export interface ActivityFilter {
   mine: boolean;
   /** '' = 全部项目;'none' = 未分项目。 */
   project: string;
+  /** 选中父项目时包含的子孙项目 id(与看板 projectDescendants 口径一致)。 */
+  projectDescendants?: Record<string, string[]>;
   /** personKey('user:u1' / 'node:n1');空 = 全部。 */
   actors: string[];
   types: ActivityType[];
@@ -108,12 +110,15 @@ export function isMyCard(card: Pick<Requirement, 'owner' | 'participants'> | und
 export function filterEvents(events: readonly ActivityEvent[], f: ActivityFilter, cards: ReadonlyMap<string, Requirement>, meId: string | null): ActivityEvent[] {
   const actors = new Set(f.actors);
   const types = new Set(f.types);
+  const wantedProjects = f.project && f.project !== 'none'
+    ? new Set([f.project, ...(f.projectDescendants?.[f.project] ?? [])])
+    : null;
   return events.filter(e => {
     const card = cards.get(e.requirementId);
     if (f.mine && !isMyCard(card, meId)) return false;
     if (f.project) {
       const pid = card?.projectId ?? null;
-      if (f.project === 'none' ? pid !== null || !card : pid !== f.project) return false;
+      if (f.project === 'none' ? pid !== null || !card : !pid || !wantedProjects!.has(pid)) return false;
     }
     if (actors.size && !actors.has(actorKey(e.actor))) return false;
     if (types.size && !types.has(activityType(e))) return false;

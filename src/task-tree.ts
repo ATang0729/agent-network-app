@@ -176,7 +176,7 @@ export function hubExposesProjectParent(nodes: readonly Parented[] | null | unde
   return nodes.some(n => n.parentId !== undefined);
 }
 
-/** 一个节点的所有后代(用于「编辑时不能把自己挂到自己的后代下」)。 */
+/** 一个节点的所有后代(用于「编辑时不能把自己挂到自己的后代下」以及「选父项目时包含子孙项目任务」)。 */
 export function descendantIds(nodes: readonly Parented[], id: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>([id]);
@@ -195,6 +195,19 @@ export function descendantIds(nodes: readonly Parented[], id: string): string[] 
     frontier = next;
   }
   return out;
+}
+
+/**
+ * 点一个项目之后的筛选改写(与 tagPickPatch 同构):左栏、顶部项目筛选、仪表盘等入口**共用这一条路**。
+ * 每次都**显式覆盖** projectDescendants —— 有后代就写当前这一项;没有后代(含「全部」/「未分项目」/旧 Hub 无层级)
+ * 就写成 undefined 把旧图清掉,绝不残留旧的后代集合。
+ */
+export function projectPickPatch(
+  project: string,
+  projects: readonly Parented[] | null | undefined,
+): { project: string; projectDescendants: Record<string, string[]> | undefined } {
+  const rest = project && projects?.length ? descendantIds(projects, project) : [];
+  return { project, projectDescendants: rest.length ? { [project]: rest } : undefined };
 }
 
 /**

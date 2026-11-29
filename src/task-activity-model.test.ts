@@ -98,6 +98,7 @@ ck('type: deleted and archived are one type', activityType({ kind: 'deleted', fi
   ck('filter: none → all', f({}) === 'r1,r2,r3,gone');
   ck('filter: 我的任务 = I own it or participate; deleted cards are not mine', f({ mine: true }) === 'r1,r2');
   ck('filter: project', f({ project: 'p2' }) === 'r3');
+  ck('filter: project with descendants matches parent and child cards', f({ project: 'p1', projectDescendants: { p1: ['p2'] } }) === 'r1,r3');
   ck('filter: 未分项目 = on the board with no project', f({ project: 'none' }) === 'r2');
   ck('filter: actor', f({ actors: ['node:n1'] }) === 'r1');
   ck('filter: types', f({ types: ['done', 'tags'] }) === 'r2,r3');

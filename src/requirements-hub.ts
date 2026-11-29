@@ -544,6 +544,7 @@ export function projectFromHub(value: unknown): RequirementProject | null {
   if (!value || typeof value !== 'object') return null;
   const v = value as Record<string, unknown>;
   if (typeof v.id !== 'string' || typeof v.name !== 'string' || !v.name.trim()) return null;
+  const rawParent = 'parent_id' in v ? v.parent_id : ('parentId' in v ? v.parentId : undefined);
   return {
     id: v.id,
     name: v.name,
@@ -552,8 +553,13 @@ export function projectFromHub(value: unknown): RequirementProject | null {
     archived: v.archived === true,
     // 同卡片的 viewer_can:只认显式的 edit === false(task-access.readOnlyFromHub 同一判据)。
     ...(readOnlyFromHub(v) ? { canEdit: false } : {}),
-    // #2098:新 Hub 会带 parent_id;旧 Hub 没有这个字段 → 保持 undefined = 平铺。
-    ...('parent_id' in v ? { parentId: typeof v.parent_id === 'string' && v.parent_id ? v.parent_id : null } : {}),
+    // #2098:新 Hub 会带 parent_id / parentId;旧 Hub 没有这个字段 → 保持 undefined = 平铺。
+    ...(rawParent !== undefined ? { parentId: typeof rawParent === 'string' && rawParent ? rawParent : null } : {}),
+    ...('goal' in v ? { goal: typeof v.goal === 'string' && v.goal.trim() ? v.goal.trim() : null } : {}),
+    ...('hasDoc' in v ? { hasDoc: v.hasDoc === true } : {}),
+    ...('doc' in v ? { doc: typeof v.doc === 'string' ? v.doc : null } : {}),
+    ...('docUpdatedAt' in v ? { docUpdatedAt: typeof v.docUpdatedAt === 'string' && v.docUpdatedAt ? v.docUpdatedAt : null } : {}),
+    ...('parentGoal' in v ? { parentGoal: typeof v.parentGoal === 'string' && v.parentGoal.trim() ? v.parentGoal.trim() : null } : {}),
   };
 }
 
@@ -587,7 +593,15 @@ export async function listProjects(cfg: HubConfig): Promise<RequirementProject[]
   return data.projects.map(projectFromHub).filter((p: RequirementProject | null): p is RequirementProject => !!p);
 }
 
-export async function createProject(cfg: HubConfig, input: { name: string; color?: string; parentId?: string | null }): Promise<RequirementProject> {
+/** 读单个项目的完整详情（含完整 Markdown doc 与父项目大目标）。 */
+export async function getProject(cfg: HubConfig, id: string): Promise<RequirementProject> {
+  const { status, data } = await projectCall(cfg, `/api/requirements/projects/${encodeURIComponent(id)}`);
+  const row = projectFromHub(data?.project);
+  if (status !== 200 || !row) throw projectError(status, data?.error);
+  return row;
+}
+
+export async function createProject(cfg: HubConfig, input: { name: string; color?: string; parentId?: string | null; goal?: string | null; doc?: string | null }): Promise<RequirementProject> {
   // #2122 F6:Hub 的字段叫 parent_id;客户端内部用 parentId。这里显式翻译,别把驼峰发上去。
   const { parentId, ...rest } = input;
   const body = { ...rest, network_id: cfg.networkId, ...(parentId ? { parent_id: parentId } : {}) };
@@ -597,7 +611,7 @@ export async function createProject(cfg: HubConfig, input: { name: string; color
   return row;
 }
 
-export async function updateProject(cfg: HubConfig, id: string, patch: { name?: string; color?: string; sort?: number; archived?: boolean; parentId?: string | null }): Promise<RequirementProject> {
+export async function updateProject(cfg: HubConfig, id: string, patch: { name?: string; color?: string; sort?: number; archived?: boolean; parentId?: string | null; goal?: string | null; doc?: string | null }): Promise<RequirementProject> {
   const { parentId, ...rest } = patch;
   const body = { ...rest, ...(parentId !== undefined ? { parent_id: parentId } : {}) };
   const { status, data } = await projectCall(cfg, `/api/requirements/projects/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) });

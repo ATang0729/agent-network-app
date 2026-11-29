@@ -4,10 +4,12 @@ import {
   attachmentCacheScope,
   describeAttachmentError,
   downloadAttachmentWith,
+  prepareNamedShareUriWith,
   purgeLegacyAttachmentCacheWith,
   mimeFromName,
   MAX_ATTACHMENT_BYTES,
   type DownloadFs,
+  type ShareFs,
 } from './attach-download';
 import * as Sharing from 'expo-sharing';
 import { VideoView, useVideoPlayer } from 'expo-video';
@@ -96,6 +98,23 @@ export const etaLabel = (received: number, total: number | undefined, elapsedMs:
   return eta.percent !== null && left ? `${eta.percent}% · 剩余约 ${left}` : left ? `剩余约 ${left}` : undefined;
 };
 
+/** 为系统分享/外部打开准备带真实文件名的临时副本（Android FileProvider / iOS Share Sheet
+ *  直接取 URI basename 作为展示和保存文件名，避免露出内部 `att-<scope>-<fileId>` 缓存名）。 */
+export const prepareNativeShareUri = (
+  localUri: string,
+  serverUrl: string,
+  token: string,
+  fileId: string,
+  name?: string,
+  mime?: string,
+): Promise<string> =>
+  prepareNamedShareUriWith(
+    FileSystem as unknown as ShareFs,
+    FileSystem.cacheDirectory ?? '',
+    localUri,
+    { serverUrl, token, fileId, name, mime },
+  );
+
 
 /** 任意文件附件：点 📎 → 鉴权下载到缓存 → 系统「打开方式」(视频/Excel/PDF…)
  *  (Vincent tg 760)。 */
@@ -135,7 +154,9 @@ export function AttachmentFile({
     try {
       const local = await runNativeDownload(serverUrl, token, fileId, name, resolvedMime, size, etaLabel);
       if (!mounted.current) return;
-      await Sharing.shareAsync(local, {
+      const shareUri = await prepareNativeShareUri(local, serverUrl, token, fileId, name, resolvedMime);
+      if (!mounted.current) return;
+      await Sharing.shareAsync(shareUri, {
         mimeType: resolvedMime || 'application/octet-stream',
         dialogTitle: name,
       });

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createAudioPlayer, setAudioModeAsync, type AudioPlayer, type AudioStatus } from 'expo-audio';
 import * as Sharing from 'expo-sharing';
 import AttachmentAudioCard from './AttachmentAudioCard';
-import { etaLabel, nativeJobKey, runNativeDownload } from './AuthedThumb';
+import { etaLabel, nativeJobKey, prepareNativeShareUri, runNativeDownload } from './AuthedThumb';
 import { useDownloadJob } from './use-download-job';
 import {
   audioMimeFor,
@@ -219,7 +219,9 @@ export default function AuthedAudio({
       const resolvedMime = audioMimeFor(name, mime);
       const localUri = await runNativeDownload(serverUrl, token, fileId, name, resolvedMime, size, etaLabel);
       if (!mounted.current) return;
-      await Sharing.shareAsync(localUri, {
+      const shareUri = await prepareNativeShareUri(localUri, serverUrl, token, fileId, name, resolvedMime);
+      if (!mounted.current) return;
+      await Sharing.shareAsync(shareUri, {
         mimeType: resolvedMime,
         dialogTitle: name,
       });

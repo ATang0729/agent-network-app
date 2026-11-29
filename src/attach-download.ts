@@ -413,3 +413,112 @@ export const purgeLegacyAttachmentCacheWith = async (
   await fs.writeAsStringAsync(marker, String(ATTACHMENT_CACHE_SCHEMA)).catch(() => {});
   return { purged, skipped: false };
 };
+
+/** Subset of expo-file-system/legacy needed to stage a human-named share copy. */
+export interface ShareFs {
+  getInfoAsync(uri: string): Promise<{ exists: boolean; size?: number }>;
+  makeDirectoryAsync(uri: string, options?: { intermediates?: boolean }): Promise<void>;
+  copyAsync(options: { from: string; to: string }): Promise<void>;
+  deleteAsync(uri: string, options?: { idempotent?: boolean }): Promise<void>;
+}
+
+const MAX_SHARE_FILENAME_UTF8_BYTES = 180;
+
+const utf8ByteLengthOfCodePoint = (cp: number): number =>
+  cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+
+const truncateUtf8Bytes = (text: string, maxBytes: number): string => {
+  if (maxBytes <= 0) return '';
+  let used = 0;
+  let out = '';
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) break;
+    const need = utf8ByteLengthOfCodePoint(cp);
+    if (used + need > maxBytes) break;
+    out += ch;
+    used += need;
+  }
+  return out;
+};
+
+/** Sanitize an attachment display name into a safe cross-platform filename
+ *  suitable for Android FileProvider (`DISPLAY_NAME`) and iOS share sheets.
+ *  Preserves Unicode/CJK characters and extension while stripping path
+ *  separators, control/NUL bytes, reserved filesystem characters, and
+ *  clamping to a safe UTF-8 byte budget below ext4/APFS 255-byte NAME_MAX. */
+export const sanitizeShareFilename = (
+  name?: string,
+  mime?: string,
+  fallbackPath?: string,
+): string => {
+  const raw = (name ?? '').replace(/\0/g, '').trim();
+  const baseSegment = raw.split(/[\\/]/).filter(Boolean).pop() ?? '';
+  const cleaned = baseSegment
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/[<>:"/\\|?*]/g, '_')
+    .replace(/\s+/g, ' ')
+    .replace(/^\.+/, '')
+    .replace(/[. ]+$/, '');
+
+  const fallbackExt = extOf(fallbackPath) || extFromMime(mime);
+  const existingExt = extOf(cleaned);
+  const ext = existingExt || fallbackExt;
+  const rawStem = existingExt ? cleaned.slice(0, -existingExt.length) : cleaned;
+  const safeStem = rawStem.replace(/[. ]+$/, '');
+
+  if (!safeStem) {
+    return `attachment${ext}`;
+  }
+
+  const extBytes = [...ext].reduce((acc, ch) => acc + utf8ByteLengthOfCodePoint(ch.codePointAt(0) ?? 0), 0);
+  const maxStemBytes = Math.max(16, MAX_SHARE_FILENAME_UTF8_BYTES - extBytes);
+  const finalStem = truncateUtf8Bytes(safeStem, maxStemBytes).replace(/[. ]+$/, '') || 'attachment';
+  return `${finalStem}${ext}`;
+};
+
+/** Stage a human-named copy of a validated attachment cache file so Android
+ *  FileProvider and iOS UIActivityViewController display the real attachment
+ *  filename instead of the internal `att-<scope>-<fileId><ext>` cache key.
+ *  Lives under `${cacheDir}att-share/<scope>-<fileId>/<safeName>` so it shares
+ *  the `att-` lifecycle prefix, never collides across fileIds, and falls back
+ *  safely to `cachedUri` on any filesystem error. */
+export const prepareNamedShareUriWith = async (
+  fs: ShareFs,
+  cacheDir: string,
+  cachedUri: string,
+  opts: {
+    serverUrl: string;
+    token: string;
+    fileId: string;
+    name?: string;
+    mime?: string;
+  },
+): Promise<string> => {
+  if (!cacheDir || !cachedUri) return cachedUri;
+  try {
+    const normCacheDir = cacheDir.endsWith('/') ? cacheDir : `${cacheDir}/`;
+    const safeName = sanitizeShareFilename(opts.name, opts.mime, cachedUri);
+    const scope = attachmentCacheScope(opts.serverUrl, opts.token);
+    const safeId = (opts.fileId || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || 'file';
+    const dir = `${normCacheDir}${ATTACHMENT_PREFIX}share/${scope}-${safeId}/`;
+    const target = `${dir}${safeName}`;
+
+    const [srcInfo, dstInfo] = await Promise.all([
+      fs.getInfoAsync(cachedUri),
+      fs.getInfoAsync(target).catch(() => ({ exists: false, size: undefined })),
+    ]);
+    if (!srcInfo.exists || !(srcInfo.size ?? 0)) return cachedUri;
+    if (dstInfo.exists && dstInfo.size === srcInfo.size) return target;
+
+    await fs.makeDirectoryAsync(dir, { intermediates: true });
+    if (dstInfo.exists) {
+      await fs.deleteAsync(target, { idempotent: true }).catch(() => {});
+    }
+    await fs.copyAsync({ from: cachedUri, to: target });
+    return target;
+  } catch {
+    return cachedUri;
+  }
+};

@@ -84,6 +84,8 @@ export function secretSaveErrorText(kind: string): string {
     case 'forbidden': return '只有这个网络的管理员能保存密钥，请让管理员来填。';
     case 'unsupported': return '这台机器上的 ANet 版本太旧，升级后再保存。';
     case 'invalid': return '内容不能为空，且不超过 8KB。';
+    case 'vault_key_missing': return 'ANet Hub 保险库里找不到这个密钥，请先录入或手动粘贴。';
+    case 'vault_unavailable': return 'ANet Hub 保险库尚未配置主密钥，你可以直接手动粘贴保存。';
     default: return '这台机器暂时没有回应，确认它在线后再点一次保存。';
   }
 }

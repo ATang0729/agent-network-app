@@ -33,8 +33,10 @@ try {
     await page.goto(web.url);
     const peopleHeader = page.getByTestId('people-header').first();
     await peopleHeader.waitFor({ timeout: 30000 });
-    await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
-    if ((await peopleHeader.getAttribute('aria-expanded')) === 'false') await peopleHeader.click();
+    if ((await page.getByTestId('person-row-示例-A').count()) === 0) {
+      await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
+      await peopleHeader.click();
+    }
     const row = page.getByTestId('person-row-示例-A').first();
     await row.waitFor({ timeout: 30000 });
     const listImage = await row.locator('[style*="background-image"]').first().evaluate(el => el.style.backgroundImage);

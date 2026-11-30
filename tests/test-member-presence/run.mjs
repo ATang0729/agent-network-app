@@ -121,8 +121,8 @@ async function open(vp, viewport, ua, withPresence) {
   await page.goto(`${web.url}?safeAreaSim=0,0,0,0`);
   const peopleHeader = page.locator(tid('people-header')).first();
   await peopleHeader.waitFor({ timeout: 30000 }).catch(() => {});
-  await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
-  if ((await peopleHeader.getAttribute('aria-expanded').catch(() => null)) === 'false') {
+  if ((await page.locator('[data-testid^="person-row-"]').count()) === 0) {
+    await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
     await peopleHeader.click().catch(() => {});
   }
   await page.locator('[data-testid^="person-row-"]').first().waitFor({ timeout: 30000 }).catch(() => {});

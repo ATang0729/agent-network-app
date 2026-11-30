@@ -204,8 +204,8 @@ async function run(tag, viewport, ua, phone) {
   // 7 私信发失败 → 不清
   const peopleHeader = page.locator(tid('people-header')).first();
   if (await peopleHeader.waitFor({ timeout: 10000 }).then(() => true, () => false)) {
-    await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
-    if ((await peopleHeader.getAttribute('aria-expanded').catch(() => null)) === 'false') {
+    if ((await page.locator(tid(`person-row-${PEER}`)).count()) === 0) {
+      await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
       await peopleHeader.click().catch(() => {});
     }
   }

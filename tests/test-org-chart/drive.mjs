@@ -216,8 +216,8 @@ for (const theme of ['light', 'dark']) {
     await page.locator(tid('desktop-rail')).waitFor({ timeout: 20000 });
     await page.locator(tid('people-section')).waitFor({ timeout: 15000 });
     const peopleHeader = page.locator(tid('people-header')).first();
-    await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
-    if ((await peopleHeader.getAttribute('aria-expanded').catch(() => null)) === 'false') {
+    if ((await page.locator('[data-testid^="people-dept-title-"]').count()) === 0) {
+      await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
       await peopleHeader.click();
     }
     await page.waitForTimeout(800);

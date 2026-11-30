@@ -146,8 +146,8 @@ try {
         if (c.width === 390) await page.locator(tid('chat-header-back')).click();
         const peopleHeader = page.locator(tid('people-header')).first();
         await peopleHeader.waitFor({ timeout: 15000 });
-        await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
-        if ((await peopleHeader.getAttribute('aria-expanded').catch(() => null)) === 'false') {
+        if ((await page.locator(tid('person-row-peer')).count()) === 0) {
+          await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
           await peopleHeader.click();
         }
         await page.locator(tid('person-row-peer')).first().click();

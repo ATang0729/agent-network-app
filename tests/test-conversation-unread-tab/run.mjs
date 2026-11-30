@@ -164,7 +164,7 @@ async function run(vp, viewport, ua, theme, phone) {
   // 3 未读 → only unread; 全部 → all
   await tap(page, tid('conversation-tab-unread')); await sleep(600);
   const unreadPeopleHeader = page.locator(tid('people-header')).first();
-  if ((await unreadPeopleHeader.getAttribute('aria-expanded').catch(() => null)) === 'false') {
+  if ((await unreadPeopleHeader.count()) > 0 && (await page.locator('[data-testid^="person-row-"]').count()) === 0) {
     await unreadPeopleHeader.scrollIntoViewIfNeeded().catch(() => {});
     await unreadPeopleHeader.click().catch(() => {});
     await sleep(300);

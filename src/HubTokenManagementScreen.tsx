@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, View, useWindowDimensions } from 'react-native';
 import type { HubConfig } from './api';
 import { Text, TextInput } from './ui-text';
-import { readHubTokenNames, saveHubToken } from './hub-token-management-api';
+import { deleteHubToken, readHubTokenNames, saveHubToken } from './hub-token-management-api';
 import { hubTokenInput } from './hub-token-management';
 import { confusableSecretGroups, confusableSecretName, isInConfusableGroup } from './secret-name-hints';
 import { providerWriteTransportAllowed, providerHttpWarning } from './daemon-provider-management-api';
@@ -19,7 +19,9 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
   const { t } = useTranslation(); const wide = useWindowDimensions().width >= 1000;
   const [names, setNames] = useState<string[] | null>(null);
   const [key, setKey] = useState(''); const [value, setValue] = useState('');
-  const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false); const [note, setNote] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState(''); const [noteText, setNoteText] = useState('');
   const current = useRef<AbortController | null>(null); const locked = useRef(false); const live = useRef(true);
   const secure = providerWriteTransportAllowed(cfg.serverUrl);
   // 只差大小写/下划线的名字（TM_PAT 与 TMPAT）会让人以为在加一个新钥匙：标出来，让人自己确认。
@@ -27,7 +29,7 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
   const refresh = async () => {
     if (locked.current) return;
     current.current?.abort(); const ctrl = new AbortController(); current.current = ctrl;
-    setLoading(true); setNames(null); setNote('');
+    setLoading(true); setNames(null); setConfirmDelete(null); setNote(''); setNoteText('');
     const rows = await readHubTokenNames(cfg, ctrl.signal);
     if (!live.current || ctrl.signal.aborted) return;
     setNames(rows); setLoading(false); if (rows === null) setNote('hubToken.failed');
@@ -36,7 +38,7 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
   const save = async () => {
     if (locked.current || !secure || names === null || !hubTokenInput(key, value)) return;
     current.current?.abort(); const ctrl = new AbortController(); current.current = ctrl;
-    locked.current = true; setBusy(true); setNote('hubToken.saving');
+    locked.current = true; setBusy(true); setConfirmDelete(null); setNote('hubToken.saving'); setNoteText('');
     let captured = value; setValue('');
     try {
       const rows = await saveHubToken(cfg, key, captured, ctrl.signal);
@@ -44,12 +46,35 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
       setNote(rows ? 'hubToken.saved' : 'hubToken.failed'); if (rows) setNames(rows);
     } finally { captured = ''; locked.current = false; if (live.current) setBusy(false); }
   };
+  const remove = async (targetName: string) => {
+    if (locked.current || !secure || names === null) return;
+    current.current?.abort(); const ctrl = new AbortController(); current.current = ctrl;
+    locked.current = true; setBusy(true); setConfirmDelete(null); setNote('hubToken.deleting'); setNoteText('');
+    try {
+      const res = await deleteHubToken(cfg, targetName, ctrl.signal);
+      if (!live.current || ctrl.signal.aborted) return;
+      if (res.ok) {
+        setNames(res.names);
+        if (key.trim() === targetName) { setKey(''); setValue(''); }
+        setNote('');
+        setNoteText(
+          res.revoked_grants > 0
+            ? t('hubToken.deletedWithGrants', { name: targetName, revoked: String(res.revoked_grants), notified: String(res.notified_count) })
+            : t('hubToken.deleted', { name: targetName }),
+        );
+      } else {
+        setNote('');
+        setNoteText(res.error);
+      }
+    } finally { locked.current = false; if (live.current) setBusy(false); }
+  };
   const button = (label: string, press: () => void, disabled = false, primary = false, testID?: string) =>
     <Pressable testID={testID} accessibilityRole="button" accessibilityState={{ disabled }} disabled={disabled} onPress={press}
       style={[buttonStyle(primary ? 'primary' : 'secondary'), disabled && { opacity: .45 }]}>
       <Text style={buttonTextStyle(primary ? 'primary' : 'secondary')}>{t(label)}</Text>
     </Pressable>;
   const card = { flex: 1, backgroundColor: colors.card, borderRadius: radius.lg, padding: spacing.lg, gap: spacing.md };
+  const statusDisplay = noteText || (note ? t(note) : '');
   return <ScrollView testID="hub-tokens-real" style={{ flex: 1, backgroundColor: colors.bg }} keyboardShouldPersistTaps="handled"
     contentContainerStyle={{ padding: spacing.xl, gap: spacing.lg }}>
     <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: spacing.md }}>
@@ -59,7 +84,7 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
     <Text style={{ color: colors.textSecondary }}>{t('hubToken.boundary')}</Text>
     {!secure && <Text style={{ color: colors.failed }}>{t('providerManagement.insecure')}</Text>}
     {providerHttpWarning(cfg.serverUrl) && <Text testID="hub-token-http-advisory" style={{ color: colors.textSecondary }}>{t('providerManagement.httpWarning')}</Text>}
-    {!!note && <Text testID="hub-token-status" accessibilityLiveRegion="polite" style={{ color: colors.textSecondary }}>{t(note)}</Text>}
+    {!!statusDisplay && <Text testID="hub-token-status" accessibilityLiveRegion="polite" style={{ color: colors.textSecondary }}>{statusDisplay}</Text>}
     <View style={{ flexDirection: wide ? 'row' : 'column', gap: spacing.lg }}>
       <View style={card}>
         <Text style={{ color: colors.text, fontSize: type.title }}>{t('hubToken.catalog')}</Text>
@@ -69,7 +94,38 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
           {isInConfusableGroup(name, confusableGroups) ? (
             <Text testID={`hub-token-confusable-row-${name}`} style={{ color: colors.blocked, fontSize: 12 }}>{t('hubToken.confusableRow')}</Text>
           ) : null}
-          {button('hubToken.replace', () => { setKey(name); setValue(''); }, busy, false, `hub-token-replace-${name}`)}
+          <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
+            <View style={{ flex: 1, minWidth: 110 }}>
+              {button('hubToken.replace', () => { setConfirmDelete(null); setKey(name); setValue(''); }, busy, false, `hub-token-replace-${name}`)}
+            </View>
+            <Pressable
+              testID={`hub-token-delete-${name}`}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: busy || !secure }}
+              disabled={busy || !secure}
+              onPress={() => setConfirmDelete(cur => cur === name ? null : name)}
+              style={[buttonStyle('secondary'), (busy || !secure) && { opacity: .45 }]}
+            >
+              <Text style={[buttonTextStyle('secondary'), { color: colors.failed }]}>{t('hubToken.delete')}</Text>
+            </Pressable>
+          </View>
+          {confirmDelete === name ? (
+            <View testID={`hub-token-delete-confirm-box-${name}`} style={{ gap: spacing.xs, paddingTop: spacing.xs, borderTopWidth: 1, borderTopColor: colors.border }}>
+              <Text style={{ color: colors.failed, fontSize: 12 }}>{t('hubToken.deletePrompt', { name })}</Text>
+              <View style={{ flexDirection: 'row', gap: spacing.sm }}>
+                <Pressable
+                  testID={`hub-token-delete-confirm-${name}`}
+                  accessibilityRole="button"
+                  disabled={busy}
+                  onPress={() => void remove(name)}
+                  style={[buttonStyle('primary'), { backgroundColor: colors.failed }, busy && { opacity: .45 }]}
+                >
+                  <Text style={buttonTextStyle('primary')}>{t('hubToken.deleteConfirm')}</Text>
+                </Pressable>
+                {button('hubToken.deleteCancel', () => setConfirmDelete(null), busy, false, `hub-token-delete-cancel-${name}`)}
+              </View>
+            </View>
+          ) : null}
         </View>)}
         <Text style={{ color: colors.textMuted }}>{t('hubToken.noDelete')}</Text>
       </View>

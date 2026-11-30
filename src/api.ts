@@ -2741,6 +2741,77 @@ export const updateSecretDeliveryModeApi = async (
   }
 };
 
+export type DeleteHubSecretResult =
+  | { ok: true; key: string; revoked_grants: number; notified_count: number }
+  | { ok: false; code: 'in_use_by_provider'; providers: string[]; error: string }
+  | { ok: false; code: 'unsupported' | 'forbidden' | 'not_found' | 'error'; error: string };
+
+export const deleteHubSecretApi = async (
+  cfg: HubConfig,
+  key: string,
+  externalSignal?: AbortSignal,
+): Promise<DeleteHubSecretResult> => {
+  const qs = cfg.networkId ? `?network_id=${encodeURIComponent(cfg.networkId)}` : '';
+  try {
+    const res = await withTimeout(signal => {
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          const ctrl = new AbortController();
+          ctrl.abort();
+          return appFetch(`${cfg.serverUrl}/api/secrets/${encodeURIComponent(key)}${qs}`, {
+            method: 'DELETE',
+            headers: headers(cfg),
+            signal: ctrl.signal,
+          });
+        }
+        externalSignal.addEventListener('abort', () => {}, { once: true });
+      }
+      return appFetch(`${cfg.serverUrl}/api/secrets/${encodeURIComponent(key)}${qs}`, {
+        method: 'DELETE',
+        headers: headers(cfg),
+        signal: externalSignal ?? signal,
+      });
+    });
+    const body = await readJsonOrNull(res);
+    if (res.status === 405 || res.status === 501) {
+      return { ok: false, code: 'unsupported', error: '当前 Hub 尚未升级至支持删除密钥的版本' };
+    }
+    if (res.status === 404) {
+      if (body?.error === 'vault_key_missing') {
+        return { ok: false, code: 'not_found', error: '密钥已不存在，请刷新列表' };
+      }
+      return { ok: false, code: 'unsupported', error: '当前 Hub 尚未升级至支持删除密钥的版本' };
+    }
+    if (res.status === 403) {
+      return { ok: false, code: 'forbidden', error: String(body?.error ?? '需要网络所有者或管理员权限') };
+    }
+    if (res.status === 409 && body?.error === 'vault_key_in_use_by_provider') {
+      const providers = Array.isArray(body?.providers)
+        ? body.providers.map((p: any) => String(p?.name || p?.provider_id || '')).filter(Boolean)
+        : [];
+      return {
+        ok: false,
+        code: 'in_use_by_provider',
+        providers,
+        error: providers.length > 0
+          ? `无法删除：共享 Provider（${providers.join('、')}）正在引用此密钥`
+          : '无法删除：仍有共享 Provider 正在引用此密钥',
+      };
+    }
+    if (!res.ok || !body || body.ok !== true) {
+      return { ok: false, code: 'error', error: String(body?.error ?? `HTTP ${res.status}`) };
+    }
+    return {
+      ok: true,
+      key: String(body.key ?? key),
+      revoked_grants: Number(body.revoked_grants ?? 0),
+      notified_count: Number(body.notified_count ?? 0),
+    };
+  } catch (e: any) {
+    return { ok: false, code: 'error', error: String(e?.message ?? e) };
+  }
+};
+
 export const fetchSecretAuditLogs = async (
   cfg: HubConfig,
   opts?: { key?: string; limit?: number },

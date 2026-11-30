@@ -23,5 +23,7 @@ test('both actual routes select scoped write-only screen', () => {
   const api = read('./hub-token-management-api.ts');
   assert(api.includes("'upsert_network_secret', input, signal, true"));
   assert(api.includes("'list_network_secrets'")); assert(!api.includes('get_network_secret'));
+  assert(api.includes('deleteHubSecretApi'));
+  assert(ui.includes('hub-token-delete-${name}') && ui.includes('hub-token-delete-confirm-${name}'));
 });
 console.log(`${passed}/3 Hub token core groups passed`);

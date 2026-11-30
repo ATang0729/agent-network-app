@@ -36,6 +36,7 @@ export function deliveryModeLabel(mode?: string | null): string {
 export function auditActionLabel(action: string): string {
   switch (action) {
     case 'vault_upsert': return '录入/轮换密钥';
+    case 'vault_delete': return '删除保险库密钥';
     case 'secret_policy_update': return '更新存储策略';
     case 'grant_create': return '创建授权';
     case 'grant_revoke': return '吊销授权';

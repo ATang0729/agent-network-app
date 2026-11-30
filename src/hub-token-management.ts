@@ -7,8 +7,14 @@ export function hubTokenInput(key: string, value: string) {
     ? { key: name, value } : null;
 }
 
+const UNSAFE_DESCRIPTION_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+
 export function normalizeHubTokenDescription(raw: string): string | null {
-  const cleaned = raw.replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+  const cleaned = raw
+    .replace(UNSAFE_DESCRIPTION_CHARS_RE, '')
+    .replace(/[\r\n\t\u00A0]+/g, ' ')
+    .replace(/ {2,}/g, ' ')
+    .trim();
   return cleaned.length > 0 ? cleaned : null;
 }
 

@@ -109,6 +109,7 @@ await test('#5867 (b): delete confirmation lists active + uncleaned revoked auth
 });
 await test('secret description normalization, client leak guard, and PATCH /api/secrets/:key/meta API', async () => {
   assert.equal(normalizeHubTokenDescription('  阿里云百炼\n主账号  '), '阿里云百炼 主账号');
+  assert.equal(normalizeHubTokenDescription('\uFEFF正常\u202E反转\u2066隔离\u2069\u0000\u001B\u007F说明'), '正常反转隔离说明');
   assert.equal(normalizeHubTokenDescription('   '), null);
   assert.equal(descriptionLooksLikeSecret('sk-proj-1234567890abcdef'), true);
   assert.equal(descriptionLooksLikeSecret('ghp_1234567890abcdefghij'), true);
@@ -135,7 +136,16 @@ await test('secret description normalization, client leak guard, and PATCH /api/
     assert.equal(blocked.ok, false);
     if (!blocked.ok) {
       assert.equal(blocked.code, 'invalid');
-      assert(blocked.error.includes('密钥明文'));
+      assert(blocked.error.includes('不要把密钥值写在这里'));
+    }
+
+    // 2b) 400 cross-key description_contains_secret mapped to Chinese
+    (globalThis as any).fetch = async () => new Response(JSON.stringify({ ok: false, error: 'description_contains_secret' }), { status: 400 });
+    const crossBlocked = await updateSecretMetaApi(cfg, 'HUB_ALI_BAILIAN', '备注包含别家密钥');
+    assert.equal(crossBlocked.ok, false);
+    if (!crossBlocked.ok) {
+      assert.equal(crossBlocked.code, 'invalid');
+      assert(crossBlocked.error.includes('任何密钥的值'));
     }
 
     // 3) 403 secret_owner_only mapped to Chinese
@@ -163,6 +173,26 @@ await test('secret description normalization, client leak guard, and PATCH /api/
 
   const read = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8');
   assert(read('./HubTokenManagementScreen.tsx').includes('hub-token-edit-desc-${name}'));
+  assert(read('./HubTokenManagementScreen.tsx').includes("metaRes.code === 'unsupported'"));
   assert(read('./HubSecretsPane.tsx').includes('hub-secret-desc-${row.key}'));
+  const i18n = read('./i18n-hub-token-management.ts');
+  assert(i18n.includes('不要把密钥值写在这里'));
+  assert(i18n.includes('密钥值已保存成功，只是当前 Hub 暂不支持用途描述，所以描述没有存上'));
+
+  const origFetch2 = globalThis.fetch;
+  try {
+    const cfg2: HubConfig = { serverUrl: 'https://hub.example.invalid', token: 'utok_x', networkId: 'net_1' } as HubConfig;
+    (globalThis as any).fetch = async () => new Response(JSON.stringify({ ok: false, error: 'vault_master_key_missing' }), { status: 503 });
+    const unavailable = await updateSecretMetaApi(cfg2, 'K1', '备注');
+    assert.equal(unavailable.ok, false);
+    if (!unavailable.ok) assert.equal(unavailable.code, 'unavailable');
+
+    (globalThis as any).fetch = async () => new Response('Not Found', { status: 404 });
+    const oldHub = await updateSecretMetaApi(cfg2, 'K1', '备注');
+    assert.equal(oldHub.ok, false);
+    if (!oldHub.ok) assert.equal(oldHub.code, 'unsupported');
+  } finally {
+    globalThis.fetch = origFetch2;
+  }
 });
 console.log(`${passed}/6 Hub token core groups passed`);

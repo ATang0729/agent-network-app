@@ -126,7 +126,11 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
           setNote('hubToken.saved');
         } else {
           setNote('');
-          setNoteText(t('hubToken.savedDescriptionWarn', { reason: metaRes.error }));
+          setNoteText(
+            metaRes.code === 'unsupported'
+              ? t('hubToken.savedDescriptionUnsupported')
+              : t('hubToken.savedDescriptionWarn', { reason: metaRes.error }),
+          );
         }
       } else {
         setNote('hubToken.saved');

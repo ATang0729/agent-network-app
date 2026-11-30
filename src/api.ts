@@ -2864,8 +2864,8 @@ export const deleteHubSecretApi = async (
 };
 
 export type UpdateSecretMetaResult =
-  | { ok: true; key: string; description: string | null; updated_at: number }
-  | { ok: false; code: 'unsupported' | 'forbidden' | 'not_found' | 'invalid' | 'error'; error: string };
+  | { ok: true; key: string; description: string | null; description_updated_at?: number | null; updated_at: number | null }
+  | { ok: false; code: 'unsupported' | 'forbidden' | 'not_found' | 'invalid' | 'unavailable' | 'error'; error: string };
 
 export const updateSecretMetaApi = async (
   cfg: HubConfig,
@@ -2904,20 +2904,26 @@ export const updateSecretMetaApi = async (
     });
     const body = await readJsonOrNull(res);
     if (res.status === 405 || res.status === 501) {
-      return { ok: false, code: 'unsupported', error: '当前 Hub 尚未升级至支持密钥描述的版本' };
+      return { ok: false, code: 'unsupported', error: '当前 Hub 暂不支持保存用途描述' };
     }
     if (res.status === 404) {
       if (body?.error === 'vault_key_missing') {
         return { ok: false, code: 'not_found', error: '密钥已不存在，请刷新列表' };
       }
-      return { ok: false, code: 'unsupported', error: '当前 Hub 尚未升级至支持密钥描述的版本' };
+      return { ok: false, code: 'unsupported', error: '当前 Hub 暂不支持保存用途描述' };
     }
     if (res.status === 403) {
       return { ok: false, code: 'forbidden', error: secretForbiddenText(body?.error, true) };
     }
+    if (res.status === 503) {
+      return { ok: false, code: 'unavailable', error: '服务端当前无法完成防泄漏校验，已拒绝保存描述' };
+    }
     if (res.status === 400) {
-      if (body?.error === 'description_looks_like_secret' || body?.error === 'description_contains_secret') {
-        return { ok: false, code: 'invalid', error: '描述中疑似包含密钥明文，已拦截：请仅填写用途、账号或到期备注' };
+      if (body?.error === 'description_contains_secret') {
+        return { ok: false, code: 'invalid', error: '描述中不能包含当前网络中任何密钥的值，请只写用途说明' };
+      }
+      if (body?.error === 'description_looks_like_secret') {
+        return { ok: false, code: 'invalid', error: '描述中疑似包含密钥值，已拦截：不要把密钥值写在这里' };
       }
       if (body?.error === 'invalid_secret_description') {
         return { ok: false, code: 'invalid', error: '描述长度不能超过 200 字' };
@@ -2931,7 +2937,8 @@ export const updateSecretMetaApi = async (
       ok: true,
       key: String(body.key ?? key),
       description: typeof body.description === 'string' && body.description.trim() ? body.description : null,
-      updated_at: Number(body.updated_at ?? Date.now()),
+      description_updated_at: typeof body.description_updated_at === 'number' ? body.description_updated_at : null,
+      updated_at: typeof body.updated_at === 'number' ? body.updated_at : null,
     };
   } catch (e: any) {
     return { ok: false, code: 'error', error: String(e?.message ?? e) };

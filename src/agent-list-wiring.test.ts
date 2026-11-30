@@ -63,10 +63,11 @@ ck('adjustable for TalkBack (increment / decrement / activate)',
 ck('divider module-level styles hold no theme colours (would freeze on theme switch)', divider.includes('const s = {') && !/colors\./.test(divider.slice(divider.indexOf('const s = {'))));
 
 // ── prefs: per device, web localStorage / native file ──
-ck('prefs keys (legacy width + v2 orientation-scoped prefs + collapsed groups)',
+ck('prefs keys (legacy width + v2 orientation-scoped prefs + collapsed groups + people default-folded migration)',
   prefs.includes("'agent_list_pane_width_v1'")
   && prefs.includes("'agent_list_two_pane_prefs_v2'")
-  && prefs.includes("'agent_list_collapsed_v1'"));
+  && prefs.includes("'agent_list_collapsed_v1'")
+  && prefs.includes("'agent_list_people_default_folded_v1'"));
 ck('prefs: localStorage on web, documentDirectory file on native', prefs.includes('localStorage') && prefs.includes('agent_list_prefs_v1.json') && prefs.includes('documentDirectory'));
 ck('prefs parse through the tested parsers',
   prefs.includes('parseStoredListWidth(await readKey(LIST_WIDTH_KEY))')

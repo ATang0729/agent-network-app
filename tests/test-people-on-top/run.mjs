@@ -87,7 +87,7 @@ async function run(vp, viewport, ua) {
   const ctx = await browser.newContext({ viewport, userAgent: ua, deviceScaleFactor: 2, locale: 'zh-CN' });
   const page = await ctx.newPage();
   page.on('pageerror', e => console.log('PAGEERROR', e.message.split('\n')[0]));
-  await page.addInitScript(() => { try { if (!sessionStorage.getItem('seeded')) { localStorage.setItem('theme_mode_v1', 'light'); localStorage.setItem('anet.language.v1', 'zh'); localStorage.removeItem('agent_list_collapsed_v1'); sessionStorage.setItem('seeded', '1'); } } catch {} });
+  await page.addInitScript(() => { try { if (!sessionStorage.getItem('seeded')) { localStorage.setItem('theme_mode_v1', 'light'); localStorage.setItem('anet.language.v1', 'zh'); localStorage.removeItem('agent_list_collapsed_v1'); localStorage.removeItem('agent_list_people_default_folded_v1'); sessionStorage.setItem('seeded', '1'); } } catch {} });
   await page.addInitScript(initScript);
   await page.goto(`${web.url}?safeAreaSim=0,0,0,0`);
   await page.locator(tid('people-section')).waitFor({ timeout: 30000 }).catch(() => {});
@@ -130,29 +130,35 @@ async function run(vp, viewport, ua) {
   }, domOrder);
 
   // 布局类断言:把人员区滚进视野再量(它在列表下方,首屏看不到)。
+  // admin 2026-11-30 (#5885):新装/未迁移设备「人员」默认折叠(0 行，计数照常显示);点开后再量对齐与持久化。
   await page.locator(tid('people-header')).scrollIntoViewIfNeeded().catch(() => {});
   await sleep(400);
   const m = await measure();
   const agentRowNearby = await box(page, '[data-testid^="agent-row-"]');
-  await page.screenshot({ path: join(OUT, `${vp}-1-bottom.png`) });
+  await page.screenshot({ path: join(OUT, `${vp}-1-bottom-default-folded.png`) });
   const count = await page.locator(tid('people-count')).innerText().catch(() => '');
   const countPaint = await paintedText(page, tid('people-count'), '3'); // a single digit: painted ≥ 4px wide, not only textContent
+  const initialRows = await page.locator('[data-testid^="person-row-"]').count();
+  record(vp, '2 default folded on fresh/migrated device (rows gone, count stays painted)', { rows: initialRows === 0, count: count === '3', countPainted: !!countPaint?.painted && countPaint.w >= 4 }, { initialRows, count, countPaint });
+
+  // 3 unfold → alignment & reload keeps unfolded → fold → reload keeps folded
+  await page.locator(tid('people-header')).click(); await sleep(400);
+  const unfoldedRows = await page.locator('[data-testid^="person-row-"]').count();
   const personRow = await box(page, '[data-testid^="person-row-"]');
   const agentRow = agentRowNearby;
-  record(vp, '2 header shows the count; people rows share the agent rows’ left edge and width', { count: count === '3', countPainted: !!countPaint?.painted && countPaint.w >= 4, left: !!personRow && !!agentRow && Math.abs(personRow.x - agentRow.x) <= 1, width: !!personRow && !!agentRow && Math.abs(personRow.w - agentRow.w) <= 1 }, { count, countPaint, personRow, agentRow });
-
-  // 3 fold → reload → still folded → unfold
+  record(vp, '3 tap header → unfolded; people rows share the agent rows’ left edge and width', { rows: unfoldedRows === 3, left: !!personRow && !!agentRow && Math.abs(personRow.x - agentRow.x) <= 1, width: !!personRow && !!agentRow && Math.abs(personRow.w - agentRow.w) <= 1 }, { unfoldedRows, personRow, agentRow });
+  await page.reload(); await page.locator(tid('people-header')).waitFor({ timeout: 30000 }); await sleep(800);
+  await page.locator(tid('people-header')).scrollIntoViewIfNeeded().catch(() => {}); await sleep(300);
+  record(vp, '3 reload → still unfolded (manual expand remembered on this device)', { rows: (await page.locator('[data-testid^="person-row-"]').count()) === 3 });
   await page.locator(tid('people-header')).click(); await sleep(400);
   const foldedRows = await page.locator('[data-testid^="person-row-"]').count();
   const foldedCount = await paintedText(page, tid('people-count'), '3');
-  record(vp, '3 tap header → folded (rows gone, count stays)', { rows: foldedRows === 0, count: (await page.locator(tid('people-count')).innerText()) === '3', countPainted: !!foldedCount?.painted && foldedCount.w >= 4 }, { foldedCount });
+  record(vp, '3 tap header again → folded (rows gone, count stays)', { rows: foldedRows === 0, count: (await page.locator(tid('people-count')).innerText()) === '3', countPainted: !!foldedCount?.painted && foldedCount.w >= 4 }, { foldedCount });
   await page.reload(); await page.locator(tid('people-header')).waitFor({ timeout: 30000 }); await sleep(800);
   record(vp, '3 reload → still folded (remembered on this device)', { rows: (await page.locator('[data-testid^="person-row-"]').count()) === 0 });
   await page.screenshot({ path: join(OUT, `${vp}-2-folded.png`) });
-  await page.locator(tid('people-header')).click(); await sleep(400);
-  record(vp, '3 tap again → unfolded', { rows: (await page.locator('[data-testid^="person-row-"]').count()) === 3 });
 
-  // 4 search filters people
+  // 4 search filters people (even while folded)
   await search.fill('cheng'); await sleep(600);
   const names = await page.locator('[data-testid^="person-row-"]').allInnerTexts();
   record(vp, '4 search filters people (cheng → chengshi only)', { one: names.length === 1 && names[0].includes('chengshi') }, { names });

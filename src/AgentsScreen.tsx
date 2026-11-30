@@ -372,7 +372,8 @@ export default function AgentsScreen({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessions, rowLatest, taskTimes, taskTimesTick]);
   // Folded group headers, remembered per device (agent-list-prefs.ts).
-  const [collapsed, setCollapsed] = useState<string[]>([]);
+  // 首帧默认收起「人员」区块（admin 2026-11-30 #5885），避免异步读盘前短暂展开闪烁。
+  const [collapsed, setCollapsed] = useState<string[]>([PEOPLE_GROUP_KEY]);
   useEffect(() => {
     let live = true;
     loadCollapsedGroups().then(v => { if (live) setCollapsed(v); }).catch(() => {});

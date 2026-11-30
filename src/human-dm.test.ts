@@ -1,7 +1,7 @@
 // 人与人私信(hub agent-network#2086)—— 客户端纯逻辑 + 接线。ck 风格,自执行。
 import { readFileSync } from 'node:fs';
 import {
-  dmAttachments, dmSendBody, dmUnreadTotal, isHumanDmNotice, isImageAttachment, mergeDm, newClientRequestId,
+  applyPeopleDefaultFolded, dmAttachments, dmSendBody, dmUnreadTotal, isHumanDmNotice, isImageAttachment, mergeDm, newClientRequestId,
   PEOPLE_GROUP_KEY, peopleRows, shownPeople, stripHumanDms, unackedIncomingIds, type DmMessage,
 } from './human-dm';
 import { pinyinMatch } from './lib/pinyin';
@@ -146,6 +146,26 @@ const ck = (name: string, ok: boolean) => { n++; if (ok) { p++; console.log(`  �
   ck('人员标题可折叠(与分组同一个 toggleGroup,键 PEOPLE_GROUP_KEY)', agents.includes('onPress={() => toggleGroup(PEOPLE_GROUP_KEY)}'));
   ck('人员随搜索框过滤(同一个 pinyinMatch)', agents.includes('shownPeople(onOpenPerson ? applyConversationTabToPeople(people, effectiveTab, selectedPerson) : [], query, collapsed, pinyinMatch)'));
   ck('更紧凑对齐:首行偏移只算头部(群聊/分组),人员已移出头部不再参与', agents.includes('const top = listYRef.current + groupsOffset;') && !agents.slice(header, footer).includes('peopleHeaderHRef.current'));
+
+  // —— #5885:「人员」区块默认折叠（新装 + 老设备升级一次性迁移，手动展开后记住偏好）——
+  const fresh = applyPeopleDefaultFolded([], null);
+  ck('人员默认折叠:新装/未迁移空列表自动并入 PEOPLE_GROUP_KEY', fresh.length === 1 && fresh[0] === PEOPLE_GROUP_KEY);
+  const legacyUpgrade = applyPeopleDefaultFolded(['研发部'], null);
+  ck('人员默认折叠:老设备已有其它折叠分组时保留原分组并并入 PEOPLE_GROUP_KEY', legacyUpgrade.includes('研发部') && legacyUpgrade.includes(PEOPLE_GROUP_KEY) && legacyUpgrade.length === 2);
+  const alreadyFolded = applyPeopleDefaultFolded([PEOPLE_GROUP_KEY, '研发部'], null);
+  ck('人员默认折叠:老设备原本已折叠人员时不重复插入', alreadyFolded.filter(x => x === PEOPLE_GROUP_KEY).length === 1 && alreadyFolded.length === 2);
+  const userExpanded = applyPeopleDefaultFolded([], '1');
+  ck('人员默认折叠:已迁移且用户手动展开(v1=1, 无键)→ 保持展开不强行收起', userExpanded.length === 0 && !userExpanded.includes(PEOPLE_GROUP_KEY));
+  const userKeptFolded = applyPeopleDefaultFolded([PEOPLE_GROUP_KEY, '研发部'], '1');
+  ck('人员默认折叠:已迁移且保持折叠(v1=1, 含键)→ 保持折叠', userKeptFolded.includes(PEOPLE_GROUP_KEY) && userKeptFolded.includes('研发部'));
+  const malformedFlag = applyPeopleDefaultFolded([], '0');
+  ck('人员默认折叠:非 1 标记按未迁移处理(fail-safe 默认收起)', malformedFlag.includes(PEOPLE_GROUP_KEY));
+  const prefsSrc = readFileSync(new URL('./agent-list-prefs.ts', import.meta.url), 'utf8');
+  ck('人员默认折叠:AgentsScreen 首帧初始态即收起 PEOPLE_GROUP_KEY', agents.includes('useState<string[]>([PEOPLE_GROUP_KEY])'));
+  ck('人员默认折叠:prefs 读写 PEOPLE_DEFAULT_FOLDED_KEY 迁移标记',
+    prefsSrc.includes("PEOPLE_DEFAULT_FOLDED_KEY = 'agent_list_people_default_folded_v1'")
+    && prefsSrc.includes('applyPeopleDefaultFolded(saved, await readKey(PEOPLE_DEFAULT_FOLDED_KEY))')
+    && prefsSrc.includes("[PEOPLE_DEFAULT_FOLDED_KEY]: '1'"));
 }
 
 console.log(`\n${p}/${n} passed`);

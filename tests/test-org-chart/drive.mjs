@@ -215,6 +215,11 @@ for (const theme of ['light', 'dark']) {
   await step('people', async () => {
     await page.locator(tid('desktop-rail')).waitFor({ timeout: 20000 });
     await page.locator(tid('people-section')).waitFor({ timeout: 15000 });
+    const peopleHeader = page.locator(tid('people-header')).first();
+    await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
+    if ((await peopleHeader.getAttribute('aria-expanded').catch(() => null)) === 'false') {
+      await peopleHeader.click();
+    }
     await page.waitForTimeout(800);
     const titles = await page.evaluate(() => [...document.querySelectorAll('[data-testid^="people-dept-title-"]')].map(e => e.textContent.trim()));
     if (OUT) await page.screenshot({ path: `${OUT}/desktop-${theme}-people-by-dept.png` });

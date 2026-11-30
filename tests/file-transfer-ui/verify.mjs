@@ -144,6 +144,12 @@ try {
       }
       {
         if (c.width === 390) await page.locator(tid('chat-header-back')).click();
+        const peopleHeader = page.locator(tid('people-header')).first();
+        await peopleHeader.waitFor({ timeout: 15000 });
+        await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
+        if ((await peopleHeader.getAttribute('aria-expanded').catch(() => null)) === 'false') {
+          await peopleHeader.click();
+        }
         await page.locator(tid('person-row-peer')).first().click();
         await page.locator(tid('dm-pane')).waitFor(); await page.locator(tid('attachment-file-card')).first().waitFor(); await page.waitForTimeout(400);
         await inspectCards(page, `${c.name}/dm`); await shot(page, `${c.name}-dm-received`);

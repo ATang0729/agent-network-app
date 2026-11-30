@@ -61,6 +61,20 @@ export function peopleRows(humans: readonly Human[], threads: readonly DmThread[
 export const PEOPLE_GROUP_KEY = '\u0000people';
 
 /**
+ * 全端「人员」区块默认折叠一次性迁移（admin 2026-11-30 真机反馈，#5885）：
+ * - 新装与老设备升级（尚未写过 migratedFlag === '1'）：自动并入 PEOPLE_GROUP_KEY，默认收起；
+ * - 用户手动切换并落盘后（migratedFlag === '1'）：完全尊重 saved，不再强行插回 PEOPLE_GROUP_KEY。
+ */
+export function applyPeopleDefaultFolded(
+  saved: readonly string[],
+  migratedFlag: string | null | undefined,
+): string[] {
+  const list = [...new Set(saved.filter(x => typeof x === 'string' && x.length > 0))];
+  if ((migratedFlag ?? '').trim() === '1') return list;
+  return list.includes(PEOPLE_GROUP_KEY) ? list : [...list, PEOPLE_GROUP_KEY];
+}
+
+/**
  * 人员区块此刻画什么:搜索时按名字 / 用户名过滤(与 agent 同一个匹配器,支持拼音),不可折叠、没匹配就整块不画;
  * 不搜索时可折叠,折叠后只剩标题行(带人数)。total 永远是全部人数。
  */

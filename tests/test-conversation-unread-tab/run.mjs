@@ -124,7 +124,7 @@ async function run(vp, viewport, ua, theme, phone) {
   const ctx = await browser.newContext({ viewport, userAgent: ua, deviceScaleFactor: 2, locale: 'zh-CN', colorScheme: theme });
   const page = await ctx.newPage();
   page.on('pageerror', e => console.log('PAGEERROR', e.message.split('\n')[0]));
-  await page.addInitScript((th) => { try { if (!sessionStorage.getItem('seeded')) { localStorage.setItem('theme_mode_v1', th); localStorage.setItem('anet.language.v1', 'zh'); localStorage.removeItem('agent_list_collapsed_v1'); localStorage.removeItem('agent_list_tab_v1'); sessionStorage.setItem('seeded', '1'); } } catch {} }, theme);
+  await page.addInitScript((th) => { try { if (!sessionStorage.getItem('seeded')) { localStorage.setItem('theme_mode_v1', th); localStorage.setItem('anet.language.v1', 'zh'); localStorage.removeItem('agent_list_collapsed_v1'); localStorage.removeItem('agent_list_people_default_folded_v1'); localStorage.removeItem('agent_list_tab_v1'); sessionStorage.setItem('seeded', '1'); } } catch {} }, theme);
   await page.addInitScript(initScript, { theme, unread: UNREAD });
   await page.goto(`${web.url}?safeAreaSim=0,0,0,0`);
   await page.locator('[data-testid^="agent-row-"]').first().waitFor({ timeout: 30000 }).catch(() => {});
@@ -163,6 +163,12 @@ async function run(vp, viewport, ua, theme, phone) {
 
   // 3 未读 → only unread; 全部 → all
   await tap(page, tid('conversation-tab-unread')); await sleep(600);
+  const unreadPeopleHeader = page.locator(tid('people-header')).first();
+  if ((await unreadPeopleHeader.getAttribute('aria-expanded').catch(() => null)) === 'false') {
+    await unreadPeopleHeader.scrollIntoViewIfNeeded().catch(() => {});
+    await unreadPeopleHeader.click().catch(() => {});
+    await sleep(300);
+  }
   const unreadRows = await agentRows(page);
   const personRows = await page.locator('[data-testid^="person-row-"]').evaluateAll(els => els.map(e => e.getAttribute('data-testid')));
   const selected = await page.locator(tid('conversation-tab-unread')).getAttribute('aria-selected', { timeout: 5000 }).catch(() => null);

@@ -6,8 +6,20 @@ import {
   type HubConfig,
   type UpdateSecretMetaResult,
 } from './api';
+import { parseProviderRpc } from './daemon-provider-management';
+import { providerFetch, providerWriteTransportAllowed } from './daemon-provider-management-api';
 import { hubManagementRpc } from './hub-provider-management-api';
 import { hubTokenInput, normalizeHubTokenDescription, parseHubTokenNames } from './hub-token-management';
+
+const VALID_CONFLICT_KEY_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
+
+export type SaveHubTokenResult =
+  | { ok: true; names: string[] }
+  | {
+      ok: false;
+      code: 'description_contains_secret' | 'forbidden' | 'vault_unavailable' | 'unconfirmed';
+      conflictKey?: string;
+    };
 export async function readHubTokenNames(cfg: HubConfig, signal: AbortSignal) {
   try {
     const result = await hubManagementRpc(cfg, 'list_network_secrets', {}, signal);
@@ -30,14 +42,83 @@ export async function readHubTokenDescriptions(cfg: HubConfig): Promise<Record<s
     return {};
   }
 }
-export async function saveHubToken(cfg: HubConfig, key: string, value: string, signal: AbortSignal) {
-  const input = hubTokenInput(key, value); if (!input) return null;
+export async function saveHubTokenWithStatus(
+  cfg: HubConfig,
+  key: string,
+  value: string,
+  signal: AbortSignal,
+): Promise<SaveHubTokenResult> {
+  const input = hubTokenInput(key, value);
+  if (!input || !providerWriteTransportAllowed(cfg.serverUrl)) return { ok: false, code: 'unconfirmed' };
+  const ctrl = new AbortController();
+  const cancel = () => ctrl.abort();
+  signal.addEventListener('abort', cancel, { once: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stopped = new Promise<never>((_, reject) => {
+    ctrl.signal.addEventListener('abort', () => reject(new Error('unconfirmed')), { once: true });
+    timer = setTimeout(cancel, 20_000);
+    if (signal.aborted) cancel();
+  });
   try {
-    const result = await hubManagementRpc(cfg, 'upsert_network_secret', input, signal, true);
-    if (result.kind !== 'payload' || result.value.key !== input.key) return null;
-    const names = await readHubTokenNames(cfg, signal);
-    return names?.includes(input.key) ? names : null;
-  } catch { return null; }
+    const { status, text } = await Promise.race([stopped, (async () => {
+      const response = await providerFetch(`${cfg.serverUrl.replace(/\/$/, '')}/mcp`, {
+        method: 'POST',
+        signal: ctrl.signal,
+        headers: {
+          Authorization: `Bearer ${cfg.token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          'MCP-Protocol-Version': '2025-03-26',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'upsert_network_secret', arguments: { ...input, network_id: cfg.networkId } },
+        }),
+      }, true);
+      return { status: response.status, text: response.ok ? await response.text() : '' };
+    })()]);
+    const parsed = parseProviderRpc(status, text);
+    if (parsed.kind === 'payload' && parsed.value.key === input.key) {
+      const names = await readHubTokenNames(cfg, signal);
+      return names?.includes(input.key) ? { ok: true, names } : { ok: false, code: 'unconfirmed' };
+    }
+    if (parsed.kind === 'forbidden') return { ok: false, code: 'forbidden' };
+    // Preserve allowlisted safe refusal codes only (never echo raw/untrusted server text).
+    try {
+      const dataLines = text.split(/\r?\n/).filter(l => l.startsWith('data:'));
+      const envelope = JSON.parse(dataLines.length ? dataLines[dataLines.length - 1].slice(5).trim() : text);
+      const body = JSON.parse(envelope?.result?.content?.[0]?.text);
+      if (body && typeof body === 'object') {
+        if (body.error === 'description_contains_secret') {
+          const conflictKey = typeof body.conflict_key === 'string' && VALID_CONFLICT_KEY_RE.test(body.conflict_key)
+            ? body.conflict_key
+            : undefined;
+          return conflictKey
+            ? { ok: false, code: 'description_contains_secret', conflictKey }
+            : { ok: false, code: 'description_contains_secret' };
+        }
+        if (body.error === 'secret_owner_only' || body.error === 'user_token_required') {
+          return { ok: false, code: 'forbidden' };
+        }
+        if (body.error === 'vault_master_key_missing' || body.error === 'vault_master_key_invalid') {
+          return { ok: false, code: 'vault_unavailable' };
+        }
+      }
+    } catch { /* fall through to unconfirmed */ }
+    return { ok: false, code: 'unconfirmed' };
+  } catch {
+    return { ok: false, code: 'unconfirmed' };
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', cancel);
+    ctrl.abort();
+  }
+}
+export async function saveHubToken(cfg: HubConfig, key: string, value: string, signal: AbortSignal) {
+  const res = await saveHubTokenWithStatus(cfg, key, value, signal);
+  return res.ok ? res.names : null;
 }
 export async function saveHubTokenDescription(
   cfg: HubConfig,

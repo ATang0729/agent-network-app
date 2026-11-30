@@ -1,6 +1,8 @@
 // OpenCode V2 节点的模型列表来自那台机器上的 OpenCode Server（GET /api/model），
 // 经 Hub 的 read_opencode_catalog / get_opencode_catalog 取回。这里不编内置清单。
 import type { HubNode } from './api';
+import { t } from './i18n';
+import './i18n-node-source';
 
 export type OpenCodeCatalogModel = { providerId: string; id: string };
 export type OpenCodeCatalogSnapshot = {
@@ -150,7 +152,15 @@ export function catalogStatusLine(
  * 通信欧 11-15 拦下的正是「把 catalog 的 8 条套到 directory 串上」——文案通顺但解释的是另一个失败，
  * 属于最难被发现的一类错。两域共用的是**渲染句式**，不是**原因表**。
  */
-export type ReasonEntry = { why: string; next?: string; keepsState?: string; /** 完整成句（存在时优先，逐字保持既有文案） */ text?: string };
+export type ReasonEntry = {
+  why: string;
+  next?: string;
+  keepsState?: string;
+  /** 完整成句（存在时优先，逐字保持既有文案） */
+  text?: string;
+  /** 可选 i18n key：存在时按当前语言取译文（中文与统一句式逐字一致） */
+  i18nKey?: string;
+};
 
 /**
  * catalog 域的 8 条**逐字保持原样**（`text` 直出）：这些句子在 0.2.53x 已经上线、且被
@@ -170,12 +180,41 @@ export const CATALOG_REASONS: Record<string, ReasonEntry> = {
   directory_not_ascii: { why: '', text: '这个节点的工作目录含中文（或其它非 ASCII 字符）：OpenCode 只从请求头读目录，而请求头运不了非 ASCII，所以拉不到模型列表。把工作目录改成纯英文路径（例如 /home/you/work）就能读到了；当前模型与档位不受影响。' },
 };
 
+/**
+ * #4821 ⑤（沿用 #1453 方案 A 同一套「原因表 + 统一句式」）：
+ * OpenCode 会话已被其他节点或运行中的会话占用。仅用于 source 域（源目录 / 接入 / Fork 向导），不跨入 catalog 域。
+ */
+export const SESSION_OCCUPIED_ENTRY: ReasonEntry = {
+  why: '这个 OpenCode 会话已被另一个节点或运行中的会话占用',
+  next: '改选其它会话、在该项目下新建空会话，或改用独立 Fork 后再试',
+  keepsState: '当前节点与原有会话不受影响',
+  i18nKey: 'sourcePalette.err.sessionOccupied',
+};
+
+const SESSION_WORD = /(session|会话)/i;
+const OCCUPIED_WORD = /(occupied|in[_ -]?use|already[_ -]?(attached|bound|claimed|taken|used)|busy|被占用|已被占用|占用中|正在被使用)/i;
+
+/**
+ * 只在「session / 会话」与「占用 / occupied / in_use / already_attached / busy」同时出现时判定为 session 占用，
+ * 避免把 `source_directory_busy_v2`、`hub_busy` 或 `port_occupied` 误归类为会话占用。
+ */
+export function isSessionOccupiedError(error: string | undefined): boolean {
+  const e = (error ?? '').trim();
+  if (!e) return false;
+  return SESSION_WORD.test(e) && OCCUPIED_WORD.test(e);
+}
+
 export const SOURCE_DIRECTORY_REASONS: Record<string, ReasonEntry> = {
   // 只登记源码里真实会出现的几种（session-source-directory.ts / NodeSourcePalette.tsx）。
   source_directory_unavailable: { why: '这台机器上的 Hub 没有开放「列出已有项目 / 已有会话」（只读预览未开启）', next: '让 Hub 管理员开启后再点「再读一次」', keepsState: '不会退回普通创建' },
   directory_read_failed: { why: '读源目录的请求失败了，Hub 没有返回可用的目录快照', next: '点「再读一次」重试；仍失败就看节点详情里的诊断行', keepsState: '没有生成任何节点' },
   source_daemon_unavailable: { why: '找不到这台节点归属的 daemon，读不到它上面的项目与会话', next: '在节点详情里确认 daemon 在线，或把节点交给守护进程管理', keepsState: '节点现有配置不受影响' },
   directory_not_ascii: { why: '这台机器的工作目录含中文（或其它非 ASCII 字符）：OpenCode 只从请求头读目录，而请求头运不了非 ASCII', next: '把工作目录改成纯英文路径（例如 /home/you/work）', keepsState: '节点现有的模型与档位不受影响' },
+  session_occupied: SESSION_OCCUPIED_ENTRY,
+  session_in_use: SESSION_OCCUPIED_ENTRY,
+  session_busy: SESSION_OCCUPIED_ENTRY,
+  session_already_attached: SESSION_OCCUPIED_ENTRY,
+  session_already_bound: SESSION_OCCUPIED_ENTRY,
 };
 
 /**
@@ -203,8 +242,12 @@ export function isVersionUnsupportedError(error: string | undefined): boolean {
   return VERSION_WORD.test(e) && UNSUPPORTED_WORD.test(e);
 }
 
-/** 统一句式：完整成句直出（保持既有文案），否则拼「为什么。下一步；是否影响当前状态。」 */
+/** 统一句式：有 i18nKey 时按当前语言取译文；否则完整成句直出，或拼「为什么。下一步；是否影响当前状态。」 */
 export function renderReason(entry: ReasonEntry): string {
+  if (entry.i18nKey) {
+    const translated = t(entry.i18nKey);
+    if (translated && translated !== entry.i18nKey) return translated;
+  }
   if (entry.text) return entry.text;
   return `${entry.why}。${entry.next ?? ''}${entry.keepsState ? `；${entry.keepsState}` : ''}。`;
 }
@@ -250,6 +293,7 @@ function lookupReason(domain: ReasonDomain, key: string): ReasonEntry | null {
 export function reasonText(domain: ReasonDomain, code: string | undefined): string {
   const key = (code ?? '').trim();
   if (isVersionUnsupportedError(key)) return renderReason(VERSION_UNSUPPORTED_ENTRY);
+  if (domain === 'sourceDirectory' && isSessionOccupiedError(key)) return renderReason(SESSION_OCCUPIED_ENTRY);
   const entry = lookupReason(domain, key);
   if (entry) return renderReason(entry);
   const head = DOMAIN_FALLBACK[domain];

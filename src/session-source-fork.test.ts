@@ -4,6 +4,7 @@ import {
   buildSourceForkBody, validateSelection, newIntentId, classifyStatus, retryPlan,
   gateClosedMessage, canStartFork, SOURCE_FORK_MODE, describeSourceForkRefusal, SOURCE_FORK_REFUSAL_REASONS,
 } from './session-source-fork';
+import { renderReason, SESSION_OCCUPIED_ENTRY } from './opencode-v2-model-list';
 
 let n = 0;
 const ck = (name: string, cond: boolean) => { n += 1; assert.ok(cond, name); console.log(`PASS: ${name}`); };
@@ -56,6 +57,10 @@ ck('old hub 409 without reason is still actionable', !/^conflict$/i.test(describ
 ck('unknown reason falls back to the generic 409 text', describeSourceForkRefusal(409, 'something_new') === describeSourceForkRefusal(409));
 ck('403 explains permission', /权限/.test(describeSourceForkRefusal(403)));
 ck('401 explains login', /登录/.test(describeSourceForkRefusal(401)));
+ck('session_occupied and aliases return unified readable reason without isolation wording',
+  describeSourceForkRefusal(409, 'session_occupied') === renderReason(SESSION_OCCUPIED_ENTRY)
+  && describeSourceForkRefusal(409, 'session_in_use') === renderReason(SESSION_OCCUPIED_ENTRY)
+  && !/隔离|isolat/i.test(describeSourceForkRefusal(409, 'session_occupied')));
 
 console.log(`${n}/${n} passed`);
 process.exit(0);

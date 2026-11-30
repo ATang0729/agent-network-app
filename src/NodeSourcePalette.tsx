@@ -27,6 +27,7 @@ import {
 } from './api';
 import {
   classifyProjectCreate,
+  projectCreateErrorText,
   projectCreateLabel,
 } from './session-project-create';
 import { capsOfDaemonRow, sourceCapabilityGates, type CapsSource, type DaemonSourceCaps } from './source-capabilities';
@@ -311,7 +312,7 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
     const timer = setInterval(async () => {
       const next = await getSessionSourceFork(cfg, receipt.requestId, networkId);
       if (!live) return;
-      if (!next.ok) { setErrorText(next.error); return; }
+      if (!next.ok) { setErrorText(projectCreateErrorText(next.error)); return; }
       setReceipt(next.receipt);
     }, FORK_POLL_MS);
     return () => { live = false; clearInterval(timer); };
@@ -409,7 +410,7 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
     if (directory.kind !== 'ready' || !networkId || !daemonId || busy) return;
     const selected = await postSourceDirectory(cfg, { networkId, sourceNodeId, daemonNodeId: daemonId }, serverId, directoryRequestRef.current ?? undefined);
     if (!selected.ok) {
-      setErrorText(selected.unavailable ? gateClosedDirectoryMessage() : selected.error);
+      setErrorText(selected.unavailable ? gateClosedDirectoryMessage() : directoryErrorTextOf('failed', selected.error));
       return;
     }
     setDirectory({ kind: 'pending' });
@@ -511,7 +512,7 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
       }
       const result = await postSourceProjectCreate(cfg, submission.selection);
       if (!result.ok) {
-        setErrorText(`${result.error}${result.unavailable ? ' · 该通道未开放（不会退回普通创建）' : ''}`);
+        setErrorText(projectCreateErrorText(result.error, !!result.unavailable));
         return;
       }
       // 只 GET 收敛同一个请求；unknown 不重放、不换 intent。
@@ -523,7 +524,7 @@ export default function NodeSourcePalette({ cfg, sourceNodeId, networkId, sessio
         if (!liveRef.current) return;
         await new Promise(resolve => setTimeout(resolve, FORK_POLL_MS));
         const polled = await getSourceProjectCreate(cfg, result.requestId, networkId ?? '');
-        if (!polled.ok) { setErrorText(polled.error); return; }
+        if (!polled.ok) { setErrorText(projectCreateErrorText(polled.error)); return; }
         status = polled.status;
         sessionCreation = polled.sessionCreation;
         childNodeId = polled.childNodeId;

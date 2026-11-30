@@ -6,6 +6,7 @@ import { buildConfigPatch } from './node-variant-patch';
 import { buildDirectoryBody, buildDirectorySelectBody, parseDirectoryResponse, validateDirectoryRequest, validateDirectorySelect, type DirectoryRequest, type DirectoryResult } from './session-source-directory';
 import { buildProjectCreateBody, validateProjectCreateSelection, type ProjectCreateSelection } from './session-project-create';
 import { buildSourceForkBody, classifyStatus, describeSourceForkRefusal, type SourceForkReceipt, type SourceForkSelection, type SourceForkStatus } from './session-source-fork';
+import { isSessionOccupiedError } from './opencode-v2-model-list';
 import { reportProfileAuthResponse } from './profile-auth-state';
 import type { NodePermissionReport } from './node-permission-model';
 import { withDeadline } from './deadline';
@@ -1957,9 +1958,11 @@ export const postSessionSourceFork = async (cfg: HubConfig, sel: SourceForkSelec
     if (res.status === 404) return { ok: false, unavailable: true, error: 'source_fork_unavailable' };
     if (res.status === 401 || res.status === 403) return { ok: false, denied: true, error: describeSourceForkRefusal(res.status) };
     if (res.status === 409) {
-      // Hub 核对完权限后会带 reason（daemon_offline 等）；旧 Hub 不带 → 退回通用说明。
+      // Hub 核对完权限后会带 reason（daemon_offline / session_occupied 等）；旧 Hub 不带 → 退回通用说明。
       const body = await res.json().catch(() => null) as any;
-      const reason = typeof body?.reason === 'string' ? body.reason : undefined;
+      const reason = typeof body?.reason === 'string'
+        ? body.reason
+        : (typeof body?.error === 'string' && isSessionOccupiedError(body.error) ? body.error : undefined);
       return { ok: false, conflict: true, ...(reason ? { reason } : {}), error: describeSourceForkRefusal(409, reason) };
     }
     if (res.status === 400) return { ok: false, invalid: String((await res.json().catch(() => null) as any)?.error ?? 'invalid'), error: 'invalid' };
@@ -2033,7 +2036,11 @@ export const postSourceDirectory = async (cfg: HubConfig, req: DirectoryRequest,
     }));
     if (res.status === 404) return { ok: false, unavailable: true, error: 'source_directory_unavailable' };
     if (res.status === 401 || res.status === 403) return { ok: false, denied: true, error: `HTTP ${res.status}` };
-    if (res.status === 409) return { ok: false, conflict: true, error: 'conflict' };
+    if (res.status === 409) {
+      const body = await res.json().catch(() => null) as any;
+      const reason = typeof body?.reason === 'string' ? body.reason : (typeof body?.error === 'string' ? body.error : undefined);
+      return { ok: false, conflict: true, error: reason || 'conflict' };
+    }
     if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
     const d = await res.json().catch(() => null) as any;
     if (!d || d.ok !== true || typeof d.request_id !== 'string') {
@@ -2060,7 +2067,7 @@ export const getSourceDirectory = async (cfg: HubConfig, requestId: string, netw
 // ── #4150 现有项目 → 新空 Session（gated preview）──────────────────────────
 export type ProjectCreatePostResult =
   | { ok: true; requestId: string; status: string; sessionCreation?: string; label: string }
-  | { ok: false; unavailable?: true; denied?: boolean; conflict?: boolean; error: string };
+  | { ok: false; unavailable?: true; denied?: boolean; conflict?: boolean; reason?: string; error: string };
 
 const projectCreateLabelOf = (d: any): string => String(d?.status ?? '');
 
@@ -2073,7 +2080,11 @@ export const postSourceProjectCreate = async (cfg: HubConfig, sel: ProjectCreate
     }));
     if (res.status === 404) return { ok: false, unavailable: true, error: 'project_create_unavailable' };
     if (res.status === 401 || res.status === 403) return { ok: false, denied: true, error: `HTTP ${res.status}` };
-    if (res.status === 409) return { ok: false, conflict: true, error: 'conflict' };
+    if (res.status === 409) {
+      const body = await res.json().catch(() => null) as any;
+      const reason = typeof body?.reason === 'string' ? body.reason : (typeof body?.error === 'string' ? body.error : undefined);
+      return { ok: false, conflict: true, ...(reason ? { reason } : {}), error: reason || 'conflict' };
+    }
     if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
     const d = await res.json().catch(() => null) as any;
     if (!d || d.ok !== true || typeof d.request_id !== 'string') {
@@ -2089,7 +2100,11 @@ export const postSourceProjectCreate = async (cfg: HubConfig, sel: ProjectCreate
 export const getSourceProjectCreate = async (cfg: HubConfig, requestId: string, networkId: string): Promise<{ ok: true; status: string; sessionCreation?: string; childNodeId?: string } | { ok: false; error: string }> => {
   try {
     const res = await withTimeout(signal => appFetch(`${cfg.serverUrl}/api/node-session-control/source/project-create/${encodeURIComponent(requestId)}?network_id=${encodeURIComponent(networkId)}`, { headers: headers(cfg), signal }));
-    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+    if (!res.ok) {
+      const body = await res.json().catch(() => null) as any;
+      const reason = typeof body?.reason === 'string' ? body.reason : (typeof body?.error === 'string' ? body.error : undefined);
+      return { ok: false, error: reason || `HTTP ${res.status}` };
+    }
     const d = await res.json().catch(() => null) as any;
     if (!d || d.ok !== true) return { ok: false, error: String(d?.error ?? 'Hub 返回空响应') };
     return { ok: true, status: String(d.status ?? ''), sessionCreation: d.session_creation, childNodeId: d.child_node_id };

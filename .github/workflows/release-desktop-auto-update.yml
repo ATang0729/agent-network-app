@@ -642,6 +642,11 @@ jobs:
           releaseBody: |-
             macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.
 
+            What's new in 0.2.647:
+
+            - 新功能：密钥可以写描述了，令牌页能看到每个密钥是做什么用的；描述里如果出现密钥本身会被拒绝保存。
+            - 修复：保存描述撞到同名键时，提示会指到具体是哪个键，不再只说失败。
+
             What's new in 0.2.646:
 
             - 改进：下发密钥的目标列表会自动隐藏「暂不支持自动下发」的节点并显示隐藏数量，避免把它们当成失败；令牌页补充「这次改动会影响哪些授权」的摘要。

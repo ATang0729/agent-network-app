@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { deleteHubSecretApi, updateSecretDeliveryModeApi, updateSecretMetaApi, type HubConfig } from './api';
-import { deleteHubToken, readHubTokenDescriptions, saveHubTokenDescription } from './hub-token-management-api';
+import { deleteHubToken, readHubTokenDescriptions, saveHubTokenDescription, saveHubTokenWithStatus } from './hub-token-management-api';
 import { descriptionLooksLikeSecret, hubTokenInput, normalizeHubTokenDescription, parseHubTokenNames, summarizeAffectedGrantTargets } from './hub-token-management';
 let passed = 0;
 const test = async (name: string, run: () => void | Promise<void>) => { await run(); passed++; console.log(`PASS ${name}`); };
@@ -23,7 +23,7 @@ await test('both actual routes select scoped write-only screen and gate non-owne
   assert(ui.includes('key={JSON.stringify([cfg.serverUrl, cfg.networkId, cfg.token])}'));
   assert(ui.includes("setValue('')")); assert(!/localStorage|AsyncStorage|demoToken/.test(ui));
   const api = read('./hub-token-management-api.ts');
-  assert(api.includes("'upsert_network_secret', input, signal, true"));
+  assert(api.includes("name: 'upsert_network_secret'") && api.includes('providerWriteTransportAllowed'));
   assert(api.includes("'list_network_secrets'")); assert(!api.includes('get_network_secret'));
   assert(api.includes('deleteHubSecretApi'));
   assert(ui.includes('hub-token-delete-${name}') && ui.includes('hub-token-delete-confirm-${name}'));
@@ -109,7 +109,7 @@ await test('#5867 (b): delete confirmation lists active + uncleaned revoked auth
 });
 await test('secret description normalization, client leak guard, and PATCH /api/secrets/:key/meta API', async () => {
   assert.equal(normalizeHubTokenDescription('  阿里云百炼\n主账号  '), '阿里云百炼 主账号');
-  assert.equal(normalizeHubTokenDescription('\uFEFF正常\u202E反转\u2066隔离\u2069\u0000\u001B\u007F说明'), '正常反转隔离说明');
+  assert.equal(normalizeHubTokenDescription('\uFEFF正常\u202E反转\u2066隔离\u2069\u200B零宽\u00AD软连\u2060\u0000\u001B\u007F说明'), '正常反转隔离零宽软连说明');
   assert.equal(normalizeHubTokenDescription('   '), null);
   assert.equal(descriptionLooksLikeSecret('sk-proj-1234567890abcdef'), true);
   assert.equal(descriptionLooksLikeSecret('ghp_1234567890abcdefghij'), true);
@@ -177,7 +177,9 @@ await test('secret description normalization, client leak guard, and PATCH /api/
   assert(read('./HubSecretsPane.tsx').includes('hub-secret-desc-${row.key}'));
   const i18n = read('./i18n-hub-token-management.ts');
   assert(i18n.includes('不要把密钥值写在这里'));
+  assert(!i18n.includes('（不要填密钥值）'), 'placeholder should not repeat warning already in label');
   assert(i18n.includes('密钥值已保存成功，只是当前 Hub 暂不支持用途描述，所以描述没有存上'));
+  assert(i18n.includes('hubToken.saveBlockedByDescriptionKey') && i18n.includes('hubToken.saveBlockedByDescription'));
 
   const origFetch2 = globalThis.fetch;
   try {
@@ -191,6 +193,30 @@ await test('secret description normalization, client leak guard, and PATCH /api/
     const oldHub = await updateSecretMetaApi(cfg2, 'K1', '备注');
     assert.equal(oldHub.ok, false);
     if (!oldHub.ok) assert.equal(oldHub.code, 'unsupported');
+
+    // #5867 跟进 ④：saveHubTokenWithStatus 区分 description_contains_secret（含/不含 conflict_key）并过滤非法 conflict_key
+    const mcpReply = (payload: Record<string, unknown>) =>
+      new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: JSON.stringify(payload) }] } }), { status: 200 });
+
+    (globalThis as any).fetch = async () => mcpReply({ ok: false, error: 'description_contains_secret', conflict_key: 'OTHER_KEY' });
+    const clashWithKey = await saveHubTokenWithStatus(cfg2, 'MY_KEY', 'new_secret_val', new AbortController().signal);
+    assert.deepEqual(clashWithKey, { ok: false, code: 'description_contains_secret', conflictKey: 'OTHER_KEY' });
+
+    (globalThis as any).fetch = async () => mcpReply({ ok: false, error: 'description_contains_secret', conflict_key: 'bad-secret-leak!' });
+    const clashBadKey = await saveHubTokenWithStatus(cfg2, 'MY_KEY', 'new_secret_val', new AbortController().signal);
+    assert.deepEqual(clashBadKey, { ok: false, code: 'description_contains_secret' });
+
+    (globalThis as any).fetch = async () => mcpReply({ ok: false, error: 'description_contains_secret' });
+    const clashLegacy = await saveHubTokenWithStatus(cfg2, 'MY_KEY', 'new_secret_val', new AbortController().signal);
+    assert.deepEqual(clashLegacy, { ok: false, code: 'description_contains_secret' });
+
+    (globalThis as any).fetch = async () => mcpReply({ ok: false, error: 'secret_owner_only' });
+    const ownerOnly = await saveHubTokenWithStatus(cfg2, 'MY_KEY', 'new_secret_val', new AbortController().signal);
+    assert.deepEqual(ownerOnly, { ok: false, code: 'unconfirmed' });
+
+    (globalThis as any).fetch = async () => mcpReply({ ok: false, error: 'vault_master_key_missing' });
+    const noMaster = await saveHubTokenWithStatus(cfg2, 'MY_KEY', 'new_secret_val', new AbortController().signal);
+    assert.deepEqual(noMaster, { ok: false, code: 'vault_unavailable' });
   } finally {
     globalThis.fetch = origFetch2;
   }

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, View, useWindowDimensions } from 'react-native';
 import { fetchSecretGrants, type HubConfig } from './api';
 import { Text, TextInput } from './ui-text';
-import { deleteHubToken, readHubTokenDescriptions, readHubTokenNames, saveHubToken, saveHubTokenDescription } from './hub-token-management-api';
+import { deleteHubToken, readHubTokenDescriptions, readHubTokenNames, saveHubTokenDescription, saveHubTokenWithStatus } from './hub-token-management-api';
 import {
   descriptionLooksLikeSecret,
   hubTokenInput,
@@ -106,13 +106,24 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
     const nextDesc = normalizeHubTokenDescription(description);
     const prevDesc = descriptions[parsed.key] ?? null;
     try {
-      const rows = await saveHubToken(cfg, parsed.key, captured, ctrl.signal);
+      const saveRes = await saveHubTokenWithStatus(cfg, parsed.key, captured, ctrl.signal);
       if (!live.current || ctrl.signal.aborted) return;
-      if (!rows) {
-        setNote('hubToken.failed');
+      if (!saveRes.ok) {
+        if (saveRes.code === 'description_contains_secret') {
+          setNote('');
+          setNoteText(
+            saveRes.conflictKey
+              ? t('hubToken.saveBlockedByDescriptionKey', { name: saveRes.conflictKey })
+              : t('hubToken.saveBlockedByDescription'),
+          );
+        } else if (saveRes.code === 'vault_unavailable') {
+          setNote('hubToken.vaultUnavailable');
+        } else {
+          setNote('hubToken.failed');
+        }
         return;
       }
-      setNames(rows);
+      setNames(saveRes.names);
       if (nextDesc !== prevDesc) {
         const metaRes = await saveHubTokenDescription(cfg, parsed.key, description, ctrl.signal);
         if (!live.current || ctrl.signal.aborted) return;

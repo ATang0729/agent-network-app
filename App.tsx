@@ -8,15 +8,15 @@ import { clearSwrMemoryCaches, trimSwrMemoryCaches } from './src/swr-cache';
 import { clearWarmResumeState, recallWarmAgentPane, recallWarmScreen, rememberWarmAgentPane, rememberWarmScreen } from './src/warm-resume-state';
 import { installLanguageRuntime } from './src/i18n-runtime';
 import './src/i18n-accounts';
-import { ActivityIndicator, AppState, BackHandler, Image, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, ScrollView, StatusBar, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { ActivityIndicator, AppState, BackHandler, Image, KeyboardAvoidingView, Platform, Pressable, ScrollView, StatusBar, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { Text, TextInput } from './src/ui-text';
 import { Ionicons } from './src/icons';
 import { BrandMark } from './src/brand-mark';
-import { SafeAreaInsetsContext, SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { SafeAreaInsetsContext, SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { SAFE_AREA_SIM, layoutOs, statusBarHeight, webSafeAreaOverride } from './src/safe-area-runtime';
 import { HARMONY_INSETS_EVENT, installHarmonyBackHandlerShim, installHarmonyClipboardShim, markHarmonyRootBackHandler, syncHarmonyTheme } from './src/harmony-bridge';
 if (Platform.OS === 'web') installHarmonyBackHandlerShim(BackHandler);
-import { mainWindowTopPadding } from './src/modal-safe-area';
+import { mainWindowTopPadding, rootDirectContentInsets, rootSafeAreaEdges } from './src/modal-safe-area';
 import { purgeLegacyAttachmentCache } from './src/AuthedThumb';
 import { prefetchStatus, login, fetchHubNodes, fetchNetworkId, setNetworkIdPersister, HubConfig } from './src/api';
 import { fetchAuthMe, registerHubAccount } from './src/user-admin-api';
@@ -506,9 +506,11 @@ function AppRoot() {
     void loadUiScalePrefs().then(p => { if (live) setUiScalePrefs(p); });
     return () => { live = false; };
   }, []);
-  // RN's SafeAreaView only covers iOS; Android edge-to-edge draws the
-  // tab bar under the gesture bar (Vincent tg 802) — pad by the real inset.
+  // SafeAreaView comes from react-native-safe-area-context (#5426, replacing RN's deprecated
+  // SafeAreaView). Keep its `edges` to iOS only so Android edge-to-edge keeps one inset owner
+  // per edge (rootInset top, rail/navContent sides, tabBar/navContent/composer/login bottom).
   const insets = useSafeAreaInsets();
+  const rootSafeEdges = rootSafeAreaEdges(layoutOs());
   // Safe-area rule 1 (src/modal-safe-area.ts): the main window's top inset is applied HERE, once.
   // Nothing rendered inside (screens, panes) pads the status bar again.
   const rootInset = { paddingTop: mainWindowTopPadding(layoutOs(), insets, statusBarHeight()) };
@@ -940,7 +942,7 @@ function AppRoot() {
 
   if (booting) {
     return (
-      <SafeAreaView style={[styles.root, rootInset, styles.center, bootStyles.root, { backgroundColor: 'transparent' }]}>
+      <SafeAreaView edges={rootSafeEdges} style={[styles.root, rootInset, styles.center, bootStyles.root, { backgroundColor: 'transparent' }]}>
         <BrandMark size={72} style={bootStyles.logo} />
         <Text style={bootStyles.title}>ANet</Text>
         <ActivityIndicator color={colors.accent} />
@@ -956,7 +958,7 @@ function AppRoot() {
     // 页头兼当标题栏(Vincent 2026-09-30「上面那个还是挺多余的」):Windows 无原生标题栏、macOS 红黄绿灯进页头。
     const windowChrome = popoutChatChrome(Platform.OS);
     return (
-      <SafeAreaView key={workspaceKey} style={[styles.root, rootInset, mobileGlowActive() && { backgroundColor: 'transparent' }]} testID="dedicated-chat-window">
+      <SafeAreaView key={workspaceKey} edges={rootSafeEdges} style={[styles.root, rootInset, mobileGlowActive() && { backgroundColor: 'transparent' }]} testID="dedicated-chat-window">
         <StatusBar barStyle={theme === 'light' ? 'dark-content' : 'light-content'} backgroundColor={colors.bg} />
         {screen.name === 'chat' ? (
           <ChatScreen
@@ -996,7 +998,7 @@ function AppRoot() {
       // 做法跟主窗口一致:这层让出透明底,GlassContent 把 SettingsScreen 内部同样刷 colors.bg /
       // colors.listBg 的根容器也挖透明,渐变才能从最外层透上来;分组卡片(colors.card /
       // colors.groupedRow)不受影响,看着还是清楚的卡片。
-      <SafeAreaView key={workspaceKey} style={[styles.root, rootInset, { backgroundColor: 'transparent' }]} testID="dedicated-settings-window">
+      <SafeAreaView key={workspaceKey} edges={rootSafeEdges} style={[styles.root, rootInset, { backgroundColor: 'transparent' }]} testID="dedicated-settings-window">
         <StatusBar barStyle={theme === 'light' ? 'dark-content' : 'light-content'} backgroundColor={colors.bg} />
         <GlassContent style={{ flex: 1 }}>
           <SettingsScreen
@@ -1019,7 +1021,7 @@ function AppRoot() {
   if (desktop && cfg && screen.name !== 'login') {
     return (
       // 桌面主窗口这层让出底色：最外层的整窗渐变（window-glow-root.tsx）才能从窗口最顶上（含 macOS 红黄绿灯那条）透出来。
-      <SafeAreaView key={workspaceKey} style={[styles.root, rootInset, { backgroundColor: 'transparent' }]}>
+      <SafeAreaView key={workspaceKey} edges={rootSafeEdges} style={[styles.root, rootInset, { backgroundColor: 'transparent' }]}>
         <StatusBar barStyle={theme === 'light' ? 'dark-content' : 'light-content'} backgroundColor={colors.bg} />
         <DesktopWorkspace cfg={cfg} screen={screen} setScreen={setScreen} onLogout={removeActiveProfile} onLocalDataDeleted={finishLocalDataDeletion} onAddAccount={() => { setReauthProfile(null); setScreen({ name: 'login' }); }} onSwitchProfile={activateProfile} onReauthProfile={requestProfileReauth} onProfileEdited={reloadEditedProfile} />
         <DesktopMessageListener cfg={cfg} onOpenTask={id => openTaskNotice(id, cfg, setScreen)} />
@@ -1030,7 +1032,7 @@ function AppRoot() {
   }
 
   return (
-    <SafeAreaView key={workspaceKey} style={[styles.root, rootInset, mobileGlowActive() && { backgroundColor: 'transparent' }]}>
+    <SafeAreaView key={workspaceKey} edges={rootSafeEdges} style={[styles.root, rootInset, mobileGlowActive() && { backgroundColor: 'transparent' }]}>
       <StatusBar
         barStyle={theme === 'light' ? 'dark-content' : 'light-content'}
         backgroundColor={colors.bg}
@@ -1850,6 +1852,9 @@ export function LoginScreen({ onLogin, initialProfile, onCancelReauth, onCancelA
   const loginStyles = useMemo(makeLoginStyles, []);
   const { width } = useWindowDimensions();
   const compact = width < 520;
+  // LoginScreen renders directly inside root SafeAreaView (outside navContent / mobileTabBar):
+  // pad Android edge-to-edge bottom gesture bar and landscape side cutouts explicitly (#5426).
+  const loginSafeInsets = rootDirectContentInsets(layoutOs(), useSafeAreaInsets());
 
   // PR4:失败按 kind 分开渲染(凭据错/网络不可达/地址不对/服务器异常——用户下一步
   // 动作完全不同,不许合并成一句「登录失败」)。error=null 即无错。
@@ -1894,7 +1899,18 @@ export function LoginScreen({ onLogin, initialProfile, onCancelReauth, onCancelA
   };
 
   return (
-    <KeyboardAvoidingView style={entryStyles.root} behavior={Platform.OS === 'ios' ? 'padding' : undefined} testID="login-screen">
+    <KeyboardAvoidingView
+      style={[
+        entryStyles.root,
+        {
+          paddingLeft: 24 + loginSafeInsets.paddingLeft,
+          paddingRight: 24 + loginSafeInsets.paddingRight,
+          paddingBottom: 24 + loginSafeInsets.paddingBottom,
+        },
+      ]}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      testID="login-screen"
+    >
       <ScrollView style={loginStyles.scrollView} contentContainerStyle={loginStyles.scrollContent} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
       <View style={[entryStyles.card, loginStyles.card, compact && entryStyles.cardCompact]}>
         <BrandMark size={96} style={entryStyles.logo} />

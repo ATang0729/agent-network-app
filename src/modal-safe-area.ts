@@ -34,6 +34,10 @@
 import { rulesFullscreenPadding, type EdgeInsets, type FullscreenPadding } from './rules-fullscreen-layout';
 
 export type ModalKind = 'fullScreen' | 'pageSheet' | 'overlay';
+export type SafeAreaEdge = 'top' | 'right' | 'bottom' | 'left';
+
+const IOS_ROOT_SAFE_EDGES: readonly SafeAreaEdge[] = ['top', 'right', 'bottom', 'left'];
+const NO_SAFE_EDGES: readonly SafeAreaEdge[] = [];
 
 export function modalSafePadding(
   os: string,
@@ -44,6 +48,32 @@ export function modalSafePadding(
   const p = rulesFullscreenPadding(os, insets, statusBarHeight);
   if (kind === 'overlay' || (kind === 'pageSheet' && os === 'ios')) return { ...p, paddingTop: 0 };
   return p;
+}
+
+/**
+ * Root `SafeAreaView` (from `react-native-safe-area-context`) `edges` prop (rule 1, #5426).
+ * - iOS: all 4 edges (preserves exact legacy RN `SafeAreaView` behavior; `mainWindowTopPadding('ios')`
+ *   and `tabBarInset` / `composerInset` are 0 on iOS).
+ * - Android / Web / Desktop: `[]` — `App.tsx` owns each edge explicitly once (`rootInset` for top,
+ *   rail/`navContent` for left/right, tab bar / rail / `navContent` / composer / login for bottom),
+ *   so `SafeAreaView` must not add a second layer of padding.
+ */
+export function rootSafeAreaEdges(os: string): readonly SafeAreaEdge[] {
+  return os === 'ios' ? IOS_ROOT_SAFE_EDGES : NO_SAFE_EDGES;
+}
+
+/**
+ * Android edge-to-edge bottom and horizontal insets for screens rendered directly inside the root
+ * `SafeAreaView` (outside `navShell` / `navContent` / `mobileTabBar`, e.g. `LoginScreen`).
+ * iOS / Web / Desktop: all 0 (iOS root `SafeAreaView` already pads all 4 edges; Web/Desktop are 0).
+ */
+export function rootDirectContentInsets(
+  os: string,
+  insets: Partial<EdgeInsets> | null | undefined,
+): { paddingRight: number; paddingBottom: number; paddingLeft: number } {
+  if (os !== 'android') return { paddingRight: 0, paddingBottom: 0, paddingLeft: 0 };
+  const p = rulesFullscreenPadding(os, insets, 0);
+  return { paddingRight: p.paddingRight, paddingBottom: p.paddingBottom, paddingLeft: p.paddingLeft };
 }
 
 /**

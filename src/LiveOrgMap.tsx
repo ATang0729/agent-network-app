@@ -10,7 +10,7 @@ import { Pressable, View, type LayoutChangeEvent } from 'react-native';
 import { Text } from './ui-text';
 import { fetchScopedStatus, fetchTasks, type HubConfig, type HubTask } from './api';
 import type { AgentOrgData, PlacedAgent } from './agent-org-model';
-import { buildClusters, buildEdges, CORE, corePosition, dotPositions, dotRadius, edgeEnds, UNASSIGNED, type Cluster, type LiveAgent } from './live-org-model';
+import { buildClusters, buildEdges, clusterLabelLayout, clusterLabelScrim, CORE, corePosition, dotPositions, dotRadius, edgeEnds, UNASSIGNED, type Cluster, type LiveAgent } from './live-org-model';
 import { colors, radius, spacing, themeMode, type as typeScale, weight } from './theme';
 import { Ionicons } from './icons';
 
@@ -73,6 +73,7 @@ export default function LiveOrgMap(p: { cfg: HubConfig; data: AgentOrgData; plac
   }, [root, p.data.departments]);
 
   const dark = themeMode() === 'dark';
+  const labelScrim = clusterLabelScrim(dark);
   const tint = (hue: number, l = 0) => (hue < 0 ? colors.textMuted : dark ? `hsl(${hue} 88% ${64 + l}%)` : `hsl(${hue} 62% ${50 + l}%)`);
   const byId = new Map(clusters.map(c => [c.id, c]));
   const core = useMemo(() => corePosition(clusters, W, H), [clusters, W, H]);
@@ -174,9 +175,22 @@ export default function LiveOrgMap(p: { cfg: HubConfig; data: AgentOrgData; plac
                       <title>{`${a.alias}${a.online ? '' : '（离线）'}`}</title>
                     </circle>
                   ))}
-                  <circle cx={c.x} cy={c.y + c.r + 7} r={3} fill={color} />
-                  <text x={c.x} y={c.y + c.r + 22} textAnchor="middle" fill={colors.text} fontSize={13} fontWeight={700}>{c.name}{clickable ? ' ›' : ''}</text>
-                  <text x={c.x} y={c.y + c.r + 37} textAnchor="middle" fill={colors.textMuted} fontSize={11}>{`${c.online} 在跑 / ${c.agents.length}`}</text>
+                </g>
+              );
+            })}
+            {/* #5425: 所有部门标签与半透明底板统一画在气泡与圆点图层之上，防止后绘制气泡/派活线遮挡文字。 */}
+            {clusters.map(c => {
+              const color = tint(c.hue);
+              const clickable = c.hasChildren;
+              const lbl = clusterLabelLayout(c, `${c.online} 在跑 / ${c.agents.length}`, { width: W, height: H }, { suffix: clickable ? ' ›' : '' });
+              return (
+                <g key={`label-${c.id}`} data-cluster-label={c.id} onMouseEnter={() => setHover(c.id)} onMouseLeave={() => setHover(h => (h === c.id ? null : h))}
+                  onClick={() => openCluster(c)} style={{ cursor: clickable ? 'pointer' : 'default' }}>
+                  <rect x={lbl.scrim.x} y={lbl.scrim.y} width={lbl.scrim.width} height={lbl.scrim.height} rx={lbl.scrim.rx}
+                    fill={labelScrim.fill} fillOpacity={labelScrim.fillOpacity}
+                    stroke={hover === c.id ? color : labelScrim.stroke} strokeOpacity={hover === c.id ? 0.6 : labelScrim.strokeOpacity} strokeWidth={1} />
+                  <text x={lbl.centerX} y={lbl.nameY} textAnchor="middle" fill={colors.text} fontSize={lbl.nameFontSize} fontWeight={700}>{lbl.nameText}</text>
+                  <text x={lbl.centerX} y={lbl.metaY} textAnchor="middle" fill={colors.textMuted} fontSize={lbl.metaFontSize}>{lbl.metaText}</text>
                 </g>
               );
             })}

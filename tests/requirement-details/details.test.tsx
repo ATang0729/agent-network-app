@@ -9,6 +9,10 @@ setLanguagePreference('zh');
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 mock.module('react-native', () => ({
   View: 'View', Text: 'Text', TextInput: 'TextInput', Pressable: 'Pressable', ScrollView: 'ScrollView', ActivityIndicator: 'ActivityIndicator', Image: 'Image', PixelRatio: { get: () => 2 },
+  FlatList: ({ data = [], renderItem, ListEmptyComponent, keyExtractor, ...rest }: any) =>
+    React.createElement('ScrollView', rest, data.length
+      ? data.map((item: any, index: number) => React.createElement(React.Fragment, { key: keyExtractor ? keyExtractor(item, index) : String(index) }, renderItem({ item, index })))
+      : (typeof ListEmptyComponent === 'function' ? React.createElement(ListEmptyComponent) : ListEmptyComponent ?? null)),
   KeyboardAvoidingView: 'KeyboardAvoidingView',
   Keyboard: { addListener: () => ({ remove() {} }), dismiss() {} },
   Modal: ({ visible, children }: any) => visible ? children : null,

@@ -5,6 +5,11 @@
 export const BUNDLED_RELEASE_BODY: string = [
   "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.",
   "",
+  "What's new in 0.2.644:",
+  "",
+  "- 修复：Word / Excel / PowerPoint 附件（还有 PDF、压缩包、图片、音视频）不再被当成文本预览而报错，直接按文件卡片打开。",
+  "- 新功能：鸿蒙（HarmonyOS）端可以使用语音输入了——语音凭据存进系统安全存储，聊天页麦克风与设置页「语音输入」面板完整可用。",
+  "",
   "What's new in 0.2.643:",
   "",
   "- 改进：新建 / fork 节点时如果选中的会话已被占用，客户端直接说明「这个会话正被占用」并给出原因，不再只显示一句失败；相关提示补齐中英文。",

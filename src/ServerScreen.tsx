@@ -16,6 +16,7 @@ import {
   groupHealth,
   latencyTone,
   nextConnectedSince,
+  serverOverviewScopeNote,
   statusCards,
   summarize,
   type AgentListFilter,
@@ -224,6 +225,11 @@ export default function ServerScreen({
           </Pressable>
         ))}
       </View>
+      {hasData || reachable ? (
+        <Text style={styles.overviewScope} testID="server-overview-scope">
+          {serverOverviewScopeNote(stats)}
+        </Text>
+      ) : null}
     </View>
   );
 
@@ -747,6 +753,7 @@ const makeStyles = () =>
     statValueLine: { marginTop: spacing.sm },
     statValue: { color: colors.text, fontSize: 28, fontWeight: weight.strong, fontVariant: ['tabular-nums'] },
     statOf: { color: colors.textMuted, fontSize: type.title, fontWeight: weight.regular },
+    overviewScope: { color: colors.textMuted, fontSize: type.caption, lineHeight: 16, marginTop: spacing.sm, fontVariant: ['tabular-nums'] },
 
     groupRow: {
       flexDirection: 'row',

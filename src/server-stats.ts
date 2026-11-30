@@ -116,6 +116,15 @@ export function statusCards(stats: ServerStats): StatusCard[] {
   ];
 }
 
+/**
+ * 服务器概览口径说明（#5427）：
+ * 明确区分「已注册会话总数（含离线、守护进程、跨网络与未分部门节点）」与组织页「当前网络去重 Agent 数」，
+ * 同时说明「在线 = 空闲 + 工作中 + 异常」，消除「在线 151 vs 工作中 7」「总数 464 vs 组织 392」的歧义。
+ */
+export function serverOverviewScopeNote(stats: ServerStats): string {
+  return `按已注册会话统计（共 ${stats.total}，含离线与未分部门节点）· 在线含空闲 ${stats.idle}、工作中 ${stats.working}、异常 ${stats.error}`;
+}
+
 // ── 分组健康度 ──
 
 export type GroupHealth = { title: string; online: number; total: number; ratio: number };

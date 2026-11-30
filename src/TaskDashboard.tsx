@@ -497,7 +497,7 @@ function DashPhone(props: ViewProps & { periodSeg: React.ReactNode }) {
         </View>
         <View style={c.phoneKpis}>
           <PhoneKpi label={tr('dash.weekDone')} value={String(data.weekDone)} c={c} testID="dash-hero-week" />
-          <PhoneKpi label={tr('dash.doing')} value={String(data.doing)} c={c} testID="dash-hero-doing" />
+          <PhoneKpi label={tr('dash.doing')} value={String(data.doing)} note={tr('dash.doingNoteShort')} c={c} testID="dash-hero-doing" />
           <PhoneKpi label={tr('dash.rate')} value={pct(data.rate)} c={c} testID="dash-hero-rate" />
         </View>
         <Notes data={data} c={c} />
@@ -524,11 +524,12 @@ function DashPhone(props: ViewProps & { periodSeg: React.ReactNode }) {
   );
 }
 
-function PhoneKpi({ label, value, c, testID }: { label: string; value: string; c: DashStyles; testID: string }) {
+function PhoneKpi({ label, value, note, c, testID }: { label: string; value: string; note?: string; c: DashStyles; testID: string }) {
   return (
     <View style={[c.card, c.phoneKpi]} testID={testID}>
       <Text style={c.foot} numberOfLines={1}>{label}</Text>
       <Text style={c.phoneKpiValue} testID={`${testID}-value`} numberOfLines={1}>{value}</Text>
+      {note ? <Text style={c.phoneKpiNote} testID={`${testID}-note`} numberOfLines={1}>{note}</Text> : null}
     </View>
   );
 }
@@ -778,6 +779,7 @@ const makeDashStyles = () => {
     phoneKpis: { flexDirection: 'row', gap: spacing.sm },
     phoneKpi: { flex: 1, padding: spacing.md },
     phoneKpiValue: { color: colors.text, fontSize: 22, fontWeight: weight.strong, marginTop: 2, fontVariant: ['tabular-nums'] },
+    phoneKpiNote: { color: colors.textMuted, fontSize: 10, marginTop: 2 },
     expand: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4, paddingVertical: spacing.sm },
     expandText: { color: colors.accent, fontSize: 13, fontWeight: weight.medium },
     dialogFoot: { flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm },

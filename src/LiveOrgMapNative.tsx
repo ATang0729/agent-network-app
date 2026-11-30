@@ -15,6 +15,7 @@ import { Text } from './ui-text';
 import { fetchScopedStatus, fetchTasks, type HubConfig, type HubTask } from './api';
 import type { AgentOrgData, PlacedAgent } from './agent-org-model';
 import { buildClusters, buildEdges, breathRadius, clusterLabelLayout, clusterLabelScrim, clusterTintHex, corePosition, edgeEnds, fitClustersToCanvas, dotPositions, dotRadius, CORE, UNASSIGNED, type Cluster, type LiveAgent } from './live-org-model';
+import { buildStatusByAlias, liveAgentsFromPlaced } from './org-showcase-model';
 import { colors, radius, spacing, themeMode, type as typeScale, weight } from './theme';
 
 const WINDOW_MS = 10 * 60_000;
@@ -30,6 +31,10 @@ export default function LiveOrgMapNative(p: {
   cfg: HubConfig;
   data: AgentOrgData;
   placed: PlacedAgent[];
+  /** 父页已拉到的实时状态，用于首帧与组织首页保持同一快照，避免闪 0（#5427）。 */
+  initialStatus?: ReadonlyMap<string, string>;
+  /** 架构图轮询刷新状态后同步回父页，保证返回组织首页时两屏严格同口径（#5427）。 */
+  onStatusUpdate?: (status: ReadonlyMap<string, string>) => void;
   onOpenAgent?: (alias: string) => void;
   /** 宽窗两栏组织页右侧时扣掉左侧 272dp 部门树宽，避免右详情栏把画布挤扁。 */
   besideSidebar?: boolean;
@@ -39,7 +44,7 @@ export default function LiveOrgMapNative(p: {
   // 又变回单屏→画布变宽」来回抖。
   const win = useWindowDimensions();
   const [root, setRoot] = useState<string | null>(null);
-  const [status, setStatus] = useState<ReadonlyMap<string, string>>(new Map());
+  const [status, setStatus] = useState<ReadonlyMap<string, string>>(() => p.initialStatus ?? new Map());
   const [tasks, setTasks] = useState<HubTask[]>([]);
   const [now, setNow] = useState(() => Date.now());
 
@@ -51,7 +56,11 @@ export default function LiveOrgMapNative(p: {
         fetchTasks(p.cfg, { limit: TASK_LIMIT, skipStats: true }).catch(() => null),
       ]);
       if (!live) return;
-      if (st) setStatus(new Map((st.sessions ?? []).map(s => [s.alias, String(s.status ?? '')] as const)));
+      if (st) {
+        const next = buildStatusByAlias(st.sessions);
+        setStatus(next);
+        p.onStatusUpdate?.(next);
+      }
       if (tk) setTasks(tk.tasks ?? []);
       setNow(Date.now());
     };
@@ -62,10 +71,7 @@ export default function LiveOrgMapNative(p: {
 
   useEffect(() => { if (root && !p.data.departments.some(d => d.id === root)) setRoot(null); }, [root, p.data]);
 
-  const agents: LiveAgent[] = useMemo(() => p.placed.filter(a => !a.demo).map(a => {
-    const s = status.get(a.alias) ?? '';
-    return { alias: a.alias, departmentId: a.departmentId, online: !!s && s !== 'offline' };
-  }), [p.placed, status]);
+  const agents: LiveAgent[] = useMemo(() => liveAgentsFromPlaced(p.placed, status), [p.placed, status]);
 
   const W = size.w, H = Math.max(0, size.h);
   const clusters = useMemo(() => (W > 0 && H > 0 ? fitClustersToCanvas(buildClusters(p.data.departments, agents, root, W, H, { unassigned: '未归属', direct: '直属' }, 12), W, H) : []), [p.data.departments, agents, root, W, H]);

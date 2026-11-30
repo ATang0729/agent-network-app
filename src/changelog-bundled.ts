@@ -5,6 +5,10 @@
 export const BUNDLED_RELEASE_BODY: string = [
   "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.",
   "",
+  "What's new in 0.2.643:",
+  "",
+  "- 改进：新建 / fork 节点时如果选中的会话已被占用，客户端直接说明「这个会话正被占用」并给出原因，不再只显示一句失败；相关提示补齐中英文。",
+  "",
   "What's new in 0.2.642:",
   "",
   "- 修复：Agent 首页静置时的高 CPU 与卡顿——头像状态环现在只给可见区域内的行跑动画，切 Tab、滑出视口、退到后台立刻停；所有行的动画订阅合并成全 App 一份，空闲/离线行不再创建动画对象。",

@@ -642,6 +642,11 @@ jobs:
           releaseBody: |-
             macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.
 
+            What's new in 0.2.652:
+
+            - 改进：切换 Tab 不再丢搜索词与选中的会话，回来接着看；组织和定时任务切过去不用再等白屏。
+            - 改进：机器定时页把「未上报计划的节点」收进次级分组，顶部只按已上报计划条数统计，不再全是 0 看着像坏了。
+
             What's new in 0.2.651:
 
             - 修复：Android 17 全面屏（Edge-to-Edge）下底部安全区不再被系统手势条盖住，登录页也一样；同时清掉启动期那条「安全区组件已废弃」的告警。

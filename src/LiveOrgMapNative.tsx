@@ -10,11 +10,11 @@
 // 形态：<700dp 单屏聚焦（主形态）；≥700dp 单屏 + 右侧详情栏（部门 agent 列表 + 最近派活）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AppState, Platform, Pressable, StyleSheet, useWindowDimensions, View, type LayoutChangeEvent } from 'react-native';
-import Svg, { Circle, Path, Text as SvgText } from 'react-native-svg';
+import Svg, { Circle, G, Path, Rect, Text as SvgText } from 'react-native-svg';
 import { Text } from './ui-text';
 import { fetchScopedStatus, fetchTasks, type HubConfig, type HubTask } from './api';
 import type { AgentOrgData, PlacedAgent } from './agent-org-model';
-import { buildClusters, buildEdges, breathRadius, clusterTintHex, corePosition, edgeEnds, fitClustersToCanvas, dotPositions, dotRadius, CORE, UNASSIGNED, type Cluster, type LiveAgent } from './live-org-model';
+import { buildClusters, buildEdges, breathRadius, clusterLabelLayout, clusterLabelScrim, clusterTintHex, corePosition, edgeEnds, fitClustersToCanvas, dotPositions, dotRadius, CORE, UNASSIGNED, type Cluster, type LiveAgent } from './live-org-model';
 import { colors, radius, spacing, themeMode, type as typeScale, weight } from './theme';
 
 const WINDOW_MS = 10 * 60_000;
@@ -72,6 +72,7 @@ export default function LiveOrgMapNative(p: {
   const flow = useMemo(() => buildEdges(tasks, clusters, now, WINDOW_MS, TASK_LIMIT), [tasks, clusters, now]);
   const online = agents.filter(a => a.online).length;
   const dark = themeMode() === 'dark';
+  const labelScrim = useMemo(() => clusterLabelScrim(dark), [dark]);
   const byId = useMemo(() => new Map(clusters.map(c => [c.id, c])), [clusters]);
   const core = useMemo(() => corePosition(clusters, W, H), [clusters, W, H]);
   const maxCount = Math.max(1, ...flow.edges.map(e => e.count));
@@ -157,33 +158,6 @@ export default function LiveOrgMapNative(p: {
           />
         );
       })}
-      {/* 0.2.618(#5425):名字和「x/y 在跑」以前画在圈中心,点画在它们上面 ⇒ TMAI 这种大部门的字被点盖住,
-          小圈（如 SF 0/0）文字还撑出圈外。和桌面版一致:标签放在圈下方(布局本来就给标签留了 ~45px,见 corePosition)。 */}
-      {clusters.map(c => (
-        <SvgText
-          key={`name-${c.id}`}
-          x={c.x}
-          y={c.y + c.r + 18}
-          fill={colors.text}
-          fontSize={c.r > 46 ? 13 : 11}
-          fontWeight="600"
-          textAnchor="middle"
-        >
-          {c.name}
-        </SvgText>
-      ))}
-      {clusters.map(c => (
-        <SvgText
-          key={`meta-${c.id}`}
-          x={c.x}
-          y={c.y + c.r + 32}
-          fill={colors.textSecondary}
-          fontSize={10}
-          textAnchor="middle"
-        >
-          {`${c.online}/${c.agents.length} 在跑`}
-        </SvgText>
-      ))}
       {clusters.flatMap(c => dotPositions(c.agents.length, c.r).map((pos, i) => {
         const agent = c.agents[i];
         if (!agent) return null;
@@ -200,8 +174,49 @@ export default function LiveOrgMapNative(p: {
           />
         );
       }))}
+      {/* #5425: 标签图层严格置于所有圆点与光晕之后，配浅/深色半透明底板（scrim）与自适应字号/截断，
+          避免大气泡圆点或邻簇光晕遮挡部门名与计数，也避免小气泡（如 SF 0/0 在跑）文案溢出。 */}
+      {clusters.map(c => {
+        const lbl = clusterLabelLayout(c, `${c.online}/${c.agents.length} 在跑`, { width: W, height: H });
+        return (
+          <G key={`label-${c.id}`} onPress={() => openCluster(c)}>
+            <Rect
+              x={lbl.scrim.x}
+              y={lbl.scrim.y}
+              width={lbl.scrim.width}
+              height={lbl.scrim.height}
+              rx={lbl.scrim.rx}
+              ry={lbl.scrim.rx}
+              fill={labelScrim.fill}
+              fillOpacity={labelScrim.fillOpacity}
+              stroke={labelScrim.stroke}
+              strokeOpacity={labelScrim.strokeOpacity}
+              strokeWidth={0.8}
+            />
+            <SvgText
+              x={lbl.centerX}
+              y={lbl.nameY}
+              fill={colors.text}
+              fontSize={lbl.nameFontSize}
+              fontWeight="600"
+              textAnchor="middle"
+            >
+              {lbl.nameText}
+            </SvgText>
+            <SvgText
+              x={lbl.centerX}
+              y={lbl.metaY}
+              fill={colors.textSecondary}
+              fontSize={lbl.metaFontSize}
+              textAnchor="middle"
+            >
+              {lbl.metaText}
+            </SvgText>
+          </G>
+        );
+      })}
     </>
-  ), [clusters, dark, openCluster, onOpenAgent]);
+  ), [clusters, dark, labelScrim, W, H, openCluster, onOpenAgent]);
 
   return (
     <View style={{ flex: 1, minHeight: 0, paddingHorizontal: spacing.lg, paddingTop: spacing.lg }} testID="live-org-map-native">

@@ -166,14 +166,14 @@ export function breathRadius(r: number, phase: number): number {
 
 /**
  * 原生窄屏：把摆好的簇整体放大/居中到画布的 88%（packClusters 的放大上限 2.2 在竖屏上偏小，
- * 簇会挤在上半屏）。纯几何，不改 hue/agents。
+ * 簇会挤在上半屏）。预留下方双行标签底板与小气泡水平标签宽度，避免边角/底部的标签被画布裁切（#5425）。
  */
 export function fitClustersToCanvas<T extends { x: number; y: number; r: number }>(items: readonly T[], width: number, height: number, fill = 0.88): T[] {
   if (!items.length || width <= 0 || height <= 0) return [...items];
-  const minX = Math.min(...items.map(c => c.x - c.r));
-  const maxX = Math.max(...items.map(c => c.x + c.r));
-  const minY = Math.min(...items.map(c => c.y - c.r - 8));
-  const maxY = Math.max(...items.map(c => c.y + c.r + 18));
+  const minX = Math.min(...items.map(c => c.x - Math.max(c.r, 36)));
+  const maxX = Math.max(...items.map(c => c.x + Math.max(c.r, 36)));
+  const minY = Math.min(...items.map(c => c.y - c.r - 14));
+  const maxY = Math.max(...items.map(c => c.y + c.r + 38));
   const spanX = Math.max(1, maxX - minX), spanY = Math.max(1, maxY - minY);
   const k = Math.min(2.4, (width * fill) / spanX, (height * fill) / spanY);
   const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
@@ -183,4 +183,119 @@ export function fitClustersToCanvas<T extends { x: number; y: number; r: number 
     y: height / 2 + (c.y - cy) * k,
     r: c.r * k,
   }));
+}
+
+// ── 气泡标签底板（scrim）与自适应尺寸 / 截断 / 画布边界夹紧（#5425）────────────────────
+export type ClusterLabelScrimTheme = {
+  fill: string;
+  fillOpacity: number;
+  stroke: string;
+  strokeOpacity: number;
+};
+
+/** 浅/深色主题半透明标签底板配色：压住下方光晕/派活线/相邻气泡，保持部门名与在跑计数清晰可读。 */
+export function clusterLabelScrim(dark: boolean): ClusterLabelScrimTheme {
+  return dark
+    ? { fill: '#18181b', fillOpacity: 0.86, stroke: '#ffffff', strokeOpacity: 0.14 }
+    : { fill: '#ffffff', fillOpacity: 0.88, stroke: '#0f172a', strokeOpacity: 0.10 };
+}
+
+/** 确定性字符宽度估算（CJK 宽字符 ≈ 1.0em，ASCII/数字 ≈ 0.58em），用于纯函数计算底板宽度与截断。 */
+export function estimateLabelTextWidth(text: string, fontSize: number): number {
+  let w = 0;
+  for (const ch of Array.from(text)) {
+    const cp = ch.codePointAt(0) ?? 0;
+    w += cp > 0x2e7f ? fontSize * 1.0 : fontSize * 0.58;
+  }
+  return w;
+}
+
+/** 按最大宽度截断部门名（超宽时末尾补 `…`），防止长部门名在小气泡/窄画布上溢出。 */
+export function truncateClusterLabel(name: string, maxWidth: number, fontSize: number, suffix = ''): string {
+  const full = `${name}${suffix}`;
+  if (estimateLabelTextWidth(full, fontSize) <= maxWidth) return full;
+  const chars = Array.from(name);
+  const tail = `…${suffix}`;
+  const tailW = estimateLabelTextWidth(tail, fontSize);
+  let acc = '';
+  let accW = 0;
+  for (const ch of chars) {
+    const cw = estimateLabelTextWidth(ch, fontSize);
+    if (accW + cw + tailW > maxWidth) break;
+    acc += ch;
+    accW += cw;
+  }
+  return acc ? `${acc}${tail}` : tail;
+}
+
+export type ClusterLabelLayout = {
+  centerX: number;
+  nameText: string;
+  metaText: string;
+  nameFontSize: number;
+  metaFontSize: number;
+  nameY: number;
+  metaY: number;
+  scrim: { x: number; y: number; width: number; height: number; rx: number };
+};
+
+/**
+ * 计算气泡下方外置标签的几何位置、自适应字号、截断文案与半透明底板（#5425）：
+ *   1. 标签位于圆框外下方（`y >= cluster.y + cluster.r + gap`），且由调用方画在所有圆点图层之后；
+ *   2. 小气泡（`r < 28`）自适应缩小字号与内边距，长部门名自动截断，避免溢出圆框或画布边界；
+ *   3. 底板水平/垂直夹紧在画布 `[edgeMargin, W/H - edgeMargin]` 内，防止边缘气泡（如 `SF 0/0 在跑`）被裁切。
+ */
+export function clusterLabelLayout(
+  cluster: { x: number; y: number; r: number; name: string },
+  metaText: string,
+  canvas: { width: number; height: number },
+  opts: { suffix?: string; edgeMargin?: number } = {},
+): ClusterLabelLayout {
+  const edgeMargin = opts.edgeMargin ?? 6;
+  const suffix = opts.suffix ?? '';
+  const small = cluster.r < 28;
+  const large = cluster.r > 46;
+  const nameFontSize = large ? 13 : small ? 10.5 : 11.5;
+  const metaFontSize = large ? 10.5 : small ? 9.5 : 10;
+  const padX = large ? 8 : small ? 6 : 7;
+  const padY = large ? 4 : small ? 3 : 3.5;
+  const lineGap = small ? 2.5 : 3.5;
+  const gap = large ? 6 : small ? 4 : 5;
+
+  const maxScrimW = Math.max(56, canvas.width - edgeMargin * 2);
+  const maxTextW = Math.max(40, Math.min(maxScrimW - padX * 2, Math.max(76, Math.min(180, cluster.r * 2.2))));
+  const nameText = truncateClusterLabel(cluster.name, maxTextW, nameFontSize, suffix);
+
+  const nameW = estimateLabelTextWidth(nameText, nameFontSize);
+  const metaW = estimateLabelTextWidth(metaText, metaFontSize);
+  const width = Math.min(maxScrimW, Math.ceil(Math.max(nameW, metaW) + padX * 2));
+  const height = Math.ceil(nameFontSize + metaFontSize + lineGap + padY * 2);
+
+  const minCenterX = edgeMargin + width / 2;
+  const maxCenterX = Math.max(minCenterX, canvas.width - edgeMargin - width / 2);
+  const centerX = Math.min(maxCenterX, Math.max(minCenterX, cluster.x));
+
+  const preferredTop = cluster.y + cluster.r + gap;
+  const maxTop = Math.max(edgeMargin, canvas.height - edgeMargin - height);
+  const top = Math.min(maxTop, Math.max(edgeMargin, preferredTop));
+
+  const nameY = top + padY + nameFontSize * 0.86;
+  const metaY = nameY + lineGap + metaFontSize * 0.92;
+
+  return {
+    centerX,
+    nameText,
+    metaText,
+    nameFontSize,
+    metaFontSize,
+    nameY,
+    metaY,
+    scrim: {
+      x: centerX - width / 2,
+      y: top,
+      width,
+      height,
+      rx: Math.min(8, Math.round(height / 3)),
+    },
+  };
 }

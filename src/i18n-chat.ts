@@ -372,5 +372,10 @@ export const chatTranslations = {
   'chat.inject.unconfirmed': ['已投递，但节点没确认是否并入当前轮（草稿还在）', 'Sent, but the node did not confirm it joined the running turn (your draft is kept)'],
   'chat.forwardReplySameChat': ['这条是 agent 的回复，不能转发回同一个会话（要发给别的节点请选目标）', 'That is the agent\'s reply — it cannot be forwarded back into the same conversation (pick another target)'],
   'chat.inject.attachments': ['插话只能带文字，附件请用普通发送', 'Insert carries text only — send attachments normally'],
+  // #1673 follow-up —— 超长聊天气泡默认折叠与展开切换
+  'chat.longMsg.expand': ['展开全文（还有 {chars}）', 'Show full message ({chars} more)'],
+  'chat.longMsg.collapse': ['收起长消息（共 {total} 字）', 'Collapse long message ({total} chars)'],
+  'chat.longMsg.approxK': ['约 {k}k 字', '~{k}k chars'],
+  'chat.longMsg.exactChars': ['{n} 字', '{n} chars'],
 } satisfies Record<string, readonly [string, string]>;
 registerTranslations(chatTranslations);

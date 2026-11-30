@@ -2,8 +2,9 @@
 import { strict as assert } from 'node:assert';
 import {
   buildProjectCreateBody, validateProjectCreateSelection, canUseSnapshotForNewSession,
-  classifyProjectCreate, projectCreateLabel,
+  classifyProjectCreate, projectCreateErrorText, projectCreateLabel,
 } from './session-project-create';
+import { renderReason, SESSION_OCCUPIED_ENTRY, VERSION_UNSUPPORTED_ENTRY } from './opencode-v2-model-list';
 
 let n = 0;
 const ck = (name: string, cond: boolean) => { n += 1; assert.ok(cond, name); console.log(`PASS: ${name}`); };
@@ -42,6 +43,13 @@ const unknownLabel = projectCreateLabel(classifyProjectCreate('unknown_rotation_
 ck('unknown label names the next step (check the node list)', /节点列表/.test(unknownLabel) && /确认/.test(unknownLabel));
 ck('unknown label still forbids automatic replay', /禁止自动重放/.test(unknownLabel));
 ck('progress label keeps status', /create_pending/.test(projectCreateLabel(classifyProjectCreate('create_pending', 'not_started'))));
+ck('projectCreateErrorText maps session_occupied and session_in_use to unified readable copy',
+  projectCreateErrorText('session_occupied') === renderReason(SESSION_OCCUPIED_ENTRY)
+  && projectCreateErrorText('session_in_use') === renderReason(SESSION_OCCUPIED_ENTRY));
+ck('projectCreateErrorText maps version-unsupported errors to unified readable copy',
+  projectCreateErrorText('opencode_cli_version_unsupported') === renderReason(VERSION_UNSUPPORTED_ENTRY));
+ck('projectCreateErrorText preserves unavailable gate tail for other errors',
+  projectCreateErrorText('project_create_unavailable', true).includes('该通道未开放（不会退回普通创建）'));
 
 console.log(`${n}/${n} passed`);
 process.exit(0);

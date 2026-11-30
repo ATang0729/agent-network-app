@@ -12,6 +12,7 @@
 // · registration_confirmed 只表示**注册回执**，不是原生接受/存活；
 // · 只有 managed source → independent fork 这一条，不做普通 create 复用。
 // 纯逻辑，不 import react-native。
+import { isSessionOccupiedError, renderReason, SESSION_OCCUPIED_ENTRY } from './opencode-v2-model-list';
 
 export const SOURCE_FORK_MODE = 'fork_independent' as const;
 
@@ -133,11 +134,12 @@ export function canStartFork(input: {
  * 409 会带 `reason`；旧 Hub 不带，就退回一句能让人行动的说明，而不是裸的「conflict」。
  */
 export const SOURCE_FORK_REFUSAL_REASONS = [
-  'daemon_offline', 'daemon_not_capable', 'hub_busy', 'evidence_unavailable', 'intent_reused',
+  'daemon_offline', 'daemon_not_capable', 'hub_busy', 'evidence_unavailable', 'intent_reused', 'session_occupied',
 ] as const;
 export type SourceForkRefusalReason = (typeof SOURCE_FORK_REFUSAL_REASONS)[number];
 
 export function describeSourceForkRefusal(status: number, reason?: string | null): string {
+  if (reason && isSessionOccupiedError(reason)) return renderReason(SESSION_OCCUPIED_ENTRY);
   switch (reason) {
     case 'daemon_offline': return '管理这个节点的 daemon 离线。fork 需要它在线：请先在那台机器上启动 daemon，再重试。';
     case 'daemon_not_capable': return '管理这个节点的 daemon 版本不支持独立 fork，请升级 daemon 后重试。';

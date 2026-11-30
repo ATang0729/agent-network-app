@@ -15,15 +15,20 @@
 import { readFileSync } from 'node:fs';
 import {
   CATALOG_REASONS,
+  SESSION_OCCUPIED_ENTRY,
   SOURCE_DIRECTORY_REASONS,
   VERSION_UNSUPPORTED_ENTRY,
   catalogErrorText,
+  isSessionOccupiedError,
   isVersionUnsupportedError,
   reasonText,
   renderReason,
   sourceReadErrorText,
 } from './opencode-v2-model-list';
+import { setLanguagePreference } from './i18n';
 import { directoryErrorText } from './session-source-directory';
+import { projectCreateErrorText } from './session-project-create';
+import { describeSourceForkRefusal } from './session-source-fork';
 
 let p = 0, t = 0;
 const ck = (name: string, ok: boolean) => { t++; if (ok) p++; console.log(`${ok ? '✓' : '✗'} ${name}`); };
@@ -119,12 +124,65 @@ ck('细节不随文案泄出',
 
 
 
+// 5e) #4821 ⑤：session 占用在 source 域（目录 / 接入 / Fork 向导）共用同一套统一句式 + 中英文 i18n，不串进 catalog，不含「隔离」
+{
+  const occupiedCases = [
+    'session_occupied',
+    'session_in_use',
+    'session_busy',
+    'session_already_attached',
+    'session_already_bound',
+    'session_occupied: held by /Users/alice/secret at 10.0.0.9',
+    'OpenCode session already occupied',
+    '该会话已被占用',
+  ];
+  setLanguagePreference('zh');
+  const expectedZh = `${SESSION_OCCUPIED_ENTRY.why}。${SESSION_OCCUPIED_ENTRY.next}；${SESSION_OCCUPIED_ENTRY.keepsState}。`;
+  ck('session 占用中文译文与统一句式逐字一致', renderReason(SESSION_OCCUPIED_ENTRY) === expectedZh);
+  ck('session 占用中文文案说清原因 + 下一步 + 不影响当前节点，且不含「隔离」',
+    expectedZh.includes('占用') && expectedZh.includes('新建空会话') && expectedZh.includes('不受影响') && !/隔离/.test(expectedZh));
+  for (const c of occupiedCases) {
+    ck(`判为 session 占用：${c}`, isSessionOccupiedError(c));
+    const dir = sourceReadErrorText(c);
+    ck(`source 域（目录 / 接入 / Fork）同文且不泄路径：${c}`,
+      dir === expectedZh
+      && directoryErrorText('failed', c) === expectedZh
+      && projectCreateErrorText(c) === expectedZh
+      && describeSourceForkRefusal(409, c) === expectedZh
+      && !dir.includes('/Users/alice/secret')
+      && !dir.includes('10.0.0.9'));
+  }
+  // 跨域不串味：session_occupied 仅属于 source 域，不得污染 catalog 域
+  const catOccupied = catalogErrorText('session_occupied');
+  ck('session_occupied 不串进 catalog 域', catOccupied !== expectedZh && catOccupied.includes('模型清单') && catOccupied.includes('session_occupied'));
+
+  // 负向：缺少 session/会话 或缺少占用词不得误判
+  for (const neg of ['session_not_found', 'session_expired', 'port_occupied', 'source_directory_busy_v2', 'hub_busy', 'unavailable', '']) {
+    ck(`不误判为 session 占用：${neg || '(empty)'}`, isSessionOccupiedError(neg) === false);
+  }
+
+  // 英文 i18n 同样说清原因 + 下一步 + 不影响当前节点，且不含 isolation 误导词
+  setLanguagePreference('en');
+  const expectedEn = renderReason(SESSION_OCCUPIED_ENTRY);
+  ck('session 占用英文译文完整可读且不含 isolation',
+    expectedEn !== expectedZh
+    && /occupied/i.test(expectedEn)
+    && /Fork/i.test(expectedEn)
+    && /unaffected/i.test(expectedEn)
+    && !/isolat/i.test(expectedEn)
+    && sourceReadErrorText('session_occupied') === expectedEn
+    && projectCreateErrorText('session_occupied') === expectedEn
+    && describeSourceForkRefusal(409, 'session_occupied') === expectedEn);
+  setLanguagePreference('system');
+}
+
 // 6) 源码级接线
 const paletteSrc = readFileSync(new URL('./NodeSourcePalette.tsx', import.meta.url), 'utf8');
 const composerSrc = readFileSync(new URL('./ComposerModelPalette.tsx', import.meta.url), 'utf8');
 ck('向导 import 了组装函数 directoryErrorText（来自 session-source-directory）',
   /import\s*\{[^}]*directoryErrorText\s+as\s+directoryErrorTextOf[^}]*\}\s*from\s*'\.\/session-source-directory'/.test(paletteSrc));
 ck('向导对 directory 错误做了映射', /directoryErrorText\s*=\s*useMemo\([\s\S]{0,300}directoryErrorTextOf\(directory\.kind,\s*directory\.error\)/.test(paletteSrc));
+ck('向导对 project-create / attach 错误做了映射', paletteSrc.includes('projectCreateErrorText(result.error, !!result.unavailable)') && paletteSrc.includes('projectCreateErrorText(polled.error)'));
 ck('向导渲染用映射后的文案',
   /<PaletteError text=\{directoryErrorText[^}]*\}\s+testID="source-directory-unavailable"/.test(paletteSrc));
 ck('选择器仍走 catalogErrorText（两个域不互换）',

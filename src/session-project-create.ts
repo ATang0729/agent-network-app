@@ -10,6 +10,7 @@
 // · session_creation:"unknown" 包含「成功体丢失」——不能当成「没创建」；
 // · registration_confirmed 只是注册回执，不得写成 online/healthy/TUI ready。
 // 纯逻辑，不 import react-native。
+import { isSessionOccupiedError, isVersionUnsupportedError, sourceReadErrorText } from './opencode-v2-model-list';
 
 export const PROJECT_CREATE_BASE = '/api/node-session-control/source/project-create';
 
@@ -102,4 +103,11 @@ export function projectCreateLabel(outcome: ProjectCreateOutcome): string {
     + '下一步：到节点列表确认有没有这个节点——有就直接用；确认没有，可以重新发起一次新请求（系统不会自动重放旧请求）。';
   if (outcome.kind === 'failed') return `失败：${outcome.error}`;
   return `进行中：${outcome.status}`;
+}
+
+/** #4821 ⑤ —— 新建空会话 / 接入已有会话失败文案：session 占用与版本不兼容走 source 域统一句式。 */
+export function projectCreateErrorText(error: string | undefined, unavailable = false): string {
+  const raw = (error ?? '').trim();
+  if (isSessionOccupiedError(raw) || isVersionUnsupportedError(raw)) return sourceReadErrorText(raw);
+  return `${raw}${unavailable ? ' · 该通道未开放（不会退回普通创建）' : ''}`;
 }

@@ -59,6 +59,11 @@ export const nodeSourcePaletteTranslations = {
   'sourcePalette.cap.fork': ['这台服务器没有开启 fork 能力（传输或投递缺一项）', 'This server has not enabled forking (transport or delivery is missing)'],
   'sourcePalette.cap.notDaemon': ['这不是守护节点，没有可用的节点来源能力', 'This is not a daemon node, so it has no node-source capabilities'],
   'sourcePalette.cap.hubUnsupported': ['当前 Hub 版本不提供该能力（升级 Hub 后可读）', 'This Hub version does not provide that capability (upgrade the Hub to read it)'],
+  // #4821 ⑤（沿用 #1453 方案 A 统一句式：原因 + 下一步动作 + 不影响当前节点；严禁使用「隔离」表述）
+  'sourcePalette.err.sessionOccupied': [
+    '这个 OpenCode 会话已被另一个节点或运行中的会话占用。改选其它会话、在该项目下新建空会话，或改用独立 Fork 后再试；当前节点与原有会话不受影响。',
+    'This OpenCode session is already occupied by another node or active session. Pick another session, create a new empty session in this project, or use independent Fork and try again; the current node and existing session are unaffected.',
+  ],
 } as const;
 
 registerTranslations(nodeSourcePaletteTranslations);

@@ -36,6 +36,7 @@ export default function ChatSecretCard({ cfg, alias, request, alreadySaved, onSa
   const [error, setError] = useState<string | undefined>();
   const [applyState, setApplyState] = useState<ChatSecretApplyState>('idle');
   const [vaultKeys, setVaultKeys] = useState<string[]>([]);
+  const [vaultDescriptions, setVaultDescriptions] = useState<Record<string, string>>({});
   const [saveToVault, setSaveToVault] = useState(false);
   const [vaultNote, setVaultNote] = useState<string | null>(null);
   const live = useRef<AbortController | null>(null);
@@ -50,9 +51,14 @@ export default function ChatSecretCard({ cfg, alias, request, alreadySaved, onSa
   useEffect(() => {
     if (initialSaved || !cfg.networkId) return;
     let cancelled = false;
-    void fetchHubSecrets(cfg).then(res => {
+    void fetchHubSecrets(cfg, { includeGrants: true }).then(res => {
       if (cancelled || !res.ok) return;
       setVaultKeys(res.keys.map(k => k.key));
+      const descs: Record<string, string> = {};
+      for (const k of res.keys) {
+        if (typeof k.description === 'string' && k.description.trim()) descs[k.key] = k.description.trim();
+      }
+      setVaultDescriptions(descs);
     }).catch(() => {});
     return () => { cancelled = true; };
   }, [cfg.serverUrl, cfg.token, cfg.networkId, initialSaved]);
@@ -208,6 +214,7 @@ export default function ChatSecretCard({ cfg, alias, request, alreadySaved, onSa
       vaultOptions={cfg.networkId ? {
         exactKey: vaultMatch.exact,
         suggestedKeys: vaultMatch.suggested,
+        vaultDescriptions,
         onAuthorizeFromVault: vk => { void commitSecret({ kind: 'vault', vaultKey: vk }); },
         saveToVaultChecked: saveToVault,
         onToggleSaveToVault: () => setSaveToVault(v => !v),

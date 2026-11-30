@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { deleteHubSecretApi, updateSecretDeliveryModeApi, type HubConfig } from './api';
-import { deleteHubToken } from './hub-token-management-api';
-import { hubTokenInput, parseHubTokenNames, summarizeAffectedGrantTargets } from './hub-token-management';
+import { deleteHubSecretApi, updateSecretDeliveryModeApi, updateSecretMetaApi, type HubConfig } from './api';
+import { deleteHubToken, readHubTokenDescriptions, saveHubTokenDescription } from './hub-token-management-api';
+import { descriptionLooksLikeSecret, hubTokenInput, normalizeHubTokenDescription, parseHubTokenNames, summarizeAffectedGrantTargets } from './hub-token-management';
 let passed = 0;
 const test = async (name: string, run: () => void | Promise<void>) => { await run(); passed++; console.log(`PASS ${name}`); };
 await test('write names match Hub schema without changing secret bytes', () => {
@@ -107,4 +107,92 @@ await test('#5867 (b): delete confirmation lists active + uncleaned revoked auth
   assert(secretsPane.includes('hub-secrets-hidden-unsupported') && secretsPane.includes('countUnsupportedVaultNodes'));
   assert(!secretsPane.includes('claude-code-cli'));
 });
-console.log(`${passed}/5 Hub token core groups passed`);
+await test('secret description normalization, client leak guard, and PATCH /api/secrets/:key/meta API', async () => {
+  assert.equal(normalizeHubTokenDescription('  阿里云百炼\n主账号  '), '阿里云百炼 主账号');
+  assert.equal(normalizeHubTokenDescription('\uFEFF正常\u202E反转\u2066隔离\u2069\u0000\u001B\u007F说明'), '正常反转隔离说明');
+  assert.equal(normalizeHubTokenDescription('   '), null);
+  assert.equal(descriptionLooksLikeSecret('sk-proj-1234567890abcdef'), true);
+  assert.equal(descriptionLooksLikeSecret('ghp_1234567890abcdefghij'), true);
+  assert.equal(descriptionLooksLikeSecret('-----BEGIN PRIVATE KEY-----'), true);
+  assert.equal(descriptionLooksLikeSecret('阿里云百炼主账号 https://bailian.console.aliyun.com/console 2027到期'), false);
+
+  const cfg: HubConfig = { serverUrl: 'https://hub.example.invalid', token: 'utok_x', networkId: 'net_1' } as HubConfig;
+  const origFetch = globalThis.fetch;
+  try {
+    // 1) updateSecretMetaApi success + clear
+    let lastBody: any = null;
+    (globalThis as any).fetch = async (_url: string, init: any) => {
+      lastBody = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(JSON.stringify({ ok: true, key: 'HUB_ALI_BAILIAN', description: lastBody.description, updated_at: 1700000000000 }), { status: 200 });
+    };
+    const ok = await saveHubTokenDescription(cfg, 'HUB_ALI_BAILIAN', '  百炼主账号\n语音  ', new AbortController().signal);
+    assert.equal(ok.ok, true);
+    if (ok.ok) assert.equal(ok.description, '百炼主账号 语音');
+    assert.deepEqual(lastBody, { description: '百炼主账号 语音' });
+
+    // 2) 400 leak guard mapped to Chinese
+    (globalThis as any).fetch = async () => new Response(JSON.stringify({ ok: false, error: 'description_looks_like_secret' }), { status: 400 });
+    const blocked = await updateSecretMetaApi(cfg, 'HUB_ALI_BAILIAN', 'sk-test-1234567890abcdef');
+    assert.equal(blocked.ok, false);
+    if (!blocked.ok) {
+      assert.equal(blocked.code, 'invalid');
+      assert(blocked.error.includes('不要把密钥值写在这里'));
+    }
+
+    // 2b) 400 cross-key description_contains_secret mapped to Chinese
+    (globalThis as any).fetch = async () => new Response(JSON.stringify({ ok: false, error: 'description_contains_secret' }), { status: 400 });
+    const crossBlocked = await updateSecretMetaApi(cfg, 'HUB_ALI_BAILIAN', '备注包含别家密钥');
+    assert.equal(crossBlocked.ok, false);
+    if (!crossBlocked.ok) {
+      assert.equal(crossBlocked.code, 'invalid');
+      assert(crossBlocked.error.includes('任何密钥的值'));
+    }
+
+    // 3) 403 secret_owner_only mapped to Chinese
+    (globalThis as any).fetch = async () => new Response(JSON.stringify({ ok: false, error: 'secret_owner_only' }), { status: 403 });
+    const denied = await updateSecretMetaApi(cfg, 'HUB_ALI_BAILIAN', '仅 Owner');
+    assert.equal(denied.ok, false);
+    if (!denied.ok) {
+      assert.equal(denied.code, 'forbidden');
+      assert(denied.error.includes('Owner'));
+    }
+
+    // 4) readHubTokenDescriptions parses description map from GET /api/secrets?include_grants=1
+    (globalThis as any).fetch = async () => new Response(JSON.stringify({
+      ok: true,
+      keys: [
+        { key: 'HUB_ALI_BAILIAN', updated_at: 1, description: '阿里云百炼主账号' },
+        { key: 'HUB_EMPTY', updated_at: 1, description: null },
+      ],
+    }), { status: 200 });
+    const descs = await readHubTokenDescriptions(cfg);
+    assert.deepEqual(descs, { HUB_ALI_BAILIAN: '阿里云百炼主账号' });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  const read = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8');
+  assert(read('./HubTokenManagementScreen.tsx').includes('hub-token-edit-desc-${name}'));
+  assert(read('./HubTokenManagementScreen.tsx').includes("metaRes.code === 'unsupported'"));
+  assert(read('./HubSecretsPane.tsx').includes('hub-secret-desc-${row.key}'));
+  const i18n = read('./i18n-hub-token-management.ts');
+  assert(i18n.includes('不要把密钥值写在这里'));
+  assert(i18n.includes('密钥值已保存成功，只是当前 Hub 暂不支持用途描述，所以描述没有存上'));
+
+  const origFetch2 = globalThis.fetch;
+  try {
+    const cfg2: HubConfig = { serverUrl: 'https://hub.example.invalid', token: 'utok_x', networkId: 'net_1' } as HubConfig;
+    (globalThis as any).fetch = async () => new Response(JSON.stringify({ ok: false, error: 'vault_master_key_missing' }), { status: 503 });
+    const unavailable = await updateSecretMetaApi(cfg2, 'K1', '备注');
+    assert.equal(unavailable.ok, false);
+    if (!unavailable.ok) assert.equal(unavailable.code, 'unavailable');
+
+    (globalThis as any).fetch = async () => new Response('Not Found', { status: 404 });
+    const oldHub = await updateSecretMetaApi(cfg2, 'K1', '备注');
+    assert.equal(oldHub.ok, false);
+    if (!oldHub.ok) assert.equal(oldHub.code, 'unsupported');
+  } finally {
+    globalThis.fetch = origFetch2;
+  }
+});
+console.log(`${passed}/6 Hub token core groups passed`);

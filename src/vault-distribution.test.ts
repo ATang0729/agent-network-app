@@ -279,6 +279,7 @@ const cfg: HubConfig = { serverUrl: 'https://hub.example.invalid', token: 'utok_
     && auditActionLabel('secret_policy_update') === '更新存储策略'
     && auditActionLabel('vault_upsert') === '录入/轮换密钥'
     && auditActionLabel('vault_delete') === '删除保险库密钥'
+    && auditActionLabel('secret_meta_update') === '更新密钥描述'
     && deliveryModeLabel('memory_only').includes('绝不落盘')
     && deliveryModeLabel('disk_0600').includes('0600'));
 }

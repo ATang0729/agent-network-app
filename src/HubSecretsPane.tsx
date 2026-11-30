@@ -134,7 +134,8 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
   const [grantsSupported, setGrantsSupported] = useState<boolean>(true);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [updatingPolicyKey, setUpdatingPolicyKey] = useState<string | null>(null);
-  const [isOwner, setIsOwner] = useState(true);
+  const [ownerState, setOwnerState] = useState<'unknown' | 'owner' | 'not_owner'>('unknown');
+  const isOwner = ownerState === 'owner';
   const [auditOpen, setAuditOpen] = useState(false);
   const [auditLogs, setAuditLogs] = useState<SecretAuditEntry[] | null>(null);
   const distCtrl = useRef<AbortController | null>(null);
@@ -152,11 +153,12 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
 
   useEffect(() => {
     let active = true;
+    setOwnerState('unknown');
     void fetchAuthMe(cfg).then(me => {
       if (!active) return;
       const netId = cfg.networkId || (typeof me.current_network === 'string' ? me.current_network : me.current_network?.network_id);
       const row = currentNetworkRow(me, netId);
-      if (row?.member_role) setIsOwner(row.member_role === 'owner');
+      if (row?.member_role) setOwnerState(row.member_role === 'owner' ? 'owner' : 'not_owner');
     }).catch(() => {});
     return () => { active = false; };
   }, [cfg.serverUrl, cfg.token, cfg.networkId]);

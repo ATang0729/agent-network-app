@@ -2600,7 +2600,7 @@ export interface SecretGrantRecord {
   target_alias: string | null;
   target_env_name: string;
   delivery_mode?: SecretDeliveryMode;
-  status: 'active' | 'revoked' | 'expired';
+  status: 'active' | 'revoked' | 'expired' | 'superseded';
   vault_version: number;
   vault_fingerprint: string | null;
   synced_version: number;

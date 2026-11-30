@@ -20,9 +20,11 @@ export default function HubTokenManagementScreen({ cfg }: { cfg: HubConfig }) {
 function HubTokenPage({ cfg }: { cfg: HubConfig }) {
   const { t } = useTranslation(); const wide = useWindowDimensions().width >= 1000;
   const [names, setNames] = useState<string[] | null>(null);
-  const [isOwner, setIsOwner] = useState(true);
+  const [ownerState, setOwnerState] = useState<'unknown' | 'owner' | 'not_owner'>('unknown');
+  const isOwner = ownerState === 'owner';
   const [key, setKey] = useState(''); const [value, setValue] = useState('');
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [showDeleteMore, setShowDeleteMore] = useState(false);
   const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false);
   const [note, setNote] = useState(''); const [noteText, setNoteText] = useState('');
   const current = useRef<AbortController | null>(null); const locked = useRef(false); const live = useRef(true);
@@ -40,11 +42,12 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
   useEffect(() => { live.current = true; void refresh(); return () => { live.current = false; current.current?.abort(); }; }, []);
   useEffect(() => {
     let active = true;
+    setOwnerState('unknown');
     void fetchAuthMe(cfg).then(me => {
       if (!active) return;
       const netId = cfg.networkId || (typeof me.current_network === 'string' ? me.current_network : me.current_network?.network_id);
       const row = currentNetworkRow(me, netId);
-      if (row?.member_role) setIsOwner(row.member_role === 'owner');
+      if (row?.member_role) setOwnerState(row.member_role === 'owner' ? 'owner' : 'not_owner');
     }).catch(() => {});
     return () => { active = false; };
   }, [cfg.serverUrl, cfg.token, cfg.networkId]);
@@ -97,7 +100,7 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
       {button('hubToken.refresh', () => void refresh(), busy, false, 'hub-token-refresh')}
     </View>
     <Text style={{ color: colors.textSecondary }}>{t('hubToken.boundary')}</Text>
-    {!isOwner && <Text testID="hub-token-owner-only-notice" style={{ color: colors.textSecondary }}>{t('hubToken.ownerOnlyNotice')}</Text>}
+    {ownerState === 'not_owner' && <Text testID="hub-token-owner-only-notice" style={{ color: colors.textSecondary }}>{t('hubToken.ownerOnlyNotice')}</Text>}
     {!secure && <Text style={{ color: colors.failed }}>{t('providerManagement.insecure')}</Text>}
     {providerHttpWarning(cfg.serverUrl) && <Text testID="hub-token-http-advisory" style={{ color: colors.textSecondary }}>{t('providerManagement.httpWarning')}</Text>}
     {!!statusDisplay && <Text testID="hub-token-status" accessibilityLiveRegion="polite" style={{ color: colors.textSecondary }}>{statusDisplay}</Text>}
@@ -120,7 +123,7 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
                 accessibilityRole="button"
                 accessibilityState={{ disabled: busy || !secure }}
                 disabled={busy || !secure}
-                onPress={() => setConfirmDelete(cur => cur === name ? null : name)}
+                onPress={() => { setShowDeleteMore(false); setConfirmDelete(cur => cur === name ? null : name); }}
                 style={[buttonStyle('secondary'), (busy || !secure) && { opacity: .45 }]}
               >
                 <Text style={[buttonTextStyle('secondary'), { color: colors.failed }]}>{t('hubToken.delete')}</Text>
@@ -130,6 +133,14 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
           {isOwner && confirmDelete === name ? (
             <View testID={`hub-token-delete-confirm-box-${name}`} style={{ gap: spacing.xs, paddingTop: spacing.xs, borderTopWidth: 1, borderTopColor: colors.border }}>
               <Text style={{ color: colors.failed, fontSize: 12 }}>{t('hubToken.deletePrompt', { name })}</Text>
+              <Pressable testID={`hub-token-delete-more-${name}`} onPress={() => setShowDeleteMore(v => !v)}>
+                <Text style={{ color: colors.accent, fontSize: 12 }}>{t(showDeleteMore ? 'hubToken.hideMore' : 'hubToken.learnMore')}</Text>
+              </Pressable>
+              {showDeleteMore ? (
+                <Text testID={`hub-token-delete-more-detail-${name}`} style={{ color: colors.textSecondary, fontSize: 12 }}>
+                  {t('hubToken.deleteMoreDetail')}
+                </Text>
+              ) : null}
               <View style={{ flexDirection: 'row', gap: spacing.sm }}>
                 <Pressable
                   testID={`hub-token-delete-confirm-${name}`}
@@ -140,7 +151,7 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
                 >
                   <Text style={buttonTextStyle('primary')}>{t('hubToken.deleteConfirm')}</Text>
                 </Pressable>
-                {button('hubToken.deleteCancel', () => setConfirmDelete(null), busy, false, `hub-token-delete-cancel-${name}`)}
+                {button('hubToken.deleteCancel', () => { setShowDeleteMore(false); setConfirmDelete(null); }, busy, false, `hub-token-delete-cancel-${name}`)}
               </View>
             </View>
           ) : null}

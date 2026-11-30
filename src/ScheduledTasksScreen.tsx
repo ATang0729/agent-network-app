@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Ionicons } from './icons';
-import { ActivityIndicator, Alert, BackHandler, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
+import { ActivityIndicator, Alert, BackHandler, FlatList, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { Text, TextInput } from './ui-text';
 import {
   cancelScheduledTask,
@@ -407,12 +407,17 @@ export default function ScheduledTasksScreen({ cfg, onOpenChat, open }: {
       </ScrollView>
       <View style={styles.masterDetail}>
         <View style={wide ? [styles.masterList, { width: masterListWidth(measuredWidth ?? windowWidth) }] : styles.flex}>
-        <ScrollView
+        <FlatList
+          data={visible}
+          keyExtractor={row => row.schedule_id}
           style={styles.flex}
           contentContainerStyle={styles.listContent}
+          initialNumToRender={12}
+          maxToRenderPerBatch={10}
+          windowSize={Platform.OS === 'android' ? 5 : 9}
+          updateCellsBatchingPeriod={50}
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => load(true)} tintColor={colors.accent} />}
-        >
-          {visible.length === 0 ? (() => {
+          ListEmptyComponent={() => {
             const empty = emptyStateFor(filter, hubNarrowed ? hubScoped.length : items.length, hubNarrowed);
             return (
               <View style={styles.empty} testID="schedule-empty">
@@ -421,9 +426,9 @@ export default function ScheduledTasksScreen({ cfg, onOpenChat, open }: {
                 {empty.showCreate ? <Pressable style={[styles.primarySmall, { marginTop: spacing.lg }]} onPress={openCreate}><Text style={styles.primaryText}>新建定时任务</Text></Pressable> : null}
               </View>
             );
-          })() : visible.map(row => (
+          }}
+          renderItem={({ item: row }) => (
             <ScheduleRow
-              key={row.schedule_id}
               row={row}
               now={now}
               busy={busy}
@@ -431,8 +436,8 @@ export default function ScheduledTasksScreen({ cfg, onOpenChat, open }: {
               onOpen={() => setSelectedId(row.schedule_id)}
               onToggle={() => void act(row, 'toggle')}
             />
-          ))}
-        </ScrollView>
+          )}
+        />
         </View>
         {wide ? (
           <View style={styles.detailPane} testID="schedule-detail-pane">

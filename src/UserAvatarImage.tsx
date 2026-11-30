@@ -24,7 +24,7 @@ async function loadAvatar(url: string, token: string): Promise<AvatarResource> {
 }
 
 /** Reauthorize on every mount. Temporary pixels are released on unmount, never reused as an ACL cache. */
-const UserAvatarImage = memo(function UserAvatarImage({ value, hubUrl, token, fadeDuration, ...props }: Omit<ImageProps, 'source'> & {
+const UserAvatarImage = memo(function UserAvatarImage({ value, hubUrl, token, fadeDuration, resizeMethod, ...props }: Omit<ImageProps, 'source'> & {
   value: string; hubUrl: string; token?: string;
 }) {
   const avatar = userAvatarPath(value);
@@ -45,10 +45,11 @@ const UserAvatarImage = memo(function UserAvatarImage({ value, hubUrl, token, fa
   const localSource = useMemo(() => (localUri ? { uri: localUri } : null), [localUri]);
   const externalSource = useMemo(() => ({ uri: value }), [value]);
   const resolvedFade = fadeDuration ?? (Platform.OS === 'android' ? 0 : undefined);
-  if (avatar) return localSource ? <Image {...props} fadeDuration={resolvedFade} source={localSource} /> : null;
+  const resolvedResizeMethod = resizeMethod ?? (Platform.OS === 'android' ? 'resize' : undefined);
+  if (avatar) return localSource ? <Image {...props} fadeDuration={resolvedFade} resizeMethod={resolvedResizeMethod} source={localSource} /> : null;
   // Protected/legacy API routes must not fall through to unauthenticated external image loading.
   if (value.startsWith('/') || /\/api\/(?:files\/|users\/[^/?#]*\/avatar)/i.test(value) || !validateCustomAvatarUrl(value).ok) return null;
-  return <Image {...props} fadeDuration={resolvedFade} source={externalSource} />;
+  return <Image {...props} fadeDuration={resolvedFade} resizeMethod={resolvedResizeMethod} source={externalSource} />;
 });
 
 export default UserAvatarImage;

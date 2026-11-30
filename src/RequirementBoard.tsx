@@ -22,7 +22,7 @@ import { taskText } from './i18n-tasks';
 //   · 换状态:桌面拖动(落点指示线)/ 右键菜单 / Shift+←→;手机长按菜单或详情里的状态,没有拖动
 // 数据仍是 Hub 的 requirements(GET / POST / PATCH),负责人只存稳定身份 {kind,id}(#484),assignee 永远空。
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ActivityIndicator, Modal, Platform, Pressable, ScrollView, View, useWindowDimensions, type GestureResponderEvent } from 'react-native';
+import { ActivityIndicator, FlatList, Modal, Platform, Pressable, ScrollView, View, useWindowDimensions, type GestureResponderEvent } from 'react-native';
 import { Text, TextInput } from './ui-text';
 import { Ionicons } from './icons';
 import AliasAvatar from './AliasAvatar';
@@ -1193,20 +1193,40 @@ function ScopedRequirementBoard({ cfg, desktop, dispatch, onOpenVoiceSettings, s
               </Pressable>
             ) : null}
           </View>
-          <ScrollView style={s.columnBody} contentContainerStyle={s.columnBodyContent}>
-            {col.items.length === 0 && at < 0 ? (
-              <View style={s.columnEmpty} testID={`req-empty-${col.column}`}>
-                <Text style={s.columnEmptyText}>{pointer ? tr('tasks.copy.45') : filterActive(filter) ? tr('tasks.copy.46') : tr('tasks.copy.8')}</Text>
-              </View>
-            ) : null}
-            {col.items.map((item, i) => (
-              <View key={item.id}>
-                {i === at ? <View style={[s.dropLine, { marginBottom: spacing.sm }]} testID="req-drop-indicator" /> : null}
-                {card(item)}
-              </View>
-            ))}
-            {at >= 0 && at >= col.items.length ? <View style={s.dropLine} testID="req-drop-indicator" /> : null}
-          </ScrollView>
+          {Platform.OS === 'android' ? (
+            <FlatList
+              data={col.items}
+              keyExtractor={item => item.id}
+              style={s.columnBody}
+              contentContainerStyle={s.columnBodyContent}
+              nestedScrollEnabled
+              initialNumToRender={10}
+              maxToRenderPerBatch={8}
+              windowSize={5}
+              updateCellsBatchingPeriod={50}
+              ListEmptyComponent={at < 0 ? (
+                <View style={s.columnEmpty} testID={`req-empty-${col.column}`}>
+                  <Text style={s.columnEmptyText}>{filterActive(filter) ? tr('tasks.copy.46') : tr('tasks.copy.8')}</Text>
+                </View>
+              ) : null}
+              renderItem={({ item }) => <View>{card(item)}</View>}
+            />
+          ) : (
+            <ScrollView style={s.columnBody} contentContainerStyle={s.columnBodyContent}>
+              {col.items.length === 0 && at < 0 ? (
+                <View style={s.columnEmpty} testID={`req-empty-${col.column}`}>
+                  <Text style={s.columnEmptyText}>{pointer ? tr('tasks.copy.45') : filterActive(filter) ? tr('tasks.copy.46') : tr('tasks.copy.8')}</Text>
+                </View>
+              ) : null}
+              {col.items.map((item, i) => (
+                <View key={item.id}>
+                  {i === at ? <View style={[s.dropLine, { marginBottom: spacing.sm }]} testID="req-drop-indicator" /> : null}
+                  {card(item)}
+                </View>
+              ))}
+              {at >= 0 && at >= col.items.length ? <View style={s.dropLine} testID="req-drop-indicator" /> : null}
+            </ScrollView>
+          )}
           {col.column === 'abandoned' ? null : quick ? (
             <TextInput
               autoFocus

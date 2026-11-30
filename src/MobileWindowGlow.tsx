@@ -5,7 +5,7 @@
 //
 // 只铺在「整窗最外层」，和 WindowGlowRoot 的位置一致：拖动带/标题栏/内容共享同一层光。
 import { useEffect, useState, type ReactNode } from 'react';
-import { Image, StyleSheet, View, useWindowDimensions } from 'react-native';
+import { Image, Platform, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { Asset } from 'expo-asset';
 import { colors, onThemeChange, themeMode } from './theme';
 import { mobileGlowLayout, type GlowMode } from './mobile-glow';
@@ -34,7 +34,13 @@ export default function MobileWindowGlow({ children }: { children: ReactNode }) 
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg }} testID="mobile-window-glow">
       <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-        <Image source={{ uri: image }} resizeMode="stretch" style={[styles.layer, layout]} testID="mobile-glow-layer" />
+        <Image
+          source={{ uri: image }}
+          resizeMode="stretch"
+          resizeMethod={Platform.OS === 'android' ? 'resize' : undefined}
+          style={[styles.layer, layout]}
+          testID="mobile-glow-layer"
+        />
       </View>
       <View style={{ flex: 1 }}>{children}</View>
     </View>

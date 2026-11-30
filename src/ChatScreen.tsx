@@ -390,6 +390,15 @@ export const clearChatConversationCache = (profileId?: string, serverUrl = ''): 
   }
 };
 
+/** Trim non-active cached chat histories + expired mention snapshots on mobile background (#5421). */
+export const trimChatConversationCache = (keepConversations = 6): void => {
+  conversations.trim(keepConversations);
+  const now = Date.now();
+  for (const [k, v] of mentionAgentsCache.entries()) {
+    if (now - v.at >= MENTION_CACHE_TTL_MS) mentionAgentsCache.delete(k);
+  }
+};
+
 export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, desktop = false, onOpenNodeSettings, pinned = false, onTogglePin, muted = false, onToggleMute, hideBack = false, listPaneCollapsed = false, onToggleListPane, estimatedPaneWidth, onOpenVoiceSettings, focusTaskId, focusSilent = false, windowChrome = null, onOpenTask, onCreateNode, onOpenManagedChat, onOpenSenderChat, daemonMgmt = false }: Props) {
   useTranslation();
   // #769: everything below is agent-scoped — use THIS agent's network, not the account's current one.

@@ -3,10 +3,12 @@ import OrgWorkspace from './src/OrgWorkspace';
 import { HttpAddressHint } from './src/HttpAddressHint';
 import { useRailHidden, visibleRailTabs } from './src/rail-prefs';
 import { useTranslation } from './src/i18n-react';
-import { clearConditionalReads } from './src/conditional-get';
+import { clearConditionalReads, trimConditionalReads } from './src/conditional-get';
+import { clearSwrMemoryCaches, trimSwrMemoryCaches } from './src/swr-cache';
+import { clearWarmResumeState, recallWarmAgentPane, recallWarmScreen, rememberWarmAgentPane, rememberWarmScreen } from './src/warm-resume-state';
 import { installLanguageRuntime } from './src/i18n-runtime';
 import './src/i18n-accounts';
-import { ActivityIndicator, BackHandler, Image, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, ScrollView, StatusBar, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { ActivityIndicator, AppState, BackHandler, Image, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, ScrollView, StatusBar, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { Text, TextInput } from './src/ui-text';
 import { Ionicons } from './src/icons';
 import { BrandMark } from './src/brand-mark';
@@ -31,7 +33,7 @@ import { hydrateNodeRoles, isHostSupervisorAlias, nodeRolesVersion, subscribeNod
 import { refreshHubVoiceConfig, setActiveHubVoiceConfig } from './src/hub-voice';
 import { refreshHubStorageConfig, setActiveHubStorageConfig } from './src/hub-storage';
 import { usePoll } from './src/usePoll'; // R1 avatar 30s hydrate poll (main's App.tsx no longer imports it)
-import ChatScreen, { clearChatConversationCache } from './src/ChatScreen';
+import ChatScreen, { clearChatConversationCache, trimChatConversationCache } from './src/ChatScreen';
 import MessagesScreen from './src/MessagesScreen';
 import ServerScreen from './src/ServerScreen';
 import { maskedHubHost, maskUrlsInText } from './src/mask-hub-address';
@@ -602,16 +604,36 @@ function AppRoot() {
       return next;
     });
   };
-  // #5428:折叠屏双栏里最后一个「列表 + 会话」画面,切到别的 tab 再点回 Agent 时还原。
-  // 绑定当前账号 + Hub + 网络:换账号 / 换网络后不能还原上一个账号里的会话。
-  const lastAgentPane = useRef<AgentPaneMemory<Screen> | null>(null);
+  // #5428 + #5421:折叠屏双栏里最后一个「列表 + 会话」画面,切到别的 tab 再点回 Agent 时还原;
+  // 并在同进程热重建 AppRoot 时保留当前打开的会话与双栏记忆,按账号 + Hub + 网络严格隔离。
   const paneScope = cfg ? agentQueryScope(cfg) : '';
+  const lastAgentPane = useRef<AgentPaneMemory<Screen> | null>(null);
+  if (!lastAgentPane.current && paneScope) {
+    lastAgentPane.current = recallWarmAgentPane<Screen>(paneScope);
+  }
   lastAgentPane.current = rememberAgentPane(lastAgentPane.current, paneScope, screen);
+  if (paneScope) {
+    rememberWarmAgentPane(lastAgentPane.current);
+    rememberWarmScreen(paneScope, screen);
+  }
   const onNavPress = (key: string) => {
     const remembered = lastAgentPane.current?.scope === paneScope ? lastAgentPane.current.screen : null;
     const next = agentTabReturnScreen(key, screen.name, layout, remembered);
     if (next) setScreen(next as Screen);
   };
+  // #5421: 移动端退到后台时释放可重建的 JS 内存缓存（条件 GET 冗余正文、SWR 组织镜像、非活跃聊天缓存），
+  // 不触碰当前打开会话、搜索词与实时在线列表。
+  useEffect(() => {
+    if (Platform.OS !== 'android' && Platform.OS !== 'ios') return;
+    const appStateSub = AppState.addEventListener('change', state => {
+      if (state === 'background') {
+        trimConditionalReads(4);
+        trimSwrMemoryCaches();
+        trimChatConversationCache(6);
+      }
+    });
+    return () => appStateSub.remove();
+  }, []);
   const dedicatedChatWindow = tauriDesktop && !!initialChat;
   // Mac / Windows：设置是单独的窗口，不嵌进主窗口的三栏。
   const settingsWindow = tauriDesktop && requestedSettingsWindow();
@@ -709,6 +731,8 @@ function AppRoot() {
   const removeActiveProfile = async () => {
     clearChatConversationCache(cfg?.profileId, cfg?.serverUrl);
     clearConditionalReads();
+    clearSwrMemoryCaches();
+    clearWarmResumeState();
     if (cfg?.profileId) await removeHubProfile(cfg.profileId);
     else await clearConfig();
     const next = await loadConfig();
@@ -723,6 +747,8 @@ function AppRoot() {
 
   const finishLocalDataDeletion = async () => {
     clearConditionalReads();
+    clearSwrMemoryCaches();
+    clearWarmResumeState();
     const next = await loadConfig();
     await hydrateProfileLocalState(next);
     setCfg(next);
@@ -736,6 +762,8 @@ function AppRoot() {
     // 工作区窗口里切账号只换这个窗口,不改主窗口的「当前账号」。
     // #467:条件 GET 记着的正文按账号分开,换账号时仍整个清掉(conditional-get.ts)。
     clearConditionalReads();
+    clearSwrMemoryCaches();
+    clearWarmResumeState();
     const next = await activateHubProfile(profileId, { isDesktop: () => tauriDesktop, startLocalHub, switchHubProfile: initialWorkspaceProfile ? loadHubProfile : switchHubProfile });
     await hydrateProfileLocalState(next);
     setCfg(next);
@@ -750,6 +778,8 @@ function AppRoot() {
   const requestProfileReauth = (profile: Pick<HubProfile, 'profileId' | 'serverUrl' | 'username' | 'displayName'>) => {
     clearChatConversationCache(profile.profileId, profile.serverUrl);
     clearConditionalReads();
+    clearSwrMemoryCaches();
+    clearWarmResumeState();
     setReauthProfile(profile);
     setScreen({ name: 'login' });
   };
@@ -793,7 +823,8 @@ function AppRoot() {
       if (saved) {
         setCfg(saved);
         revalidateNetworkId(saved);
-        setScreen(initialChat ? { name: 'chat', alias: initialChat } : { name: 'agents' });
+        const resumed = initialChat ? null : recallWarmScreen<Screen>(agentQueryScope(saved));
+        setScreen(initialChat ? { name: 'chat', alias: initialChat } : (resumed ?? { name: 'agents' }));
         // Fire the status request now so its RTT overlaps the boot→AgentsScreen
         // mount; AgentsScreen's first load consumes this in-flight promise.
         prefetchStatus(saved);

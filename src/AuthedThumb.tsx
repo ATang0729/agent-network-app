@@ -19,7 +19,7 @@ import { useDownloadJob } from './use-download-job';
 import AttachmentFileCard from './AttachmentFileCard';
 import AttachmentTextPreview, { TextPreviewLink } from './AttachmentTextPreview';
 import { isTextPreviewable } from './attachment-file-model';
-import { ActivityIndicator, Image, Pressable, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Image, Platform, Pressable, StyleSheet, View } from 'react-native';
 import { Text } from './ui-text';
 import { colors, onThemeChange, spacing, radius } from './theme';
 import { useBubbleInk } from './bubble-ink';
@@ -327,7 +327,12 @@ export default function AuthedThumb({
   }
   return (
     <Pressable onPress={() => onPress(uri)} accessibilityLabel={`预览 ${name}`}>
-      <Image source={{ uri }} style={compact ? styles.compactThumb : styles.thumb} resizeMode={compact ? 'cover' : 'contain'} />
+      <Image
+        source={{ uri }}
+        style={compact ? styles.compactThumb : styles.thumb}
+        resizeMode={compact ? 'cover' : 'contain'}
+        resizeMethod={Platform.OS === 'android' ? 'resize' : undefined}
+      />
     </Pressable>
   );
 }

@@ -25,13 +25,25 @@ type ChatRow = Record<string, unknown>;
 
 const lastBoardWrite = new Map<string, string>();
 
+/** Compact FNV-1a 32-bit + length fingerprint so dedupe never pins ~1MB serialized board JSON in RAM. */
+function bodyFingerprint(body: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < body.length; i++) {
+    h ^= body.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `${body.length}:${h.toString(16)}`;
+}
+
 /** Write the board if it changed since the last write for this account (polls mostly don't change it). */
 export function rememberBoard(profileId: string | undefined, snapshot: Omit<BoardSnapshot, 'v'>): void {
-  const body = JSON.stringify({ v: 1, ...snapshot });
+  const payload = { v: 1 as const, ...snapshot };
+  const body = JSON.stringify(payload);
+  const sig = bodyFingerprint(body);
   const key = profileId ?? '';
-  if (lastBoardWrite.get(key) === body) return;
-  lastBoardWrite.set(key, body);
-  void storage().then(st => st.saveBoardCache(JSON.parse(body), profileId)).catch(() => {});
+  if (lastBoardWrite.get(key) === sig) return;
+  lastBoardWrite.set(key, sig);
+  void storage().then(st => st.saveBoardCache(payload, profileId)).catch(() => {});
 }
 
 export async function recallBoard(profileId: string | undefined, networkId: string | undefined): Promise<BoardSnapshot | null> {
@@ -88,12 +100,22 @@ export function __resetSwrCaches(): void {
 // 手机上组织页要拉全量节点表 + 通讯录,冷启动等好几秒。先画上次读到的,实时结果回来再替换。
 // 内存里也留一份:同一次运行里切 tab 回来是瞬开的。按 (账号, 网络) 分开,别的网络的部门永不出现在这里。
 type OrgSnapshot = { v: 1; networkId: string; savedAt: number; data: unknown };
+const MAX_ORG_MEMORY = 2;
 const orgMemory = new Map<string, OrgSnapshot>();
 const orgKey = (profileId: string | undefined, networkId: string) => `${profileId ?? ''}|${networkId}`;
 
+function putOrgMemory(key: string, snap: OrgSnapshot): void {
+  orgMemory.delete(key);
+  orgMemory.set(key, snap);
+  while (orgMemory.size > MAX_ORG_MEMORY) {
+    const oldest = orgMemory.keys().next().value;
+    if (oldest !== undefined) orgMemory.delete(oldest);
+  }
+}
+
 export function rememberOrg(profileId: string | undefined, networkId: string, data: unknown): void {
   const snap: OrgSnapshot = { v: 1, networkId, savedAt: Date.now(), data };
-  orgMemory.set(orgKey(profileId, networkId), snap);
+  putOrgMemory(orgKey(profileId, networkId), snap);
   void storage().then(st => st.saveOrgCache(snap, profileId)).catch(() => {});
 }
 
@@ -108,9 +130,26 @@ export async function recallOrg(profileId: string | undefined, networkId: string
   try {
     const raw = await (await storage()).loadOrgCache(profileId) as OrgSnapshot | undefined;
     if (!raw || raw.v !== 1 || raw.networkId !== networkId || !raw.data) return null;
-    orgMemory.set(orgKey(profileId, networkId), raw);
+    putOrgMemory(orgKey(profileId, networkId), raw);
     return raw.data;
   } catch {
     return null;
+  }
+}
+
+/** Release replaceable in-memory SWR copies on background memory trim (disk caches stay intact). */
+export function trimSwrMemoryCaches(): void {
+  orgMemory.clear();
+  for (const key of mirrors.keys()) {
+    if (!pendingWrites.has(key)) mirrors.delete(key);
+  }
+}
+
+/** Clear all SWR in-memory mirrors on logout / account switch / local data deletion. */
+export function clearSwrMemoryCaches(): void {
+  lastBoardWrite.clear();
+  orgMemory.clear();
+  for (const key of mirrors.keys()) {
+    if (!pendingWrites.has(key)) mirrors.delete(key);
   }
 }

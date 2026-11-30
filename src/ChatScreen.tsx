@@ -127,6 +127,7 @@ import { dispatchUnread, hubHasAgentUnread, markAgentRepliesSeen, markAgentServe
 import { latestChatMessage } from './agent-row-model';
 import { ackAgentUnread } from './agent-ack';
 import MarkdownMessage from './MarkdownMessage';
+import { CHAT_LIST_PERF, sameChatMessages } from './markdown-message-fold';
 import { ChatMetaLine, ChatTimePill } from './ChatTimeText';
 import MessageSelectOverlay, { type MessageSelectTarget } from './MessageSelectOverlay';
 import { copyValueFor, type SelectionPayload, type SelectMenuKey } from './message-select-model';
@@ -825,7 +826,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
           // Only server rows enter the bounded disk cache; never echoes or local attachments.
           rememberConversation(cfg.profileId, token.key, merged.filter(t => !t._localId) as unknown as Record<string, unknown>[]);
           mergedCount = merged.length;
-          return merged;
+          return sameChatMessages(prev, merged) ? prev : merged;
         });
         loadDiag.current.paintApplied(sequence, rows.length, mergedCount);
         recordChatLatestActivity(alias, latestChatMessage(rows), cfg.networkId);
@@ -3371,6 +3372,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
           onScroll={onScroll}
           scrollEventThrottle={16}
           inverted
+          {...CHAT_LIST_PERF}
           keyboardShouldPersistTaps="handled"
           data={messages}
           // 高亮(定位 / 搜索)只改 state 不改 data:不传 extraData,列表不重画格子,高亮根本画不出来(#463 量到的)。
@@ -3470,7 +3472,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
                         {pointer && hoverKey === `${msgKey(item)}:sent` && item.content ? (
                           <MessageHoverActions side="sent" styles={styles} onCopy={() => void copyMessage(item.content ?? '')} onMore={at => openMenuAt(at, { item, text: item.content ?? '', author: sender.alias, kind: 'sent' })} />
                         ) : null}
-                        {agentSent ? <MarkdownMessage>{sentBody}</MarkdownMessage> : <MarkdownMessage tone="mine">{sentBody}</MarkdownMessage>}
+                        {agentSent ? <MarkdownMessage foldLong>{sentBody}</MarkdownMessage> : <MarkdownMessage tone="mine">{sentBody}</MarkdownMessage>}
                         {renderAttachments(sentAttachmentViews(item, cfg.serverUrl), item, !agentSent)}
                         </MineBubble>
                       </View>
@@ -3505,7 +3507,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
                         {pointer && hoverKey === `${msgKey(item)}:sent` && item.content ? (
                           <MessageHoverActions side="reply" styles={styles} onCopy={() => void copyMessage(item.content ?? '')} onMore={at => openMenuAt(at, { item, text: item.content ?? '', author: sender.alias })} />
                         ) : null}
-                        <MarkdownMessage>{hideGridImageLines(cleanAttachmentDebugText(sentQuoted.body || (sentQuoted.quote ? '' : '—')), sentGridNames) || (sentQuoted.quote ? '' : '—')}</MarkdownMessage>
+                        <MarkdownMessage foldLong>{hideGridImageLines(cleanAttachmentDebugText(sentQuoted.body || (sentQuoted.quote ? '' : '—')), sentGridNames) || (sentQuoted.quote ? '' : '—')}</MarkdownMessage>
                         {renderAttachments(sentAttachmentViews(item, cfg.serverUrl), item)}
                       </View>
                       {sentQuoted.quote ? (
@@ -3540,7 +3542,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
                           {secretCard ? (
                             <ChatSecretCard cfg={cfg} alias={alias} request={secretCard} alreadySaved={secretSavedAfter(secretConfirmRows, secretCard.key, item.completed_at ?? item.created_at)} onSaved={sendPlainText} />
                           ) : (
-                          <MarkdownMessage contentWidth={Math.max(1, replyCap.maxWidth - 2 * spacing.lg - (item.late ? spacing.sm + 3 : 0))}
+                          <MarkdownMessage foldLong contentWidth={Math.max(1, replyCap.maxWidth - 2 * spacing.lg - (item.late ? spacing.sm + 3 : 0))}
                             mouse={pointer || (Platform.OS === 'web' && globalThis.matchMedia?.('(pointer: fine)').matches)}>{stripAttachmentPlaceholder(cleanAttachmentDebugText(replyQuoted.body), replyViews.length > 0)}</MarkdownMessage>
                           )}
                           {renderAttachments(replyViews)}

@@ -5,6 +5,10 @@
 export const BUNDLED_RELEASE_BODY: string = [
   "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.",
   "",
+  "What's new in 0.2.646:",
+  "",
+  "- 改进：下发密钥的目标列表会自动隐藏「暂不支持自动下发」的节点并显示隐藏数量，避免把它们当成失败；令牌页补充「这次改动会影响哪些授权」的摘要。",
+  "",
   "What's new in 0.2.645:",
   "",
   "- 新功能：Hub 令牌页可以安全删除密钥了——删除前有二次确认，会提示还有哪些 Provider 在引用它，删除后相关授权一并吊销。",

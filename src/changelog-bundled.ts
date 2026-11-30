@@ -5,6 +5,11 @@
 export const BUNDLED_RELEASE_BODY: string = [
   "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.",
   "",
+  "What's new in 0.2.642:",
+  "",
+  "- 修复：Agent 首页静置时的高 CPU 与卡顿——头像状态环现在只给可见区域内的行跑动画，切 Tab、滑出视口、退到后台立刻停；所有行的动画订阅合并成全 App 一份，空闲/离线行不再创建动画对象。",
+  "- 修复：安卓端头像加载的重复告警（EmptyDrawable），图片淡入在安卓上关闭。",
+  "",
   "What's new in 0.2.641:",
   "",
   "- 新功能：ANet Hub 密钥授权与分发支持客户端一键切换，切换凭据仅保留在内存中；高敏密钥走 X25519 信封、不落盘。",

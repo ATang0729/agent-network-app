@@ -277,6 +277,22 @@ export function nodeStatusPath(networkId?: string, alias?: string): string {
 export const fetchNodeStatus = (cfg: HubConfig, alias?: string) =>
   get<{ sessions: Session[] }>(cfg, nodeStatusPath(cfg.networkId, alias));
 
+export type PromptPendingKind =
+  | 'codex_update'
+  | 'codex_trust'
+  | 'claude_trust'
+  | 'opencode_update'
+  | 'login_required'
+  | 'unknown';
+
+/** #5841 —— /api/nodes 顶层投影的「CLI 正在等选项」只读信号（不是 config_snapshot）。
+ *  null 含三义：无 canViewWorkdir 权限 / 当前无信号 / 服务端判字段不完整。 */
+export interface HubPromptPending {
+  kind: string;
+  excerpt: string | null;
+  detected_at: string;
+}
+
 /** A registered node row (subset we consume). The hub's GET /api/nodes
  *  returns `{ ok, nodes, count }`; hub #462 added `avatar_url` to the
  *  projection (server.ts:2784) — nullable, `/avatars/<name>.(webp|png|svg)`
@@ -388,6 +404,8 @@ export interface HubNode extends TurnCapabilityReport {
   opencode_generation?: 'v1' | 'v2' | null;
   opencode_mode?: string | null;
   opencode_server?: string | null;
+  /** #5841 —— /api/nodes 顶层投影的「CLI 正在等选项」只读信号（null = 无权限 / 无信号 / 字段不全；旧 Hub 为 undefined）。 */
+  prompt_pending?: HubPromptPending | null;
 }
 
 /** GET /api/nodes — the registered-node list, used for avatar resolution.

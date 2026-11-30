@@ -15,6 +15,8 @@ import { withBasePadding } from './modal-safe-area';
 import { Ionicons } from './icons';
 import ChatSecretCard from './ChatSecretCard';
 import { chatSecretRequestFromMeta, secretSavedAfter } from './chat-secret-request';
+import PromptPendingCard from './PromptPendingCard';
+import { nextPromptPendingOnPoll, type ParsedPromptPending } from './prompt-pending';
 import * as Clipboard from 'expo-clipboard';
 import AliasAvatar from './AliasAvatar';
 import AttachmentFileDesktop from './AttachmentFileDesktop';
@@ -2803,6 +2805,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
   // #4591 真机回访：停止的「未确认」提示是**这个会话**的状态，切到别的节点必须清掉，
   // 否则上一次的提示会挂在另一个节点的聊天框上（用户会以为这个节点也没停）。
   const [nodeDescription, setNodeDescription] = useState<string>('');
+  const [promptPending, setPromptPending] = useState<ParsedPromptPending | null>(null);
   useEffect(() => {
     if (interruptTimerRef.current) clearTimeout(interruptTimerRef.current);
     if (quickStatusTimerRef.current) clearTimeout(quickStatusTimerRef.current);
@@ -2818,6 +2821,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
     setComposerNotice(null);
     interruptTaskIdRef.current = '';
     setNodeDescription('');
+    setPromptPending(null);
     setNodeRuntimeMeta({ runtime: null, generation: null });
   }, [cfg, alias]);
   const controlFlagGen = controlSession?.config_snapshot?.flags?.opencodeGeneration;
@@ -2827,26 +2831,34 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
     generation: nodeRuntimeMeta.generation ?? controlSession?.opencode_generation ?? (typeof controlFlagGen === 'string' ? controlFlagGen : null),
     variant: footerVariant,
   });
-  // #5501 —— 聊天顶栏「在线 · 职责/签名」单行摘要；打开/关闭聊天信息面板时刷新，编辑完立即生效。
+  // #5501 / #5841 —— 聊天顶栏职责摘要与「CLI 正在等选项」只读信号共用 /api/nodes；
+  // 前台 15s 刷新并在回合状态变化 / 开关信息面板时重读，信号消失（null / 缺字段）立即清空旧态。
+  const matchedControlNodeId = controlSession?.alias === alias ? controlSession.node_id : null;
   useEffect(() => {
+    if (!foreground) return;
     let live = true;
-    void fetchHubNodes(cfg)
-      .then(({ nodes }) => {
-        if (!live) return;
-        const list = nodes ?? [];
-        setNodeDescription(descriptionForNode(list, { nodeId: controlSession?.node_id, alias }));
-        const matched = controlSession?.node_id
-          ? list.find(n => n.node_id === controlSession.node_id)
-          : (() => { const m = list.filter(n => n.alias === alias); return m.length === 1 ? m[0] : undefined; })();
-        const matchedFlagGen = matched?.config_snapshot?.flags?.opencodeGeneration;
-        setNodeRuntimeMeta({
-          runtime: matched?.runtime ?? null,
-          generation: matched?.opencode_generation ?? (typeof matchedFlagGen === 'string' ? matchedFlagGen : null),
-        });
-      })
-      .catch(() => { /* keep previous */ });
-    return () => { live = false; };
-  }, [cfg, alias, controlSession?.node_id, infoOpen]);
+    const pollNodes = () => {
+      void fetchHubNodes(cfg)
+        .then(({ nodes }) => {
+          if (!live) return;
+          const list = nodes ?? [];
+          setNodeDescription(descriptionForNode(list, { nodeId: matchedControlNodeId, alias }));
+          setPromptPending(nextPromptPendingOnPoll(list, { nodeId: matchedControlNodeId, alias }));
+          const matched = matchedControlNodeId
+            ? list.find(n => n.node_id === matchedControlNodeId)
+            : (() => { const m = list.filter(n => n.alias === alias); return m.length === 1 ? m[0] : undefined; })();
+          const matchedFlagGen = matched?.config_snapshot?.flags?.opencodeGeneration;
+          setNodeRuntimeMeta({
+            runtime: matched?.runtime ?? null,
+            generation: matched?.opencode_generation ?? (typeof matchedFlagGen === 'string' ? matchedFlagGen : null),
+          });
+        })
+        .catch(() => { /* keep previous on transient network error */ });
+    };
+    pollNodes();
+    const timer = setInterval(pollNodes, 15_000);
+    return () => { live = false; clearInterval(timer); };
+  }, [cfg, alias, matchedControlNodeId, infoOpen, foreground, hasActiveTurnTask]);
   useEffect(() => {
     let live = true;
     fetchNodeStatus(cfg, alias)
@@ -3198,6 +3210,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
       </View>
 
       {backgroundTarget ? <NodeSessionControl key={JSON.stringify([cfg.serverUrl, cfg.token, backgroundTarget])} cfg={cfg} target={backgroundTarget} /> : null}
+      <PromptPendingCard promptPending={promptPending} compact testID="chat-prompt-pending" />
       {searchOpen ? (
 
         <View style={styles.searchPanel}>

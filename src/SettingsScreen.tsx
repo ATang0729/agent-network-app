@@ -416,13 +416,14 @@ export default function SettingsScreen({
   const managedDepts = managedDepartmentIds(authMe, me.networkId);
   const [manageDeptOpen, setManageDeptOpen] = useState(false);
   const hubVoice = useSyncExternalStore(subscribeHubVoice, getHubVoiceSnapshot, getHubVoiceSnapshot);
-  const voiceAvailableOnWeb = hubVoice.supported && ((hubVoice.enabled && hubVoice.canUse) || hubVoice.canManage);
-  const filtered = useMemo(() => filterSettings(query, { localHub: !!localHub, users: usersAvailable, voice: voiceAvailableOnWeb }, undefined, platform), [query, localHub, usersAvailable, voiceAvailableOnWeb, platform, language]);
+  const harmonyVoiceLocal = isHarmonyShell();
+  const voiceAvailableOnWeb = harmonyVoiceLocal || (hubVoice.supported && ((hubVoice.enabled && hubVoice.canUse) || hubVoice.canManage));
+  const filtered = useMemo(() => filterSettings(query, { localHub: !!localHub, users: usersAvailable, voice: voiceAvailableOnWeb, voiceLocal: harmonyVoiceLocal }, undefined, platform), [query, localHub, usersAvailable, voiceAvailableOnWeb, harmonyVoiceLocal, platform, language]);
   const searching = query.trim().length > 0;
   const visible = useMemo(() => visibleRowKeys(query, filtered), [query, filtered]);
   const active = activeCategoryKey(category, filtered);
   // 行要同时满足:在本平台存在(filtered 已按平台筛掉安卓专属行)且命中搜索(visible 为 null = 不在搜索)。
-  const onPlatform = useMemo(() => new Set(filterSettings('', { localHub: true, users: true, voice: voiceAvailableOnWeb }, undefined, platform).flatMap(c => c.rows.map(r => `${c.key}.${r.key}`))), [platform, voiceAvailableOnWeb]);
+  const onPlatform = useMemo(() => new Set(filterSettings('', { localHub: true, users: true, voice: voiceAvailableOnWeb, voiceLocal: harmonyVoiceLocal }, undefined, platform).flatMap(c => c.rows.map(r => `${c.key}.${r.key}`))), [platform, voiceAvailableOnWeb, harmonyVoiceLocal]);
   const show = (cat: SettingsCategoryKey, row: string) => onPlatform.has(`${cat}.${row}`) && (visible === null || visible.has(`${cat}.${row}`));
   // 不在搜索:只画选中的那一类;搜索中:把所有命中的类都画出来(各带小标题)。
   const sectionsToRender = searching ? filtered.map(c => c.key) : [active];

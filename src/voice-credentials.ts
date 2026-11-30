@@ -11,6 +11,7 @@
 
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
+import { harmonyKv, isHarmonyShell } from './harmony-bridge';
 import { needsScrub, type VoiceCredentials } from './voice-credentials-model';
 import { createVoiceCredentialsStore, type VoiceCredentialsBus } from './voice-credentials-store';
 
@@ -23,7 +24,7 @@ export type VoiceStorageKind = 'secure-store' | 'keychain' | 'unsupported';
 
 export function voiceStorageKind(): VoiceStorageKind {
   if (isTauriDesktop()) return 'keychain';
-  if (Platform.OS === 'android' || Platform.OS === 'ios') return 'secure-store';
+  if (Platform.OS === 'android' || Platform.OS === 'ios' || isHarmonyShell()) return 'secure-store';
   return 'unsupported';
 }
 
@@ -53,6 +54,7 @@ const store = createVoiceCredentialsStore({
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke<string | null>('load_voice_credentials');
     }
+    if (isHarmonyShell()) return harmonyKv.get(KEY);
     if (kind === 'secure-store') return SecureStore.getItemAsync(KEY);
     return null;
   },
@@ -61,6 +63,8 @@ const store = createVoiceCredentialsStore({
     if (kind === 'keychain') {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke('save_voice_credentials', { json });
+    } else if (isHarmonyShell()) {
+      await harmonyKv.set(KEY, json);
     } else if (kind === 'secure-store') {
       await SecureStore.setItemAsync(KEY, json);
     } else {
@@ -72,6 +76,8 @@ const store = createVoiceCredentialsStore({
     if (kind === 'keychain') {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke('clear_voice_credentials');
+    } else if (isHarmonyShell()) {
+      await harmonyKv.del(KEY);
     } else if (kind === 'secure-store') {
       await SecureStore.deleteItemAsync(KEY);
     }

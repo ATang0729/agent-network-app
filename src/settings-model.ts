@@ -193,7 +193,7 @@ export function rowMatches(row: SettingsRow, query: string): boolean {
  */
 export function filterSettings(
   query: string,
-  available: Partial<Record<SettingsCategoryKey, boolean>> = {},
+  available: Partial<Record<SettingsCategoryKey, boolean>> & { voiceLocal?: boolean } = {},
   categories: readonly SettingsCategory[] = SETTINGS_CATEGORIES,
   platform?: SettingsPlatform,
 ): SettingsCategory[] {
@@ -203,7 +203,8 @@ export function filterSettings(
     if (cat.conditional && available[cat.key] !== true) continue;
     const catHit = q.length > 0 && (normalize(cat.label).includes(q) || pairHit(cat.label, q));
     const webHubVoice = cat.key === 'voice' && platform === 'web' && available.voice === true;
-    const rows = cat.rows.filter((r) => (rowOnPlatform(r, platform) || (webHubVoice && (r.key === 'hub' || r.key === 'mic' || r.key === 'test'))) && (!r.adminOnly || available.users === true) && (catHit || rowMatches(r, query)));
+    const harmonyLocalVoice = cat.key === 'voice' && platform === 'web' && available.voiceLocal === true;
+    const rows = cat.rows.filter((r) => (rowOnPlatform(r, platform) || harmonyLocalVoice || (webHubVoice && (r.key === 'hub' || r.key === 'mic' || r.key === 'test'))) && (!r.adminOnly || available.users === true) && (catHit || rowMatches(r, query)));
     if (rows.length) out.push({ ...cat, rows });
   }
   return out;

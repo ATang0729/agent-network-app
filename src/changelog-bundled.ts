@@ -5,6 +5,10 @@
 export const BUNDLED_RELEASE_BODY: string = [
   "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.",
   "",
+  "What's new in 0.2.649:",
+  "",
+  "- 改进：Agent 列表里的「人员」区块默认收起，需要时点一下展开；手动展开过会记住，重启后仍展开。搜索时命中的人员照常直接显示。",
+  "",
   "What's new in 0.2.648:",
   "",
   "- 改进：长会话更流畅——超长消息默认折叠成「展开全文」，滚动时只渲染看得见的几屏，往上翻不再整页重画。",

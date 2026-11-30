@@ -233,7 +233,7 @@ const copy = [
   ['网页版不支持语音输入:浏览器里没有安全存储,不能保存语音识别的密钥。请使用桌面版或手机 App。', 'Voice input requires secure credential storage. Use the desktop or mobile app instead of the browser.'],
   ['系统钥匙串', 'system keychain'],
   ['系统安全存储', 'system secure storage'],
-  ['桌面版暂时只支持录音文件识别·极速版(说完再出字);边说边出字目前只在手机 App 上。', 'Desktop supports batch transcription after recording. Live transcription is available on mobile only.'],
+  ['当前端暂时只支持录音文件识别·极速版(说完再出字);边说边出字目前只在手机 App 上。', 'This client supports batch transcription after recording for now. Live transcription is available on mobile only.'],
   ['按住说话时文字实时出现在录音浮层里,松手后写进输入框。没开通流式会自动改用极速版。', 'Live text appears while recording and is inserted on release. Falls back to batch recognition if streaming is unavailable.'],
   ['火山引擎控制台 → API Key 管理 里复制', 'Copy from Volcengine console → API Key management'],
   ['火山引擎控制台', 'Volcengine console'],

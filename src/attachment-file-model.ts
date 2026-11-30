@@ -115,9 +115,11 @@ export function isMarkdownFile(name: string, mime = ''): boolean {
 /** 能在应用里直接预览的文本类附件（大小未知时也给预览入口，读的时候再卡上限）。 */
 export function isTextPreviewable(name: string, mime = '', size?: number): boolean {
   if (size !== undefined && Number.isFinite(size) && size > TEXT_PREVIEW_MAX_BYTES) return false;
+  if (/\.(docx?|xlsx?|pptx?|odt|ods|odp|pdf|zip|rar|7z|gz|tar|bz2|xz|png|jpe?g|gif|webp|bmp|heic|mp4|mov|webm|mkv|mp3|m4a|wav|ogg|aac|opus)$/i.test(name)) return false;
   if (isMarkdownFile(name, mime)) return true;
   if (/\.(txt|log|json|ya?ml|toml|csv|tsv|ini|conf|env\.example|sh|py|ts|tsx|js|jsx|go|rs|java|sql|xml|html|css)$/i.test(name)) return true;
-  return mime.startsWith('text/') || /json|yaml|xml/.test(mime);
+  const cleanMime = mime.split(';')[0].trim().toLowerCase();
+  return cleanMime.startsWith('text/') || /(^|\/)(json|yaml|x-yaml|xml)$|\+(json|xml)$/.test(cleanMime);
 }
 
 /** UTF-8 解码 + 截断。二进制（含 NUL）直接判为不可预览。 */

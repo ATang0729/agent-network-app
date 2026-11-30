@@ -116,8 +116,6 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
               ? t('hubToken.saveBlockedByDescriptionKey', { name: saveRes.conflictKey })
               : t('hubToken.saveBlockedByDescription'),
           );
-        } else if (saveRes.code === 'forbidden') {
-          setNote('hubToken.ownerOnlyNotice');
         } else if (saveRes.code === 'vault_unavailable') {
           setNote('hubToken.vaultUnavailable');
         } else {

@@ -17,7 +17,7 @@ export type SaveHubTokenResult =
   | { ok: true; names: string[] }
   | {
       ok: false;
-      code: 'description_contains_secret' | 'forbidden' | 'vault_unavailable' | 'unconfirmed';
+      code: 'description_contains_secret' | 'vault_unavailable' | 'unconfirmed';
       conflictKey?: string;
     };
 export async function readHubTokenNames(cfg: HubConfig, signal: AbortSignal) {
@@ -84,8 +84,8 @@ export async function saveHubTokenWithStatus(
       const names = await readHubTokenNames(cfg, signal);
       return names?.includes(input.key) ? { ok: true, names } : { ok: false, code: 'unconfirmed' };
     }
-    if (parsed.kind === 'forbidden') return { ok: false, code: 'forbidden' };
     // Preserve allowlisted safe refusal codes only (never echo raw/untrusted server text).
+    // Note: permission/network refusals intentionally stay `unconfirmed` (`hubToken.failed`, pinned by test1020 drive).
     try {
       const dataLines = text.split(/\r?\n/).filter(l => l.startsWith('data:'));
       const envelope = JSON.parse(dataLines.length ? dataLines[dataLines.length - 1].slice(5).trim() : text);
@@ -98,9 +98,6 @@ export async function saveHubTokenWithStatus(
           return conflictKey
             ? { ok: false, code: 'description_contains_secret', conflictKey }
             : { ok: false, code: 'description_contains_secret' };
-        }
-        if (body.error === 'secret_owner_only' || body.error === 'user_token_required') {
-          return { ok: false, code: 'forbidden' };
         }
         if (body.error === 'vault_master_key_missing' || body.error === 'vault_master_key_invalid') {
           return { ok: false, code: 'vault_unavailable' };

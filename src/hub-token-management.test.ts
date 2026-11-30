@@ -212,7 +212,7 @@ await test('secret description normalization, client leak guard, and PATCH /api/
 
     (globalThis as any).fetch = async () => mcpReply({ ok: false, error: 'secret_owner_only' });
     const ownerOnly = await saveHubTokenWithStatus(cfg2, 'MY_KEY', 'new_secret_val', new AbortController().signal);
-    assert.deepEqual(ownerOnly, { ok: false, code: 'forbidden' });
+    assert.deepEqual(ownerOnly, { ok: false, code: 'unconfirmed' });
 
     (globalThis as any).fetch = async () => mcpReply({ ok: false, error: 'vault_master_key_missing' });
     const noMaster = await saveHubTokenWithStatus(cfg2, 'MY_KEY', 'new_secret_val', new AbortController().signal);

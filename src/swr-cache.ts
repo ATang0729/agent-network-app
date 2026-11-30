@@ -91,6 +91,10 @@ export function rememberConversation(profileId: string | undefined, key: string,
 export function __resetSwrCaches(): void {
   lastBoardWrite.clear();
   mirrors.clear();
+  orgMemory.clear();
+  orgStatusMemory.clear();
+  schedulesMemory.clear();
+  externalSchedulesMemory.clear();
   for (const t of pendingWrites.values()) clearTimeout(t);
   pendingWrites.clear();
 }
@@ -137,9 +141,85 @@ export async function recallOrg(profileId: string | undefined, networkId: string
   }
 }
 
+// ── 组织实时状态 & 定时任务轻量 SWR 内存缓存（#5428）──────────────────────────────────────────
+// 切 Tab 二次进入「组织」与「定时任务」时立即首帧渲染上次数据并后台静默刷新，避免 >2s 白屏转圈；
+// 与 orgMemory 一样严格按 (账号, Hub, 网络) 作用域隔离、限定容量（LRU ≤ 2）并在切账号/退后台时清理。
+const MAX_SCHEDULES_MEMORY = 2;
+
+function putBounded<T>(map: Map<string, T>, key: string, value: T, max: number): void {
+  if (!key) return;
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+const orgStatusMemory = new Map<string, [string, string][]>();
+
+export function rememberOrgStatus(scope: string, statusByAlias: ReadonlyMap<string, string>): void {
+  putBounded(orgStatusMemory, scope, [...statusByAlias.entries()], MAX_ORG_MEMORY);
+}
+
+export function peekOrgStatus(scope: string): Map<string, string> | null {
+  if (!scope) return null;
+  const entries = orgStatusMemory.get(scope);
+  if (!entries) return null;
+  putBounded(orgStatusMemory, scope, entries, MAX_ORG_MEMORY);
+  return new Map(entries);
+}
+
+export type SchedulesSwrSnapshot<T = unknown, N = unknown> = { items: T[]; nodes: N[] };
+const schedulesMemory = new Map<string, SchedulesSwrSnapshot>();
+
+export function rememberSchedules<T, N>(scope: string, snap: { items: readonly T[]; nodes: readonly N[] }): void {
+  putBounded(schedulesMemory, scope, { items: [...snap.items], nodes: [...snap.nodes] }, MAX_SCHEDULES_MEMORY);
+}
+
+export function peekSchedules<T, N>(scope: string): SchedulesSwrSnapshot<T, N> | null {
+  if (!scope) return null;
+  const hit = schedulesMemory.get(scope);
+  if (!hit) return null;
+  putBounded(schedulesMemory, scope, hit, MAX_SCHEDULES_MEMORY);
+  return { items: [...(hit.items as T[])], nodes: [...(hit.nodes as N[])] };
+}
+
+export type ExternalSchedulesSwrSnapshot<E = unknown, I = unknown> = {
+  external: E[];
+  openIntents: Record<string, I>;
+};
+const externalSchedulesMemory = new Map<string, ExternalSchedulesSwrSnapshot>();
+
+export function rememberExternalSchedules<E, I>(
+  scope: string,
+  snap: { external: readonly E[]; openIntents: Record<string, I> },
+): void {
+  putBounded(
+    externalSchedulesMemory,
+    scope,
+    { external: [...snap.external], openIntents: { ...snap.openIntents } },
+    MAX_SCHEDULES_MEMORY,
+  );
+}
+
+export function peekExternalSchedules<E, I>(scope: string): ExternalSchedulesSwrSnapshot<E, I> | null {
+  if (!scope) return null;
+  const hit = externalSchedulesMemory.get(scope);
+  if (!hit) return null;
+  putBounded(externalSchedulesMemory, scope, hit, MAX_SCHEDULES_MEMORY);
+  return {
+    external: [...(hit.external as E[])],
+    openIntents: { ...(hit.openIntents as Record<string, I>) },
+  };
+}
+
 /** Release replaceable in-memory SWR copies on background memory trim (disk caches stay intact). */
 export function trimSwrMemoryCaches(): void {
   orgMemory.clear();
+  orgStatusMemory.clear();
+  schedulesMemory.clear();
+  externalSchedulesMemory.clear();
   for (const key of mirrors.keys()) {
     if (!pendingWrites.has(key)) mirrors.delete(key);
   }
@@ -149,6 +229,9 @@ export function trimSwrMemoryCaches(): void {
 export function clearSwrMemoryCaches(): void {
   lastBoardWrite.clear();
   orgMemory.clear();
+  orgStatusMemory.clear();
+  schedulesMemory.clear();
+  externalSchedulesMemory.clear();
   for (const key of mirrors.keys()) {
     if (!pendingWrites.has(key)) mirrors.delete(key);
   }

@@ -50,7 +50,7 @@ import {
   externalSchedulesMatching,
   externalScopeActive,
   filterChips,
-  filterExternalNodes, externalSilentNodes,
+  filterExternalNodes, externalSilentNodeList, externalSilentNodes,
   filterNodeOptions,
   formatAbsolute,
   formatRelative,
@@ -72,6 +72,8 @@ import './i18n-schedules';
 // 编辑器(表单 + 外壳 + 确认框)与节点页共用:ScheduleEditor.tsx。
 import ScheduleEditor, { CancelScheduleModal, DEVICE_TIMEZONE, Label, ScheduleModal, StatusPill, fmt, scheduleStyleDefs } from './ScheduleEditor';
 import { mobileGlowActive } from './glow-mode';
+import { agentQueryScope } from './nav-chrome';
+import { peekExternalSchedules, peekSchedules, rememberExternalSchedules, rememberSchedules } from './swr-cache';
 
 export { scheduleDialogSize } from './ScheduleEditor';
 
@@ -114,9 +116,13 @@ export default function ScheduledTasksScreen({ cfg, onOpenChat, open }: {
   const [themeVersion, setThemeVersion] = useState(0);
   useEffect(() => onThemeChange(() => setThemeVersion(v => v + 1)), []);
   const styles = useMemo(makeStyles, [themeVersion]);
-  const [items, setItems] = useState<HubScheduledTask[]>([]);
-  const [nodes, setNodes] = useState<HubNode[]>([]);
-  const [loading, setLoading] = useState(true);
+  // #5428: 轻量化 SWR 内存缓存（按 账号 + Hub + 网络 隔离）—— 二次切入定时任务瞬开上次数据，后台静默刷新。
+  const cacheScope = agentQueryScope(cfg);
+  const initialHubSnap = useMemo(() => peekSchedules<HubScheduledTask, HubNode>(cacheScope), [cacheScope]);
+  const initialExtSnap = useMemo(() => peekExternalSchedules<HubNodeExternalSchedules, HubExternalScheduleEditIntent>(cacheScope), [cacheScope]);
+  const [items, setItems] = useState<HubScheduledTask[]>(() => initialHubSnap?.items ?? []);
+  const [nodes, setNodes] = useState<HubNode[]>(() => initialHubSnap?.nodes ?? []);
+  const [loading, setLoading] = useState(() => !initialHubSnap);
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -143,11 +149,27 @@ export default function ScheduledTasksScreen({ cfg, onOpenChat, open }: {
   // 执行记录展开的那一行 + 每条执行绑定任务的读取结果(按 task_id;只读展开的和还没结束的)。
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
   const [runTasks, setRunTasks] = useState<Record<string, RunTaskState>>({});
-  const [external, setExternal] = useState<HubNodeExternalSchedules[]>([]);
-  const [externalLoaded, setExternalLoaded] = useState(false);
+  const [external, setExternal] = useState<HubNodeExternalSchedules[]>(() => initialExtSnap?.external ?? []);
+  const [externalLoaded, setExternalLoaded] = useState(() => !!initialExtSnap);
+  const [showSilentNodes, setShowSilentNodes] = useState(false);
   const [cronEdit, setCronEdit] = useState<{ node: HubNodeExternalSchedules; schedule: HubExternalSchedule } | null>(null);
   const [intents, setIntents] = useState<{ title: string; edits: HubExternalScheduleEditIntent[] } | null>(null);
-  const [openIntents, setOpenIntents] = useState<Record<string, HubExternalScheduleEditIntent>>({});
+  const [openIntents, setOpenIntents] = useState<Record<string, HubExternalScheduleEditIntent>>(() => initialExtSnap?.openIntents ?? {});
+  const lastCacheScope = useRef(cacheScope);
+  useEffect(() => {
+    if (lastCacheScope.current === cacheScope) return;
+    lastCacheScope.current = cacheScope;
+    const hubHit = peekSchedules<HubScheduledTask, HubNode>(cacheScope);
+    setItems(hubHit?.items ?? []);
+    setNodes(hubHit?.nodes ?? []);
+    setLoading(!hubHit);
+    const extHit = peekExternalSchedules<HubNodeExternalSchedules, HubExternalScheduleEditIntent>(cacheScope);
+    setExternal(extHit?.external ?? []);
+    setOpenIntents(extHit?.openIntents ?? {});
+    setExternalLoaded(!!extHit);
+    setShowSilentNodes(false);
+    setError('');
+  }, [cacheScope]);
   // 节点页带过来的落点:Hub 计划等列表到了再选中(要先把筛选切到它的状态);节点计划记下键,渲染时高亮 + 滚到。
   const [pendingHubFocus, setPendingHubFocus] = useState<string | null>(null);
   const [focusedExternal, setFocusedExternal] = useState<string | null>(null);
@@ -163,15 +185,18 @@ export default function ScheduledTasksScreen({ cfg, onOpenChat, open }: {
     if (manual) setRefreshing(true);
     try {
       const [scheduleData, nodeData] = await Promise.all([fetchScheduledTasks(cfg), fetchHubNodes(cfg)]);
-      setItems(scheduleData.schedules || []);
-      setNodes((nodeData.nodes || []).filter(n => n.node_id && n.alias));
+      const nextItems = scheduleData.schedules || [];
+      const nextNodes = (nodeData.nodes || []).filter(n => n.node_id && n.alias);
+      setItems(nextItems);
+      setNodes(nextNodes);
+      rememberSchedules(cacheScope, { items: nextItems, nodes: nextNodes });
       setError('');
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false); setRefreshing(false);
     }
-  }, [cfg]);
+  }, [cfg, cacheScope]);
 
   const loadExternal = useCallback(async (manual = false) => {
     if (manual) setRefreshing(true);
@@ -184,14 +209,16 @@ export default function ScheduledTasksScreen({ cfg, onOpenChat, open }: {
         try { return (await fetchExternalScheduleEdits(cfg, n.node_id)).edits || []; }
         catch { return []; }
       }));
-      setOpenIntents(selectOpenIntents(lists.flat(), Date.now()));
+      const nextIntents = selectOpenIntents(lists.flat(), Date.now());
+      setOpenIntents(nextIntents);
+      rememberExternalSchedules(cacheScope, { external: rows, openIntents: nextIntents });
       setError('');
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setExternalLoaded(true); setRefreshing(false);
     }
-  }, [cfg]);
+  }, [cfg, cacheScope]);
 
   useEffect(() => {
     const tick = tab === 'hub' ? load : loadExternal;
@@ -240,6 +267,7 @@ export default function ScheduledTasksScreen({ cfg, onOpenChat, open }: {
   const extTextScope = useMemo(() => ({ query: extQuery, nodeId: extNodeIdLive }), [extQuery, extNodeIdLive]);
   const extMatching = useMemo(() => externalSchedulesMatching(external, extTextScope), [external, extTextScope]);
   const extVisible = useMemo(() => filterExternalNodes(external, { ...extTextScope, enabled: extEnabled }), [external, extTextScope, extEnabled]);
+  const extSilentList = useMemo(() => externalSilentNodeList(external, { ...extTextScope, enabled: extEnabled }), [external, extTextScope, extEnabled]);
   const extSilent = useMemo(() => externalSilentNodes(external, { ...extTextScope, enabled: extEnabled }), [external, extTextScope, extEnabled]);
   const extNarrowed = externalScopeActive({ ...extTextScope, enabled: extEnabled });
   const pickerOptions = nodePicker === 'node' ? extNodeOptions : hubNodeOptions;
@@ -500,8 +528,7 @@ export default function ScheduledTasksScreen({ cfg, onOpenChat, open }: {
               contentContainerStyle={styles.list}
               refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => loadExternal(true)} tintColor={colors.accent} />}
             >
-              <Text style={[styles.muted, { marginBottom: spacing.md }]}>节点上报的本机计划 · owner 可改托管 cron</Text>
-              {extSilent > 0 ? <Text style={[styles.muted, { marginBottom: spacing.md }]} testID="external-silent-nodes">{`另有 ${extSilent} 台机器没有上报计划`}</Text> : null}
+              <Text style={[styles.muted, { marginBottom: spacing.md }]}>节点上报的本机计划（上方按已上报计划条数统计）· owner 可改托管 cron</Text>
               {extVisible.length === 0 ? (() => {
                 const empty = externalEmptyState(external.length, extNarrowed);
                 return (
@@ -546,6 +573,35 @@ export default function ScheduledTasksScreen({ cfg, onOpenChat, open }: {
                   ))}
                 </View>
               ))}
+              {/* #5428: 未上报计划的节点收拢至默认折叠的次级分组，避免顶部「全部 0」下方刷屏，同时支持展开查看快照与异常。 */}
+              {extSilent > 0 ? (
+                <View style={styles.silentGroup} testID="external-silent-group">
+                  <Pressable
+                    testID="external-silent-nodes"
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: showSilentNodes }}
+                    onPress={() => setShowSilentNodes(v => !v)}
+                    style={({ pressed }) => [styles.silentHeader, pressed && { opacity: 0.75 }]}
+                  >
+                    <Ionicons name="server-outline" size={15} color={colors.textMuted} />
+                    <Text style={styles.silentTitle} numberOfLines={1}>{`未上报计划的节点（${extSilent} 台）`}</Text>
+                    <Ionicons name={showSilentNodes ? 'chevron-up' : 'chevron-down'} size={15} color={colors.textMuted} style={{ marginLeft: 'auto' }} />
+                  </Pressable>
+                  {showSilentNodes ? (
+                    <View testID="external-silent-nodes-list" style={styles.silentList}>
+                      {extSilentList.map(node => (
+                        <View key={node.node_id} style={styles.silentRow} testID={`external-silent-node-${node.node_id}`}>
+                          <View style={{ flex: 1, minWidth: 0 }}>
+                            <Text style={styles.silentAlias} numberOfLines={1}>{node.alias}</Text>
+                            <Text style={styles.meta} numberOfLines={1}>快照：{fmt(node.observed_at)}{node.error ? ` · 上报异常（${node.error}）` : ''}</Text>
+                          </View>
+                          <Pressable disabled={busy} style={styles.action} onPress={() => void showIntents(node)}><Text style={styles.actionText}>意向记录</Text></Pressable>
+                        </View>
+                      ))}
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
             </ScrollView>
             </View>
           )
@@ -1231,4 +1287,10 @@ function makeStyles() { return StyleSheet.create({
   extRowFocused: { backgroundColor: colors.rowActive, marginHorizontal: -spacing.md, paddingHorizontal: spacing.md, paddingBottom: spacing.md },
   extError: { color: colors.failed, fontSize: 11, marginTop: spacing.xs },
   intentBadge: { color: colors.accent, fontSize: 11, marginTop: spacing.sm },
+  silentGroup: { marginTop: spacing.md, borderRadius: radius.surface, backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border, overflow: 'hidden' },
+  silentHeader: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, paddingHorizontal: spacing.md, paddingVertical: spacing.md, minHeight: 44 },
+  silentTitle: { color: colors.textSecondary, fontSize: fontSize.small, fontWeight: weight.strong, flexShrink: 1 },
+  silentList: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border },
+  silentRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, paddingHorizontal: spacing.md, paddingVertical: spacing.sm, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border },
+  silentAlias: { color: colors.text, fontSize: fontSize.body, fontWeight: weight.medium },
 }); }

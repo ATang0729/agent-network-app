@@ -1023,7 +1023,7 @@ function AppRoot() {
       // 桌面主窗口这层让出底色：最外层的整窗渐变（window-glow-root.tsx）才能从窗口最顶上（含 macOS 红黄绿灯那条）透出来。
       <SafeAreaView key={workspaceKey} edges={rootSafeEdges} style={[styles.root, rootInset, { backgroundColor: 'transparent' }]}>
         <StatusBar barStyle={theme === 'light' ? 'dark-content' : 'light-content'} backgroundColor={colors.bg} />
-        <DesktopWorkspace cfg={cfg} screen={screen} setScreen={setScreen} onLogout={removeActiveProfile} onLocalDataDeleted={finishLocalDataDeletion} onAddAccount={() => { setReauthProfile(null); setScreen({ name: 'login' }); }} onSwitchProfile={activateProfile} onReauthProfile={requestProfileReauth} onProfileEdited={reloadEditedProfile} />
+        <DesktopWorkspace cfg={cfg} screen={screen} setScreen={setScreen} onSelectAgentsTab={() => onNavPress('agents')} onLogout={removeActiveProfile} onLocalDataDeleted={finishLocalDataDeletion} onAddAccount={() => { setReauthProfile(null); setScreen({ name: 'login' }); }} onSwitchProfile={activateProfile} onReauthProfile={requestProfileReauth} onProfileEdited={reloadEditedProfile} />
         <DesktopMessageListener cfg={cfg} onOpenTask={id => openTaskNotice(id, cfg, setScreen)} />
         {trayWindow ? <DesktopNotifier onOpenChat={(alias, messageId) => setScreen({ name: 'chat', alias, ...(messageId ? { focusTaskId: messageId, focusSilent: true } : {}) })} onOpenTask={(id, net) => openTaskRef(id, net, cfg, setScreen)} profileKey={notifyProfileKey(cfg)} /> : null}
         <LastCrashChip cfg={cfg} />
@@ -1451,10 +1451,12 @@ const makeBootStyles = () => StyleSheet.create({
 let bootStyles = makeBootStyles();
 onThemeChange(() => { bootStyles = makeBootStyles(); });
 
-function DesktopWorkspace({ cfg, screen, setScreen, onLogout, onLocalDataDeleted, onAddAccount, onSwitchProfile, onReauthProfile, onProfileEdited }: {
+function DesktopWorkspace({ cfg, screen, setScreen, onSelectAgentsTab, onLogout, onLocalDataDeleted, onAddAccount, onSwitchProfile, onReauthProfile, onProfileEdited }: {
   cfg: HubConfig;
   screen: Screen;
   setScreen: (screen: Screen) => void;
+  /** #5428: 从组织/定时等 tab 点回 Agent 时还原上次打开的会话，而非重置为空态。 */
+  onSelectAgentsTab?: () => void;
   onLogout: () => void | Promise<void>;
   onLocalDataDeleted: () => void | Promise<void>;
   onAddAccount: () => void;
@@ -1641,7 +1643,10 @@ function DesktopWorkspace({ cfg, screen, setScreen, onLogout, onLocalDataDeleted
               active={active === tab.key}
               hovered={railHover === tab.key}
               onHover={setRailHover}
-              onPress={() => setScreen({ name: tab.key } as Screen)}
+              onPress={() => {
+                if (tab.key === 'agents' && onSelectAgentsTab) onSelectAgentsTab();
+                else setScreen({ name: tab.key } as Screen);
+              }}
               styles={desktopStyles}
               badge={tab.key === 'tasks' ? taskUnread : null}
               badgeHint={tab.key === 'tasks' ? 'nav.tasksUpdated' : undefined}

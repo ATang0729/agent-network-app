@@ -31,11 +31,13 @@ const RESUMABLE_SCREEN_NAMES = new Set([
 
 const MAX_LIVE_SESSION_SCOPES = 2;
 const MAX_TASK_TIME_SCOPES = 2;
+const MAX_AGENT_QUERY_SCOPES = 4;
 
 let warmScreen: { scope: string; screen: { name: string } } | null = null;
 let warmAgentPane: AgentPaneMemory<{ name: string }> | null = null;
 const liveSessionsByScope = new Map<string, unknown[]>();
 const taskTimeResolvers = new Map<string, TaskTimeResolver>();
+const agentQueriesByScope = new Map<string, string>();
 
 export function isResumableScreenName(name: string): boolean {
   return RESUMABLE_SCREEN_NAMES.has(name);
@@ -113,11 +115,33 @@ export function getSharedTaskTimeResolver(
   return created;
 }
 
+/** Remember the Agent search query for `scope` (bounded LRU, cleared on account switch/logout, #5428). */
+export function rememberAgentQuery(scope: string, query: string): void {
+  if (!scope) return;
+  if (!query) {
+    agentQueriesByScope.delete(scope);
+    return;
+  }
+  agentQueriesByScope.delete(scope);
+  agentQueriesByScope.set(scope, query);
+  while (agentQueriesByScope.size > MAX_AGENT_QUERY_SCOPES) {
+    const oldest = agentQueriesByScope.keys().next().value;
+    if (oldest !== undefined) agentQueriesByScope.delete(oldest);
+  }
+}
+
+/** Recall the remembered Agent search query for `scope`, or '' if none. */
+export function recallAgentQuery(scope: string): string {
+  if (!scope) return '';
+  return agentQueriesByScope.get(scope) ?? '';
+}
+
 /** Clear all warm-resume state (call on logout, account switch, reauth, local data deletion). */
 export function clearWarmResumeState(): void {
   warmScreen = null;
   warmAgentPane = null;
   liveSessionsByScope.clear();
+  agentQueriesByScope.clear();
   taskTimeResolvers.clear();
 }
 

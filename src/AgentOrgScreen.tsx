@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ActivityIndicator, FlatList, Modal, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions, type PressableStateCallbackType } from 'react-native';
 import { Text, TextInput } from './ui-text';
 import { colors, onThemeChange, spacing, type as typeScale, radius } from './theme';
@@ -26,7 +26,8 @@ import LiveOrgMap from './LiveOrgMap';
 import LiveOrgMapNative, { nativeOrgMapActive } from './LiveOrgMapNative';
 import { attentionAgents, needsAttention, PHONE_AVATAR_STACK, phoneDeptFacts, phoneLevel, phoneSearch } from './org-phone-list';
 import { buildStatusByAlias, isAgentLive } from './org-showcase-model';
-import { peekOrg, recallOrg, rememberOrg } from './swr-cache';
+import { agentQueryScope } from './nav-chrome';
+import { peekOrg, peekOrgStatus, recallOrg, rememberOrg, rememberOrgStatus } from './swr-cache';
 import { mobileGlowActive } from './glow-mode';
 
 /** canManageStructure = 网络 owner / admin(或 Hub 管理员):能建根部门;旧 Hub 没有 viewer_can 时也按它决定能不能改。 */
@@ -151,9 +152,14 @@ function OrgBody(p: { cfg: HubConfig; networkId: string; phone: boolean; canMana
   const data = phase.kind === 'ready' ? phase.data : null;
   // admin 2026-11-16「没有在线的那些 agent 也在架构里显示一下」:不再按 7 天过滤;久未上线的变灰、排后面、标「N 天未上线」。
   const placed = useMemo(() => (data ? placeAgents(data, moves, { recentDays: 0 }) : []), [data, moves]);
-  // 手机「需要关注」要看会话状态（阻塞 / 出错）：组织数据里没有，借 Agent 列表同一个轻量读取（/api/status?light=1），
-  // 只在手机上读；读不到就当没有，不挡组织页。
-  const [statusByAlias, setStatusByAlias] = useState<ReadonlyMap<string, string>>(new Map());
+  // 手机「需要关注」与在线数看会话状态（/api/status?light=1），只在手机上读；
+  // 切 Tab 返回时先同步命中 SWR 内存缓存（#5428），避免首帧闪「0 个运行中」，后台静默刷新。
+  const statusScope = agentQueryScope({ ...p.cfg, networkId: p.networkId });
+  const [statusByAlias, setStatusByAliasState] = useState<ReadonlyMap<string, string>>(() => peekOrgStatus(statusScope) ?? new Map());
+  const setStatusByAlias = useCallback((next: ReadonlyMap<string, string>) => {
+    rememberOrgStatus(statusScope, next);
+    setStatusByAliasState(next);
+  }, [statusScope]);
   useEffect(() => {
     if (!p.phone) return;
     let live = true;
@@ -162,7 +168,7 @@ function OrgBody(p: { cfg: HubConfig; networkId: string; phone: boolean; canMana
       setStatusByAlias(buildStatusByAlias(res?.sessions));
     }).catch(() => undefined);
     return () => { live = false; };
-  }, [p.cfg, p.phone, attempt]);
+  }, [p.cfg, p.phone, setStatusByAlias, attempt]);
   // 手机(管理员 2026-11-16「手机上没有组织架构啊」):树 → 部门 / 架构图,各自一屏,上面有返回。
   const showTree = !p.phone || (focus === undefined && view !== 'chart');
   const treeApi = !!data?.departmentsApi;

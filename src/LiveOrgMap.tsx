@@ -11,6 +11,7 @@ import { Text } from './ui-text';
 import { fetchScopedStatus, fetchTasks, type HubConfig, type HubTask } from './api';
 import type { AgentOrgData, PlacedAgent } from './agent-org-model';
 import { buildClusters, buildEdges, clusterLabelLayout, clusterLabelScrim, CORE, corePosition, dotPositions, dotRadius, edgeEnds, UNASSIGNED, type Cluster, type LiveAgent } from './live-org-model';
+import { buildStatusByAlias, liveAgentsFromPlaced } from './org-showcase-model';
 import { colors, radius, spacing, themeMode, type as typeScale, weight } from './theme';
 import { Ionicons } from './icons';
 
@@ -28,10 +29,19 @@ function LegendDot(p: { color: string; label: string }) {
   </View>;
 }
 
-export default function LiveOrgMap(p: { cfg: HubConfig; data: AgentOrgData; placed: PlacedAgent[]; onOpenAgent?: (alias: string) => void }) {
+export default function LiveOrgMap(p: {
+  cfg: HubConfig;
+  data: AgentOrgData;
+  placed: PlacedAgent[];
+  /** 父页已拉到的实时状态，用于首帧与组织首页保持同一快照，避免闪 0（#5427）。 */
+  initialStatus?: ReadonlyMap<string, string>;
+  /** 架构图轮询刷新状态后同步回父页，保证切回组织首页时数字完全一致（#5427）。 */
+  onStatusUpdate?: (status: ReadonlyMap<string, string>) => void;
+  onOpenAgent?: (alias: string) => void;
+}) {
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [root, setRoot] = useState<string | null>(null);
-  const [status, setStatus] = useState<ReadonlyMap<string, string>>(new Map());
+  const [status, setStatus] = useState<ReadonlyMap<string, string>>(() => p.initialStatus ?? new Map());
   const [tasks, setTasks] = useState<HubTask[]>([]);
   const [now, setNow] = useState(() => Date.now());
   const [hover, setHover] = useState<string | null>(null);
@@ -44,7 +54,11 @@ export default function LiveOrgMap(p: { cfg: HubConfig; data: AgentOrgData; plac
         fetchTasks(p.cfg, { limit: TASK_LIMIT, skipStats: true }).catch(() => null),
       ]);
       if (!live) return;
-      if (st) setStatus(new Map((st.sessions ?? []).map(s => [s.alias, String(s.status ?? '')] as const)));
+      if (st) {
+        const next = buildStatusByAlias(st.sessions);
+        setStatus(next);
+        p.onStatusUpdate?.(next);
+      }
       if (tk) setTasks(tk.tasks ?? []);
       setNow(Date.now());
     };
@@ -56,10 +70,7 @@ export default function LiveOrgMap(p: { cfg: HubConfig; data: AgentOrgData; plac
   // 部门被删 / 换网络后停在不存在的部门上 → 回到整个组织。
   useEffect(() => { if (root && !p.data.departments.some(d => d.id === root)) setRoot(null); }, [root, p.data]);
 
-  const agents: LiveAgent[] = useMemo(() => p.placed.filter(a => !a.demo).map(a => {
-    const s = status.get(a.alias) ?? '';
-    return { alias: a.alias, departmentId: a.departmentId, online: !!s && s !== 'offline' };
-  }), [p.placed, status]);
+  const agents: LiveAgent[] = useMemo(() => liveAgentsFromPlaced(p.placed, status), [p.placed, status]);
   const W = size.w, H = Math.max(0, size.h);
   const clusters = useMemo(() => (W > 0 && H > 0 ? buildClusters(p.data.departments, agents, root, W, H, { unassigned: '未归属', direct: '直属' }) : []), [p.data.departments, agents, root, W, H]);
   const flow = useMemo(() => buildEdges(tasks, clusters, now, WINDOW_MS, TASK_LIMIT), [tasks, clusters, now]);

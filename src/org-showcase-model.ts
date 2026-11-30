@@ -16,6 +16,42 @@ export const isRunning = (a: Pick<PlacedAgent, 'lifecycleState'> & { updatedAt?:
   a.lifecycleState === 'active' && staleDays(a) === null;
 
 /**
+ * 实时会话状态优先级（#5427）：
+ * 同一 alias 在 `/api/status` 中若同时存在多条节点行（例如重装/换机后旧 offline 行与新在线行并存），
+ * 取更高优先级的状态，避免排在后面的 offline 行把在线 Agent 错盖为离线。
+ */
+export function statusPriority(status: string | null | undefined): number {
+  const s = (status ?? '').trim();
+  if (!s) return 0;
+  if (s === 'offline') return 1;
+  if (s === 'blocked' || s === 'error' || s === 'failed') return 4;
+  if (s === 'working' || s === 'running') return 3;
+  return 2;
+}
+
+/**
+ * 将 `/api/status` 会话列表规整为 `alias -> status` 映射（#5427）。
+ * 组织首页（PhoneChartCard / PhoneDepartmentList / OrgShowcase）与组织架构图（LiveOrgMap / LiveOrgMapNative）
+ * 统一经此函数构造状态表，确保同一份 `/api/status` 响应在两屏产生完全一致的在线判定。
+ */
+export function buildStatusByAlias(
+  sessions: readonly { alias?: string | null; status?: string | null }[] | null | undefined,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!sessions) return out;
+  for (const row of sessions) {
+    const alias = (row.alias ?? '').trim();
+    if (!alias) continue;
+    const status = String(row.status ?? '').trim();
+    const prev = out.get(alias);
+    if (prev === undefined || statusPriority(status) > statusPriority(prev)) {
+      out.set(alias, status);
+    }
+  }
+  return out;
+}
+
+/**
  * 统一在线/运行中口径（#5427）：
  * - 传入实时会话表 `statusByAlias`（含空表：加载中或全员离线）时，严格按与组织架构图
  *   （LiveOrgMap / LiveOrgMapNative）和服务器面板完全一致的实时口径判定：`!!s && s !== 'offline'`，
@@ -31,6 +67,22 @@ export function isAgentLive(
     return !!s && s !== 'offline';
   }
   return isRunning(a);
+}
+
+/**
+ * 将组织页 `placed` + 实时 `statusByAlias` 转为架构图（LiveOrgMap / LiveOrgMapNative）消费的列表（#5427）。
+ * 保留所有 `placed` 节点（含本次会话内调整过部门的 `demo: true` 行）并复用 `isAgentLive`，
+ * 保证组织首页与架构图的总数、部门计数及在线/在跑数严格一致。
+ */
+export function liveAgentsFromPlaced(
+  placed: readonly PlacedAgent[],
+  statusByAlias: ReadonlyMap<string, string>,
+): { alias: string; departmentId: string | null; online: boolean }[] {
+  return placed.map(a => ({
+    alias: a.alias,
+    departmentId: a.departmentId,
+    online: isAgentLive(a, statusByAlias),
+  }));
 }
 
 export type ShowcaseStats = { agents: number; departments: number; running: number; owners: number; unassigned: number };

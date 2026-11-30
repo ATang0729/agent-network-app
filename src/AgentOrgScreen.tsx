@@ -25,7 +25,7 @@ import OrgShowcase from './OrgShowcase';
 import LiveOrgMap from './LiveOrgMap';
 import LiveOrgMapNative, { nativeOrgMapActive } from './LiveOrgMapNative';
 import { attentionAgents, needsAttention, PHONE_AVATAR_STACK, phoneDeptFacts, phoneLevel, phoneSearch } from './org-phone-list';
-import { isAgentLive } from './org-showcase-model';
+import { buildStatusByAlias, isAgentLive } from './org-showcase-model';
 import { peekOrg, recallOrg, rememberOrg } from './swr-cache';
 import { mobileGlowActive } from './glow-mode';
 
@@ -159,7 +159,7 @@ function OrgBody(p: { cfg: HubConfig; networkId: string; phone: boolean; canMana
     let live = true;
     fetchScopedStatus(p.cfg).then(res => {
       if (!live) return;
-      setStatusByAlias(new Map((res?.sessions ?? []).map(s => [s.alias, String(s.status ?? '')] as const)));
+      setStatusByAlias(buildStatusByAlias(res?.sessions));
     }).catch(() => undefined);
     return () => { live = false; };
   }, [p.cfg, p.phone, attempt]);
@@ -319,9 +319,9 @@ function OrgBody(p: { cfg: HubConfig; networkId: string; phone: boolean; canMana
                   admin 2026-11-20「安卓端跟折叠屏也要跟电脑同步」：安卓用 react-native-svg 版（同一套几何/数据），
                   iOS 单独评估，暂不切；手机在 chart 视图里看到的就是这个图。 */}
               {nativeOrgMapActive()
-                ? <LiveOrgMapNative cfg={p.cfg} data={data} placed={placed} onOpenAgent={p.onOpenAgent} besideSidebar={!!p.fill} />
+                ? <LiveOrgMapNative cfg={p.cfg} data={data} placed={placed} initialStatus={p.phone ? statusByAlias : undefined} onStatusUpdate={p.phone ? setStatusByAlias : undefined} onOpenAgent={p.onOpenAgent} besideSidebar={!!p.fill} />
                 : (!p.phone && Platform.OS === 'web'
-                  ? <LiveOrgMap cfg={p.cfg} data={data} placed={placed} onOpenAgent={p.onOpenAgent} />
+                  ? <LiveOrgMap cfg={p.cfg} data={data} placed={placed} initialStatus={statusByAlias} onStatusUpdate={setStatusByAlias} onOpenAgent={p.onOpenAgent} />
                   : <OrgShowcase compact={!!p.phone} data={data} placed={placed} statusByAlias={p.phone ? statusByAlias : undefined} title={p.title ?? t('agentOrg.workspaceTitle')} onOpenDept={focusDept} onOpenAgent={p.onOpenAgent} />)}
             </View>
           ) : p.fill && view === 'members' && p.renderMembers ? (
@@ -611,7 +611,7 @@ function PhoneDepartmentList(p: { data: AgentOrgData; placed: PlacedAgent[]; onF
   // 只列一级部门；点进去是部门页（子部门 + 成员），不在一屏里摊开整棵树。
   const rows = phoneLevel(p.data, null);
   const unowned = phoneDeptFacts(p.placed, p.data, null, PHONE_AVATAR_STACK, p.statusByAlias);
-  const found = phoneSearch(p.data, p.placed, query);
+  const found = phoneSearch(p.data, p.placed, query, p.statusByAlias);
   const attention = attentionAgents(p.placed, p.statusByAlias);
   const sub = (f: { count: number; running: number }) => f.count === 0 ? t('agentOrg.phone.deptEmpty') : f.running > 0 ? t('agentOrg.phone.deptSub', f) : t('agentOrg.phone.deptSubIdle', f);
   const openAgent = (a: PlacedAgent) => p.onOpenAgent ? p.onOpenAgent(a.alias) : p.onFocus(a.departmentId);

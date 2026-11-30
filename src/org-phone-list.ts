@@ -4,7 +4,7 @@
 //   头像叠 3 个（在跑的排前面）+ 部门名 + 「N 个 Agent · M 个运行中」+ 箭头，不再是文件夹图标 + 一个光秃的数字。
 // 纯逻辑，不 import react-native。
 import { orgTree, type AgentOrgData, type PlacedAgent } from './agent-org-model';
-import { isAgentLive, isRunning } from './org-showcase-model';
+import { isAgentLive } from './org-showcase-model';
 import { childrenOf, subtreeIds } from './org-model';
 
 export interface PhoneDeptFacts {
@@ -65,12 +65,17 @@ export function attentionAgents(placed: readonly PlacedAgent[], statusByAlias: R
 export const PHONE_SEARCH_CAP = 30;
 
 /** Case-insensitive search over department names, agent aliases and owner names. Empty query ⇒ null (no search). */
-export function phoneSearch(data: AgentOrgData, placed: readonly PlacedAgent[], query: string) {
+export function phoneSearch(
+  data: AgentOrgData,
+  placed: readonly PlacedAgent[],
+  query: string,
+  statusByAlias?: ReadonlyMap<string, string> | null,
+) {
   const q = query.trim().toLowerCase();
   if (!q) return null;
   const departments = data.departments.filter(d => d.name.toLowerCase().includes(q)).slice(0, PHONE_SEARCH_CAP);
   const agents = placed.filter(a => a.alias.toLowerCase().includes(q) || (a.ownerName ?? '').toLowerCase().includes(q))
-    .sort((a, b) => Number(isRunning(b)) - Number(isRunning(a)) || a.alias.localeCompare(b.alias, 'zh'))
+    .sort((a, b) => Number(isAgentLive(b, statusByAlias)) - Number(isAgentLive(a, statusByAlias)) || a.alias.localeCompare(b.alias, 'zh'))
     .slice(0, PHONE_SEARCH_CAP);
   return { departments, agents };
 }

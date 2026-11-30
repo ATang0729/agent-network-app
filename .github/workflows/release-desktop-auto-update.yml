@@ -642,6 +642,11 @@ jobs:
           releaseBody: |-
             macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.
 
+            What's new in 0.2.651:
+
+            - 修复：Android 17 全面屏（Edge-to-Edge）下底部安全区不再被系统手势条盖住，登录页也一样；同时清掉启动期的「SafeAreaView 已废弃」告警。
+            - 修复：组织首页与组织架构图的「在跑」数字现在一致；服务器总数与任务「进行中」都补了口径说明（全库未归档，不是只算当前页）。
+
             What's new in 0.2.650:
 
             - 改进：账号页头像不再摊开成一个编辑区，收成一行「我的头像」，点开才编辑；图片地址默认收起。

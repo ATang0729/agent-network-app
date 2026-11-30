@@ -334,6 +334,10 @@ export interface HubNode extends TurnCapabilityReport {
   attrs_revision?: number;
   /** Hub ≥ .93(#2275):调用者能不能改这个节点的模式 —— 「权限」分区只在它为 true 时出现。 */
   viewer_can?: { permission_mode?: boolean } | null;
+  /** #5867 —— 节点是否连接外置/共享服务（如外置 Codex / 共享 OpenCode），暂不支持保险库授权。 */
+  external_secret_server?: boolean;
+  /** #5867 —— 节点重启后缺失的密钥名列表（仅对人类 owner/admin 投影，普通成员不可见）。 */
+  missing_secret_keys?: string[] | null;
   config_snapshot?: {
     turn_interrupt_capable?: boolean | null;
     turn_steer_capable?: boolean | null;
@@ -343,6 +347,7 @@ export interface HubNode extends TurnCapabilityReport {
     flags?: Record<string, unknown>;
     /** 节点上报的 OpenCode serve 地址（loopback）。多数节点还没报 → 界面写「端口未上报」。 */
     opencode_server?: string | null;
+    external_secret_server?: boolean;
   } | null;
   /**
    * #2293（admin 2026-10-25）—— 这台机器上的 OpenCode V2 服务器**自己上报**的模型 id 清单
@@ -2688,7 +2693,16 @@ export const createSecretGrantsApi = async (
     if (res.status === 501) return { ok: false, unsupported: true, error: '当前 Hub 尚未升级持久授权接口' };
     if (res.status === 403) return { ok: false, forbidden: true, error: '需要网络管理员权限' };
     const body = await readJsonOrNull(res);
-    if (!res.ok || !body || body.ok !== true) return { ok: false, error: String(body?.error ?? `HTTP ${res.status}`) };
+    if (!res.ok || !body || body.ok !== true) {
+      if (body?.error === 'grant_target_unsupported') {
+        const who = typeof body.alias === 'string' && body.alias.trim() ? `节点「${body.alias.trim()}」` : '该节点';
+        const msg = body.reason === 'claude_code_cli_unsupported'
+          ? `${who}为 claude-code-cli 直跑节点，暂不支持保险库自动授权（请直接在节点本地配置）`
+          : `${who}运行外置/共享服务，暂不支持保险库自动授权（请直接在对应服务端配置）`;
+        return { ok: false, error: msg };
+      }
+      return { ok: false, error: String(body?.error ?? `HTTP ${res.status}`) };
+    }
     return {
       ok: true,
       grants: Array.isArray(body.grants) ? body.grants : [],

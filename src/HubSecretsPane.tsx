@@ -28,6 +28,7 @@ import { scopedSecrets } from './scoped-secrets-api';
 import { validSecretKey } from './scoped-secrets';
 import {
   auditActionLabel,
+  countUnsupportedVaultNodes,
   deliveryModeLabel,
   distributeVaultKeyBatch,
   GRANT_TTL_PRESETS,
@@ -121,6 +122,7 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
   const [reloadKey, setReloadKey] = useState(0);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [targets, setTargets] = useState<VaultDistributeTarget[] | null>(null);
+  const [hiddenUnsupportedCount, setHiddenUnsupportedCount] = useState(0);
   const [targetsError, setTargetsError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [targetEnvName, setTargetEnvName] = useState('');
@@ -170,7 +172,9 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
     setTargetsError(null);
     try {
       const { nodes } = await fetchHubNodes(cfg);
-      setTargets(vaultTargetsFromHubNodes(nodes ?? []));
+      const list = nodes ?? [];
+      setTargets(vaultTargetsFromHubNodes(list));
+      setHiddenUnsupportedCount(countUnsupportedVaultNodes(list));
     } catch (e: any) {
       setTargetsError(String(e?.message || '读取节点列表失败'));
     }
@@ -601,6 +605,12 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
                       })}
                     </View>
                   )}
+
+                  {hiddenUnsupportedCount > 0 ? (
+                    <Text testID="hub-secrets-hidden-unsupported" style={styles.meta}>
+                      已自动隐藏 {hiddenUnsupportedCount} 个暂不支持保险库授权的节点（外置/共享服务或 claude-code-cli 直跑）
+                    </Text>
+                  ) : null}
 
                   {distNotice ? (
                     <Text testID={`hub-secret-notice-${row.key}`} style={{ color: colors.running, fontSize: type.small }}>{distNotice}</Text>

@@ -18,6 +18,22 @@ registerTranslations({
     '删除后，授权过的电脑会自动清掉它。以前手动复制过去的不会清，怀疑泄露请到服务商作废旧 Key。',
     'After deletion, authorized machines will remove it automatically. Previously hand-copied keys will not be removed; if leaked, revoke the old key at the provider.',
   ],
+  'hubToken.deleteAffectedLoading': [
+    '正在检查当前授权关联的节点…',
+    'Checking currently authorized nodes…',
+  ],
+  'hubToken.deleteAffectedList': [
+    '受影响的已授权目标（{count}）：{names}。注意：若节点 config.json 的 _envRef 仍引用此密钥，冷重启或宿主机重启时会因缺键启动失败，请先移除引用或重新授权。',
+    'Affected authorized targets ({count}): {names}. Note: if a node config.json _envRef still references this key, cold reboot or daemon restart will fail to boot—remove the reference or re-authorize first.',
+  ],
+  'hubToken.deleteAffectedNone': [
+    '当前无活跃授权节点。注意：若节点 config.json 的 _envRef 仍引用此密钥，冷重启时仍可能因缺键启动失败。',
+    'No active granted nodes right now. Note: if any node config.json _envRef still references this key, cold reboot may still fail to boot.',
+  ],
+  'hubToken.deleteAffectedFallback': [
+    '未能读取关联节点清单（可能是旧版 Hub 或网络波动）。注意：若节点 config.json 的 _envRef 仍引用此密钥，冷重启或宿主机重启时可能因缺键启动失败。',
+    'Could not load affected nodes (older Hub or network hiccup). Note: if any node config.json _envRef still references this key, cold reboot or daemon restart may fail to boot.',
+  ],
   'hubToken.learnMore': ['了解更多', 'Learn more'],
   'hubToken.hideMore': ['收起说明', 'Hide details'],
   'hubToken.deleteMoreDetail': [

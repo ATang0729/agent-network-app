@@ -130,12 +130,33 @@ export interface VaultDistributeTarget {
   online?: boolean;
 }
 
-/** 把 /api/nodes 列表整理成可授权分发的目标列表（宿主机 Daemon 置顶，其次普通节点）。 */
+/** #5867: 外置/共享服务节点与 claude-code-cli 直跑节点无法接管保险库授权，前端不列入可勾选目标。
+ *  注意：不得以 opencode_server 作为判据（私有 V2 共存节点同样会上报 opencode_server）。 */
+export function isVaultGrantUnsupportedNode(n: HubNode): boolean {
+  if (!n || n.role === 'host_supervisor') return false;
+  if (n.external_secret_server === true || n.config_snapshot?.external_secret_server === true) return true;
+  const rt = String(n.runtime ?? '').trim().toLowerCase();
+  if (rt === 'claude-code-cli') return true;
+  return false;
+}
+
+/** 统计被自动过滤的不支持保险库授权节点数量，供界面做温和提示。 */
+export function countUnsupportedVaultNodes(nodes: readonly HubNode[]): number {
+  let count = 0;
+  for (const n of nodes) {
+    if (!n?.node_id || !n.alias) continue;
+    if (isVaultGrantUnsupportedNode(n)) count += 1;
+  }
+  return count;
+}
+
+/** 把 /api/nodes 列表整理成可授权分发的目标列表（宿主机 Daemon 置顶，其次普通节点；自动排除不支持授权的节点）。 */
 export function vaultTargetsFromHubNodes(nodes: readonly HubNode[]): VaultDistributeTarget[] {
   const daemons: VaultDistributeTarget[] = [];
   const workers: VaultDistributeTarget[] = [];
   for (const n of nodes) {
     if (!n?.node_id || !n.alias) continue;
+    if (isVaultGrantUnsupportedNode(n)) continue;
     const isDaemon = n.role === 'host_supervisor';
     const online = n.lifecycle_state ? n.lifecycle_state !== 'stopped' && n.lifecycle_state !== 'offline' : undefined;
     if (isDaemon) {

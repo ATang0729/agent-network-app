@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { deleteHubSecretApi, updateSecretDeliveryModeApi, type HubConfig } from './api';
 import { deleteHubToken } from './hub-token-management-api';
-import { hubTokenInput, parseHubTokenNames } from './hub-token-management';
+import { hubTokenInput, parseHubTokenNames, summarizeAffectedGrantTargets } from './hub-token-management';
 let passed = 0;
 const test = async (name: string, run: () => void | Promise<void>) => { await run(); passed++; console.log(`PASS ${name}`); };
 await test('write names match Hub schema without changing secret bytes', () => {
@@ -81,4 +81,26 @@ await test('deleteHubSecretApi merges externalSignal, maps owner-only 403, and d
     globalThis.fetch = origFetch;
   }
 });
-console.log(`${passed}/4 Hub token core groups passed`);
+await test('#5867 (b): delete confirmation lists active granted nodes/daemons and warns about cold-reboot _envRef', () => {
+  const summary = summarizeAffectedGrantTargets([
+    { status: 'active', target_type: 'node', target_id: 'n_2', target_alias: 'worker-b' },
+    { status: 'active', target_type: 'node', target_id: 'n_2', target_alias: 'worker-b' }, // duplicate env alias
+    { status: 'active', target_type: 'daemon', target_id: 'd_1', target_alias: 'prod-host' },
+    { status: 'revoked', target_type: 'node', target_id: 'n_old', target_alias: 'revoked-node' },
+    { status: 'expired', target_type: 'node', target_id: 'n_exp', target_alias: 'expired-node' },
+    { status: 'active', target_type: 'node', target_id: 'n_1', target_alias: 'alpha' },
+  ], 2);
+  assert.equal(summary.total, 3);
+  assert.deepEqual(summary.shown, ['alpha', 'prod-host (Daemon)']);
+  assert.equal(summary.more, 1);
+
+  const read = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8');
+  const ui = read('./HubTokenManagementScreen.tsx');
+  assert(ui.includes('fetchSecretGrants(cfg, { key: confirmDelete })'));
+  assert(ui.includes('hub-token-delete-affected-${name}'));
+  const i18n = read('./i18n-hub-token-management.ts');
+  assert(i18n.includes('_envRef') && i18n.includes('冷重启'));
+  const secretsPane = read('./HubSecretsPane.tsx');
+  assert(secretsPane.includes('hub-secrets-hidden-unsupported') && secretsPane.includes('countUnsupportedVaultNodes'));
+});
+console.log(`${passed}/5 Hub token core groups passed`);

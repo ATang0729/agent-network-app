@@ -21,7 +21,9 @@ export function grantSyncStateLabel(syncState: SecretGrantSyncState, syncedVersi
     case 'synced': return `已同步 v${syncedVersion || vaultVersion}`;
     case 'pending_sync': return syncedVersion > 0 ? `待轮换 v${syncedVersion}→v${vaultVersion}（上线自动补发）` : '离线待补发（上线自动同步）';
     case 'pending_revoke': return '已吊销 · 待节点确认清理';
-    case 'revoked_cleaned': return '已吊销并清理';
+    case 'revoked_pending_idle': return '已吊销（等当前任务空闲后清进程）';
+    case 'revoked_pending_restart': return '已吊销（缓存已清，等节点重启生效）';
+    case 'revoked_cleaned': return '已吊销并清出进程';
     case 'expired': return '已过期';
     case 'shadowed': return '已同步但被节点外层环境变量遮蔽';
     case 'failed': return '同步失败';

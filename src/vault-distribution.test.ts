@@ -231,9 +231,13 @@ const cfg: HubConfig = { serverUrl: 'https://hub.example.invalid', token: 'utok_
     && grantSyncStateLabel('synced', 2, 2).includes('v2')
     && grantSyncStateLabel('pending_sync', 1, 2).includes('v1→v2')
     && grantSyncStateLabel('pending_revoke', 2, 2).includes('清理')
+    && grantSyncStateLabel('revoked_pending_idle', 0, 2).includes('空闲')
+    && grantSyncStateLabel('revoked_pending_restart', 0, 2).includes('重启')
+    && grantSyncStateLabel('revoked_cleaned', 0, 2).includes('清出进程')
     && auditActionLabel('grant_create') === '创建授权'
     && auditActionLabel('secret_policy_update') === '更新存储策略'
     && auditActionLabel('vault_upsert') === '录入/轮换密钥'
+    && auditActionLabel('vault_delete') === '删除保险库密钥'
     && deliveryModeLabel('memory_only').includes('绝不落盘')
     && deliveryModeLabel('disk_0600').includes('0600'));
 }

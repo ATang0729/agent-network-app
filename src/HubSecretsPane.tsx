@@ -22,6 +22,8 @@ import {
   type SecretGrantRecord,
 } from './api';
 import { hubSecretUpdatedAt, hubSecretsView } from './hub-secrets';
+import { currentNetworkRow } from './user-admin';
+import { fetchAuthMe } from './user-admin-api';
 import { scopedSecrets } from './scoped-secrets-api';
 import { validSecretKey } from './scoped-secrets';
 import {
@@ -132,6 +134,7 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
   const [grantsSupported, setGrantsSupported] = useState<boolean>(true);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [updatingPolicyKey, setUpdatingPolicyKey] = useState<string | null>(null);
+  const [isOwner, setIsOwner] = useState(true);
   const [auditOpen, setAuditOpen] = useState(false);
   const [auditLogs, setAuditLogs] = useState<SecretAuditEntry[] | null>(null);
   const distCtrl = useRef<AbortController | null>(null);
@@ -146,6 +149,17 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
     void fetchHubSecrets(cfg, { includeGrants: true }).then(r => { if (!cancel) setResult(r); });
     return () => { cancel = true; };
   }, [cfg.serverUrl, cfg.token, cfg.networkId, reloadKey]);
+
+  useEffect(() => {
+    let active = true;
+    void fetchAuthMe(cfg).then(me => {
+      if (!active) return;
+      const netId = cfg.networkId || (typeof me.current_network === 'string' ? me.current_network : me.current_network?.network_id);
+      const row = currentNetworkRow(me, netId);
+      if (row?.member_role) setIsOwner(row.member_role === 'owner');
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [cfg.serverUrl, cfg.token, cfg.networkId]);
 
   const loadTargets = useCallback(async () => {
     setTargetsError(null);
@@ -316,8 +330,8 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
       if (res.ok) {
         setDistNotice(
           nextMode === 'memory_only'
-            ? `已切换为高敏纯内存态（v${res.version}）：已通知 ${res.notified_count} 个在线节点擦除磁盘缓存并仅驻留内存。`
-            : `已切换为 0600 本地缓存（v${res.version}）：已通知 ${res.notified_count} 个在线节点同步更新。`,
+            ? `已切换为高敏纯内存态（v${res.version}）：已向 ${res.notified_count} 个关联目标推送擦除磁盘缓存通知（离线节点将在上线后生效）。`
+            : `已切换为 0600 本地缓存（v${res.version}）：已向 ${res.notified_count} 个关联目标推送更新通知（离线节点将在上线后生效）。`,
         );
         void loadGrantsForKey(vaultKey);
         setReloadKey(k => k + 1);
@@ -350,8 +364,7 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
         >
           <Text style={styles.entryTitle}>添加 / 替换密钥 → Hub 令牌</Text>
           <Text style={styles.entryHint}>
-            密钥的写入在「Hub 令牌 · API 密钥库」（需要网络所有者或管理员权限）。
-            这一页只是回读与授权分发，看到下面没有的 key，就去那一页添加；在那里替换密钥后，已授权节点会自动滚动轮换。
+            密钥的写入与删除在「Hub 令牌 · API 密钥库」（仅网络所有者 Owner）；本页的只读回读与授权分发需网络所有者或管理员权限，看到下面没有的 key 可前往该页添加，替换密钥后已授权节点会自动滚动轮换。
           </Text>
         </Pressable>
         {view.kind === 'loading' ? <ActivityIndicator testID="hub-secrets-loading" /> : null}
@@ -405,17 +418,21 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
                           <Text style={styles.keyName}>节点存储策略：{deliveryModeLabel(row.delivery_mode)}</Text>
                           <Text style={styles.meta}>
                             {row.delivery_mode === 'memory_only'
-                              ? '高敏模式：节点仅驻留内存、绝不写盘，重启时自动凭授权向 ANet Hub 端到端加密重拉。'
+                              ? '高敏模式：节点仅驻留内存、绝不写盘，重启时凭授权经 X25519 信封加密向 ANet Hub 重拉（防被动代理/日志窥探；切回本地缓存需 Owner 权限）。'
                               : '标准模式：写入节点 0600 隔离缓存，断网重启仍可用；可一键升级为纯内存态。'}
                           </Text>
                         </View>
                         <Pressable
                           testID={`hub-secret-policy-toggle-${row.key}`}
-                          disabled={updatingPolicyKey === row.key || distributing}
+                          disabled={updatingPolicyKey === row.key || distributing || (row.delivery_mode === 'memory_only' && !isOwner)}
                           onPress={() => void handleToggleDeliveryMode(row.key, row.delivery_mode === 'memory_only' ? 'memory_only' : 'disk_0600')}
                         >
-                          <Text style={styles.link}>
-                            {updatingPolicyKey === row.key ? '切换中…' : row.delivery_mode === 'memory_only' ? '切回本地缓存' : '切为纯内存态'}
+                          <Text style={row.delivery_mode === 'memory_only' && !isOwner ? styles.meta : styles.link}>
+                            {updatingPolicyKey === row.key
+                              ? '切换中…'
+                              : row.delivery_mode === 'memory_only'
+                                ? (isOwner ? '切回本地缓存' : '仅 Owner 可切回')
+                                : '切为纯内存态'}
                           </Text>
                         </Pressable>
                       </View>
@@ -436,33 +453,49 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
                       ) : grants.length === 0 ? (
                         <Text style={styles.meta}>暂未持久化授权给任何节点或 Daemon。</Text>
                       ) : (
-                        grants.map(g => (
-                          <View key={g.grant_id} testID={`hub-secret-grant-${g.grant_id}`} style={styles.grantRow}>
-                            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                              <Text style={styles.keyName}>
-                                {g.target_alias || g.target_id}
-                                {g.target_type === 'daemon' ? '（Daemon）' : ''}
-                                {g.target_env_name !== g.vault_key ? ` → ${g.target_env_name}` : ''}
-                              </Text>
-                              <Text style={{
-                                fontSize: type.small,
-                                color: g.sync_state === 'synced' ? colors.running : g.sync_state === 'failed' || g.sync_state === 'shadowed' ? colors.blocked : colors.textSecondary,
-                              }}>
-                                {grantSyncStateLabel(g.sync_state, g.synced_version, g.vault_version)}
-                                {g.expires_at ? ` · 到期 ${hubSecretUpdatedAt(g.expires_at)}` : ''}
-                              </Text>
+                        grants.map(g => {
+                          const childSummary = g.target_type === 'daemon' && Array.isArray(g.child_states) && g.child_states.length > 0
+                            ? g.status === 'active'
+                              ? ` · ${g.child_states.filter(c => c.sync_state === 'synced').length}/${g.child_states.length} 子节点已同步`
+                              : ` · ${g.child_states.filter(c => c.sync_state === 'revoked_cleaned' || c.sync_state === 'expired').length}/${g.child_states.length} 子节点已清出`
+                            : '';
+                          const stateColor = g.sync_state === 'synced'
+                            ? colors.running
+                            : (
+                              g.sync_state === 'failed'
+                              || g.sync_state === 'shadowed'
+                              || g.sync_state === 'pending_revoke'
+                              || g.sync_state === 'revoked_pending_idle'
+                              || g.sync_state === 'revoked_pending_restart'
+                            )
+                              ? colors.blocked
+                              : colors.textSecondary;
+                          return (
+                            <View key={g.grant_id} testID={`hub-secret-grant-${g.grant_id}`} style={styles.grantRow}>
+                              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                                <Text style={styles.keyName}>
+                                  {g.target_alias || g.target_id}
+                                  {g.target_type === 'daemon' ? '（Daemon）' : ''}
+                                  {g.target_env_name !== g.vault_key ? ` → ${g.target_env_name}` : ''}
+                                </Text>
+                                <Text style={{ fontSize: type.small, color: stateColor }}>
+                                  {grantSyncStateLabel(g.sync_state, g.synced_version, g.vault_version)}
+                                  {childSummary}
+                                  {g.expires_at ? ` · 到期 ${hubSecretUpdatedAt(g.expires_at)}` : ''}
+                                </Text>
+                              </View>
+                              {g.status === 'active' ? (
+                                <Pressable
+                                  testID={`hub-secret-revoke-${g.grant_id}`}
+                                  disabled={revokingId === g.grant_id}
+                                  onPress={() => void handleRevoke(g)}
+                                >
+                                  <Text style={styles.dangerLink}>{revokingId === g.grant_id ? '吊销中…' : '撤销'}</Text>
+                                </Pressable>
+                              ) : null}
                             </View>
-                            {g.status === 'active' ? (
-                              <Pressable
-                                testID={`hub-secret-revoke-${g.grant_id}`}
-                                disabled={revokingId === g.grant_id}
-                                onPress={() => void handleRevoke(g)}
-                              >
-                                <Text style={styles.dangerLink}>{revokingId === g.grant_id ? '吊销中…' : '撤销'}</Text>
-                              </Pressable>
-                            ) : null}
-                          </View>
-                        ))
+                          );
+                        })
                       )}
                     </View>
                   ) : null}
@@ -485,7 +518,7 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
 
                   {grantsSupported ? (
                     <View style={{ gap: 4 }}>
-                      <Text style={styles.meta}>授权有效期（TTL，到期自动吊销清理）：</Text>
+                      <Text style={styles.meta}>授权有效期（TTL，到期后 Hub 自动扫描吊销并通知在线节点清理，离线节点上线后清理）：</Text>
                       <View style={styles.ttlRow}>
                         {GRANT_TTL_PRESETS.map(p => {
                           const active = ttlSeconds === p.seconds;

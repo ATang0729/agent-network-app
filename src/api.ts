@@ -2574,10 +2574,22 @@ export type SecretGrantSyncState =
   | 'synced'
   | 'pending_sync'
   | 'pending_revoke'
+  | 'revoked_pending_idle'
+  | 'revoked_pending_restart'
   | 'revoked_cleaned'
   | 'expired'
   | 'shadowed'
   | 'failed';
+
+export interface SecretGrantChildState {
+  node_id: string;
+  alias: string | null;
+  synced_version: number;
+  sync_state: SecretGrantSyncState;
+  last_activation: string | null;
+  last_error: string | null;
+  last_synced_at: number | null;
+}
 
 export interface SecretGrantRecord {
   grant_id: string;
@@ -2601,6 +2613,7 @@ export interface SecretGrantRecord {
   created_at: number;
   updated_at: number;
   last_synced_at: number | null;
+  child_states?: SecretGrantChildState[];
 }
 
 export interface SecretAuditEntry {
@@ -2707,11 +2720,20 @@ export const revokeSecretGrantApi = async (
   }
 };
 
+function secretForbiddenText(code?: unknown, ownerOnlyDefault = false): string {
+  switch (code) {
+    case 'secret_owner_only': return '仅网络所有者（Owner）可执行此操作';
+    case 'secret_admin_required': return '需要网络管理员或所有者权限';
+    case 'user_token_required': return '仅人类账号可执行此操作，节点令牌不可调用';
+    default: return ownerOnlyDefault ? '仅网络所有者（Owner）可执行此操作' : '需要网络管理员或所有者权限';
+  }
+}
+
 export const updateSecretDeliveryModeApi = async (
   cfg: HubConfig,
   key: string,
   deliveryMode: SecretDeliveryMode,
-): Promise<{ ok: true; key: string; version: number; delivery_mode: SecretDeliveryMode; notified_count: number } | { ok: false; error: string; unsupported?: boolean }> => {
+): Promise<{ ok: true; key: string; version: number; delivery_mode: SecretDeliveryMode; notified_count: number } | { ok: false; error: string; unsupported?: boolean; forbidden?: boolean }> => {
   const qs = cfg.networkId ? `?network_id=${encodeURIComponent(cfg.networkId)}` : '';
   try {
     const res = await withTimeout(signal =>
@@ -2724,10 +2746,13 @@ export const updateSecretDeliveryModeApi = async (
     );
     if (res.status === 404 || res.status === 501) {
       const body = await readJsonOrNull(res);
-      if (body?.error === 'vault_key_missing') return { ok: false, error: 'vault_key_missing' };
+      if (body?.error === 'vault_key_missing') return { ok: false, error: 'ANet Hub 保险库中不存在该密钥' };
       return { ok: false, unsupported: true, error: '当前 Hub 尚未支持存储策略切换' };
     }
     const body = await readJsonOrNull(res);
+    if (res.status === 403) {
+      return { ok: false, forbidden: true, error: secretForbiddenText(body?.error, deliveryMode === 'disk_0600') };
+    }
     if (!res.ok || !body || body.ok !== true) return { ok: false, error: String(body?.error ?? `HTTP ${res.status}`) };
     return {
       ok: true,
@@ -2754,22 +2779,29 @@ export const deleteHubSecretApi = async (
   const qs = cfg.networkId ? `?network_id=${encodeURIComponent(cfg.networkId)}` : '';
   try {
     const res = await withTimeout(signal => {
-      if (externalSignal) {
-        if (externalSignal.aborted) {
-          const ctrl = new AbortController();
-          ctrl.abort();
-          return appFetch(`${cfg.serverUrl}/api/secrets/${encodeURIComponent(key)}${qs}`, {
-            method: 'DELETE',
-            headers: headers(cfg),
-            signal: ctrl.signal,
-          });
-        }
-        externalSignal.addEventListener('abort', () => {}, { once: true });
+      if (!externalSignal) {
+        return appFetch(`${cfg.serverUrl}/api/secrets/${encodeURIComponent(key)}${qs}`, {
+          method: 'DELETE',
+          headers: headers(cfg),
+          signal,
+        });
+      }
+      // P2-8: Combine timeout signal and caller externalSignal cleanly so neither bypasses the other.
+      const merged = new AbortController();
+      const onAbort = () => merged.abort();
+      if (signal.aborted || externalSignal.aborted) {
+        merged.abort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+        externalSignal.addEventListener('abort', onAbort, { once: true });
       }
       return appFetch(`${cfg.serverUrl}/api/secrets/${encodeURIComponent(key)}${qs}`, {
         method: 'DELETE',
         headers: headers(cfg),
-        signal: externalSignal ?? signal,
+        signal: merged.signal,
+      }).finally(() => {
+        signal.removeEventListener('abort', onAbort);
+        externalSignal.removeEventListener('abort', onAbort);
       });
     });
     const body = await readJsonOrNull(res);
@@ -2783,7 +2815,7 @@ export const deleteHubSecretApi = async (
       return { ok: false, code: 'unsupported', error: '当前 Hub 尚未升级至支持删除密钥的版本' };
     }
     if (res.status === 403) {
-      return { ok: false, code: 'forbidden', error: String(body?.error ?? '需要网络所有者或管理员权限') };
+      return { ok: false, code: 'forbidden', error: secretForbiddenText(body?.error, true) };
     }
     if (res.status === 409 && body?.error === 'vault_key_in_use_by_provider') {
       const providers = Array.isArray(body?.providers)

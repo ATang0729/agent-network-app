@@ -21,12 +21,15 @@ export async function deleteHubToken(
   key: string,
   signal: AbortSignal,
 ): Promise<
-  | { ok: true; names: string[]; revoked_grants: number; notified_count: number }
+  | { ok: true; names: string[] | null; refreshFailed?: boolean; revoked_grants: number; notified_count: number }
   | Extract<DeleteHubSecretResult, { ok: false }>
 > {
   const res = await deleteHubSecretApi(cfg, key, signal);
   if (!res.ok) return res;
   const names = await readHubTokenNames(cfg, signal);
-  if (names === null) return { ok: false, code: 'error', error: '删除后刷新列表失败，请点击刷新确认' };
+  if (names === null) {
+    // P2-8: Deletion itself already succeeded on Hub; never misreport it as failed!
+    return { ok: true, names: null, refreshFailed: true, revoked_grants: res.revoked_grants, notified_count: res.notified_count };
+  }
   return { ok: true, names, revoked_grants: res.revoked_grants, notified_count: res.notified_count };
 }

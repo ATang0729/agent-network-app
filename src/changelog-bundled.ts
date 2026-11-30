@@ -5,6 +5,11 @@
 export const BUNDLED_RELEASE_BODY: string = [
   "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.",
   "",
+  "What's new in 0.2.648:",
+  "",
+  "- 改进：长会话更流畅——超长消息默认折叠成「展开全文」，滚动时只渲染看得见的几屏，往上翻不再整页重画。",
+  "- 新功能：节点在等 CLI 选项时（比如问是否信任目录、提示有更新、需要登录），节点详情与聊天页会显示出来是什么在等、原文摘要与时间，并提示需要在对应机器上手动选择。",
+  "",
   "What's new in 0.2.647:",
   "",
   "- 新功能：密钥可以写描述了，令牌页能看到每个密钥是做什么用的；描述里如果出现密钥本身会被拒绝保存。",

@@ -5,6 +5,10 @@
 export const BUNDLED_RELEASE_BODY: string = [
   "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.",
   "",
+  "What's new in 0.2.645:",
+  "",
+  "- 新功能：Hub 令牌页可以安全删除密钥了——删除前有二次确认，会提示还有哪些 Provider 在引用它，删除后相关授权一并吊销。",
+  "",
   "What's new in 0.2.644:",
   "",
   "- 修复：Word / Excel / PowerPoint 附件（还有 PDF、压缩包、图片、音视频）不再被当成文本预览而报错，直接按文件卡片打开。",

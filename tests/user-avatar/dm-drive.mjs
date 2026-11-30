@@ -31,6 +31,12 @@ try {
     }, { humanUrl, nodeUrl });
     const page = await context.newPage();
     await page.goto(web.url);
+    const peopleHeader = page.getByTestId('people-header').first();
+    await peopleHeader.waitFor({ timeout: 30000 });
+    if ((await page.getByTestId('person-row-示例-A').count()) === 0) {
+      await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
+      await peopleHeader.click();
+    }
     const row = page.getByTestId('person-row-示例-A').first();
     await row.waitFor({ timeout: 30000 });
     const listImage = await row.locator('[style*="background-image"]').first().evaluate(el => el.style.backgroundImage);

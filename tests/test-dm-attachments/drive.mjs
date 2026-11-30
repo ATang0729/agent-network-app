@@ -93,6 +93,12 @@ const open = async (who, { phone = false } = {}) => {
   return { ctx, page };
 };
 const openDm = async (page, peer) => {
+  const peopleHeader = page.locator(tid('people-header')).first();
+  await peopleHeader.waitFor({ timeout: 30_000 });
+  if ((await page.locator(tid(`person-row-dm_${peer}`)).count()) === 0) {
+    await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
+    await peopleHeader.click();
+  }
   const row = page.locator(tid(`person-row-dm_${peer}`)).first();
   await row.waitFor({ timeout: 30_000 });
   await row.click();

@@ -9,11 +9,15 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { parseCollapsed } from './agents-list';
 import { GROUP_BY_KEY, parseGroupBy, type GroupBy } from './agent-list-grouping';
 import { parseConversationTab, type ConversationTab } from './conversation-tab';
+import { applyPeopleDefaultFolded } from './human-dm';
 import { parseStoredListWidth, parseStoredTwoPanePrefs, type TwoPanePrefsByBucket } from './wide-layout';
 
 export const LIST_WIDTH_KEY = 'agent_list_pane_width_v1';
 export const TWO_PANE_PREFS_KEY = 'agent_list_two_pane_prefs_v2';
 export const COLLAPSED_KEY = 'agent_list_collapsed_v1';
+// admin 2026-11-30 (#5885):「人员」区块默认折叠。老设备从未存过此标记时自动并入 PEOPLE_GROUP_KEY，
+// 一旦用户手动切换并落盘就写 '1'，之后永久记住用户偏好（展开或收起）。
+export const PEOPLE_DEFAULT_FOLDED_KEY = 'agent_list_people_default_folded_v1';
 export const CONVERSATION_TAB_KEY = 'agent_list_tab_v1';
 // 折叠屏 / 平板左侧导航的形态:纯图标(对齐桌面,0.296 起的默认)还是「图标 + 文字」。
 // admin 2026-10-24 问「跟桌面端不太一样」,但这是口味问题,给个开关比替他决定好。
@@ -30,7 +34,7 @@ export const LEGION3D_SPIN_KEY = 'agent_list_legion3d_spin_v1';
 export type RailLabels = 'icons' | 'labels';
 const PREFS_FILE = () => `${FileSystem.documentDirectory}agent_list_prefs_v1.json`;
 
-type Prefs = { [LIST_WIDTH_KEY]?: string; [TWO_PANE_PREFS_KEY]?: string; [COLLAPSED_KEY]?: string; [CONVERSATION_TAB_KEY]?: string; [RAIL_LABELS_KEY]?: string; [LEGION3D_OPEN_KEY]?: string; [LEGION3D_FOCUS_KEY]?: string; [LEGION3D_SPEED_KEY]?: string; [LEGION3D_SPIN_KEY]?: string; [GROUP_BY_KEY]?: string };
+type Prefs = { [LIST_WIDTH_KEY]?: string; [TWO_PANE_PREFS_KEY]?: string; [COLLAPSED_KEY]?: string; [PEOPLE_DEFAULT_FOLDED_KEY]?: string; [CONVERSATION_TAB_KEY]?: string; [RAIL_LABELS_KEY]?: string; [LEGION3D_OPEN_KEY]?: string; [LEGION3D_FOCUS_KEY]?: string; [LEGION3D_SPEED_KEY]?: string; [LEGION3D_SPIN_KEY]?: string; [GROUP_BY_KEY]?: string };
 
 const webStorage = (): Storage | null => {
   try {
@@ -60,17 +64,28 @@ async function readKey(key: keyof Prefs): Promise<string | null> {
   return (await readNative())[key] ?? null;
 }
 
-function writeKey(key: keyof Prefs, value: string): Promise<void> {
+function writeKeys(entries: Partial<Prefs>): Promise<void> {
   const ls = webStorage();
-  if (ls) { try { ls.setItem(key, value); } catch { /* session only */ } return Promise.resolve(); }
+  if (ls) {
+    try {
+      for (const [k, v] of Object.entries(entries)) {
+        if (typeof v === 'string') ls.setItem(k, v);
+      }
+    } catch { /* session only */ }
+    return Promise.resolve();
+  }
   const next = nativeWrite.then(async () => {
     if (!FileSystem.documentDirectory) return;
     const prefs = await readNative();
-    prefs[key] = value;
+    Object.assign(prefs, entries);
     await FileSystem.writeAsStringAsync(PREFS_FILE(), JSON.stringify(prefs));
   }).catch(() => { /* session only */ });
   nativeWrite = next;
   return next;
+}
+
+function writeKey(key: keyof Prefs, value: string): Promise<void> {
+  return writeKeys({ [key]: value });
 }
 
 export const parseRailLabels = (v: string | null | undefined): RailLabels => (v === 'labels' ? 'labels' : 'icons');
@@ -135,8 +150,12 @@ export const loadTwoPanePrefs = async (): Promise<TwoPanePrefsByBucket> => {
 export const saveTwoPanePrefs = (prefs: TwoPanePrefsByBucket): Promise<void> =>
   writeKey(TWO_PANE_PREFS_KEY, JSON.stringify(prefs));
 
-export const loadCollapsedGroups = async (): Promise<string[]> => parseCollapsed(await readKey(COLLAPSED_KEY));
-export const saveCollapsedGroups = (titles: readonly string[]): Promise<void> => writeKey(COLLAPSED_KEY, JSON.stringify(parseCollapsed([...titles])));
+export const loadCollapsedGroups = async (): Promise<string[]> => {
+  const saved = parseCollapsed(await readKey(COLLAPSED_KEY));
+  return applyPeopleDefaultFolded(saved, await readKey(PEOPLE_DEFAULT_FOLDED_KEY));
+};
+export const saveCollapsedGroups = (titles: readonly string[]): Promise<void> =>
+  writeKeys({ [COLLAPSED_KEY]: JSON.stringify(parseCollapsed([...titles])), [PEOPLE_DEFAULT_FOLDED_KEY]: '1' });
 
 // 「全部 / 未读」(conversation-tab.ts),每台设备各记各的。
 // 手机上打开会话会卸载列表,回来时重新挂载:内存里留一份上次的值,重新挂载那一帧就用它,

@@ -116,9 +116,15 @@ async function open(vp, viewport, ua, withPresence) {
   const ctx = await browser.newContext({ viewport, userAgent: ua, deviceScaleFactor: 2, locale: 'zh-CN' });
   const page = await ctx.newPage();
   page.on('pageerror', e => console.log('PAGEERROR', e.message.split('\n')[0]));
-  await page.addInitScript(() => { try { localStorage.setItem('theme_mode_v1', 'light'); localStorage.setItem('anet.language.v1', 'zh'); localStorage.removeItem('agent_list_collapsed_v1'); } catch {} });
+  await page.addInitScript(() => { try { localStorage.setItem('theme_mode_v1', 'light'); localStorage.setItem('anet.language.v1', 'zh'); localStorage.removeItem('agent_list_collapsed_v1'); localStorage.removeItem('agent_list_people_default_folded_v1'); } catch {} });
   await page.addInitScript(initScript, { withPresence });
   await page.goto(`${web.url}?safeAreaSim=0,0,0,0`);
+  const peopleHeader = page.locator(tid('people-header')).first();
+  await peopleHeader.waitFor({ timeout: 30000 }).catch(() => {});
+  if ((await page.locator('[data-testid^="person-row-"]').count()) === 0) {
+    await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
+    await peopleHeader.click().catch(() => {});
+  }
   await page.locator('[data-testid^="person-row-"]').first().waitFor({ timeout: 30000 }).catch(() => {});
   await sleep(800);
   return { ctx, page };

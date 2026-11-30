@@ -202,6 +202,13 @@ async function run(tag, viewport, ua, phone) {
   await back();
 
   // 7 私信发失败 → 不清
+  const peopleHeader = page.locator(tid('people-header')).first();
+  if (await peopleHeader.waitFor({ timeout: 10000 }).then(() => true, () => false)) {
+    if ((await page.locator(tid(`person-row-${PEER}`)).count()) === 0) {
+      await peopleHeader.scrollIntoViewIfNeeded().catch(() => {});
+      await peopleHeader.click().catch(() => {});
+    }
+  }
   const person = page.locator(tid(`person-row-${PEER}`)).first();
   const hasPerson = await person.waitFor({ timeout: 10000 }).then(() => true, () => false);
   ck(tag, '7 人员行在(私信用例的前提)', hasPerson);

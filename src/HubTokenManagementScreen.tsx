@@ -2,8 +2,15 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, View, useWindowDimensions } from 'react-native';
 import { fetchSecretGrants, type HubConfig } from './api';
 import { Text, TextInput } from './ui-text';
-import { deleteHubToken, readHubTokenNames, saveHubToken } from './hub-token-management-api';
-import { hubTokenInput, summarizeAffectedGrantTargets, type AffectedGrantTargetsSummary } from './hub-token-management';
+import { deleteHubToken, readHubTokenDescriptions, readHubTokenNames, saveHubToken, saveHubTokenDescription } from './hub-token-management-api';
+import {
+  descriptionLooksLikeSecret,
+  hubTokenInput,
+  MAX_HUB_TOKEN_DESCRIPTION_LEN,
+  normalizeHubTokenDescription,
+  summarizeAffectedGrantTargets,
+  type AffectedGrantTargetsSummary,
+} from './hub-token-management';
 import { confusableSecretGroups, confusableSecretName, isInConfusableGroup } from './secret-name-hints';
 import { providerWriteTransportAllowed, providerHttpWarning } from './daemon-provider-management-api';
 import { buttonStyle, buttonTextStyle } from './elevation';
@@ -23,7 +30,10 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
   const [ownerState, setOwnerState] = useState<'loading' | 'owner' | 'not_owner' | 'legacy_unknown' | 'error'>('loading');
   const canDelete = ownerState === 'owner';
   const canWrite = ownerState === 'owner' || ownerState === 'legacy_unknown';
-  const [key, setKey] = useState(''); const [value, setValue] = useState('');
+  const [descriptions, setDescriptions] = useState<Record<string, string>>({});
+  const [key, setKey] = useState(''); const [value, setValue] = useState(''); const [description, setDescription] = useState('');
+  const [editingDescKey, setEditingDescKey] = useState<string | null>(null);
+  const [editingDescValue, setEditingDescValue] = useState('');
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [deleteAffected, setDeleteAffected] = useState<
     | { kind: 'idle' }
@@ -38,13 +48,20 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
   const secure = providerWriteTransportAllowed(cfg.serverUrl);
   // 只差大小写/下划线的名字（TM_PAT 与 TMPAT）会让人以为在加一个新钥匙：标出来，让人自己确认。
   const confusableGroups = useMemo(() => confusableSecretGroups(names ?? []), [names]);
+  const formDescLeak = useMemo(() => descriptionLooksLikeSecret(description), [description]);
+  const formDescTooLong = (normalizeHubTokenDescription(description)?.length ?? 0) > MAX_HUB_TOKEN_DESCRIPTION_LEN;
+  const inlineDescLeak = useMemo(() => descriptionLooksLikeSecret(editingDescValue), [editingDescValue]);
+  const inlineDescTooLong = (normalizeHubTokenDescription(editingDescValue)?.length ?? 0) > MAX_HUB_TOKEN_DESCRIPTION_LEN;
   const refresh = async () => {
     if (locked.current) return;
     current.current?.abort(); const ctrl = new AbortController(); current.current = ctrl;
-    setLoading(true); setNames(null); setConfirmDelete(null); setNote(''); setNoteText('');
-    const rows = await readHubTokenNames(cfg, ctrl.signal);
+    setLoading(true); setNames(null); setConfirmDelete(null); setEditingDescKey(null); setNote(''); setNoteText('');
+    const [rows, descMap] = await Promise.all([
+      readHubTokenNames(cfg, ctrl.signal),
+      readHubTokenDescriptions(cfg),
+    ]);
     if (!live.current || ctrl.signal.aborted) return;
-    setNames(rows); setLoading(false); if (rows === null) setNote('hubToken.failed');
+    setNames(rows); setDescriptions(descMap); setLoading(false); if (rows === null) setNote('hubToken.failed');
   };
   useEffect(() => { live.current = true; void refresh(); return () => { live.current = false; current.current?.abort(); }; }, []);
   useEffect(() => {
@@ -81,26 +98,78 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
     return () => { cancelled = true; };
   }, [confirmDelete, canDelete, cfg.serverUrl, cfg.token, cfg.networkId]);
   const save = async () => {
-    if (locked.current || !secure || !canWrite || names === null || !hubTokenInput(key, value)) return;
+    const parsed = hubTokenInput(key, value);
+    if (locked.current || !secure || !canWrite || names === null || !parsed || formDescLeak || formDescTooLong) return;
     current.current?.abort(); const ctrl = new AbortController(); current.current = ctrl;
-    locked.current = true; setBusy(true); setConfirmDelete(null); setNote('hubToken.saving'); setNoteText('');
+    locked.current = true; setBusy(true); setConfirmDelete(null); setEditingDescKey(null); setNote('hubToken.saving'); setNoteText('');
     let captured = value; setValue('');
+    const nextDesc = normalizeHubTokenDescription(description);
+    const prevDesc = descriptions[parsed.key] ?? null;
     try {
-      const rows = await saveHubToken(cfg, key, captured, ctrl.signal);
+      const rows = await saveHubToken(cfg, parsed.key, captured, ctrl.signal);
       if (!live.current || ctrl.signal.aborted) return;
-      setNote(rows ? 'hubToken.saved' : 'hubToken.failed'); if (rows) setNames(rows);
+      if (!rows) {
+        setNote('hubToken.failed');
+        return;
+      }
+      setNames(rows);
+      if (nextDesc !== prevDesc) {
+        const metaRes = await saveHubTokenDescription(cfg, parsed.key, description, ctrl.signal);
+        if (!live.current || ctrl.signal.aborted) return;
+        if (metaRes.ok) {
+          setDescriptions(prev => {
+            const copy = { ...prev };
+            if (metaRes.description) copy[parsed.key] = metaRes.description;
+            else delete copy[parsed.key];
+            return copy;
+          });
+          setNote('hubToken.saved');
+        } else {
+          setNote('');
+          setNoteText(t('hubToken.savedDescriptionWarn', { reason: metaRes.error }));
+        }
+      } else {
+        setNote('hubToken.saved');
+      }
     } finally { captured = ''; locked.current = false; if (live.current) setBusy(false); }
+  };
+  const saveInlineDescription = async (targetName: string) => {
+    if (locked.current || !secure || !canDelete || inlineDescLeak || inlineDescTooLong) return;
+    current.current?.abort(); const ctrl = new AbortController(); current.current = ctrl;
+    locked.current = true; setBusy(true); setNote('hubToken.savingDescription'); setNoteText('');
+    try {
+      const res = await saveHubTokenDescription(cfg, targetName, editingDescValue, ctrl.signal);
+      if (!live.current || ctrl.signal.aborted) return;
+      if (res.ok) {
+        setDescriptions(prev => {
+          const copy = { ...prev };
+          if (res.description) copy[targetName] = res.description;
+          else delete copy[targetName];
+          return copy;
+        });
+        if (key.trim() === targetName) setDescription(res.description ?? '');
+        setEditingDescKey(null);
+        setNote('');
+        setNoteText(res.description
+          ? t('hubToken.descriptionSaved', { name: targetName })
+          : t('hubToken.descriptionCleared', { name: targetName }));
+      } else {
+        setNote('');
+        setNoteText(res.error);
+      }
+    } finally { locked.current = false; if (live.current) setBusy(false); }
   };
   const remove = async (targetName: string) => {
     if (locked.current || !secure || !canDelete || names === null) return;
     current.current?.abort(); const ctrl = new AbortController(); current.current = ctrl;
-    locked.current = true; setBusy(true); setConfirmDelete(null); setNote('hubToken.deleting'); setNoteText('');
+    locked.current = true; setBusy(true); setConfirmDelete(null); setEditingDescKey(null); setNote('hubToken.deleting'); setNoteText('');
     try {
       const res = await deleteHubToken(cfg, targetName, ctrl.signal);
       if (!live.current || ctrl.signal.aborted) return;
       if (res.ok) {
         setNames(prev => (res.names !== null ? res.names : prev ? prev.filter(n => n !== targetName) : prev));
-        if (key.trim() === targetName) { setKey(''); setValue(''); }
+        setDescriptions(prev => { const copy = { ...prev }; delete copy[targetName]; return copy; });
+        if (key.trim() === targetName) { setKey(''); setValue(''); setDescription(''); }
         setNote('');
         setNoteText(
           res.refreshFailed
@@ -139,26 +208,69 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
         {loading ? <ActivityIndicator color={colors.accent} /> : names?.length === 0 ? <Text style={{ color: colors.textSecondary }}>{t('hubToken.empty')}</Text> : null}
         {names?.map(name => <View key={name} testID={`hub-token-row-${name}`} style={{ padding: spacing.md, borderRadius: radius.md, backgroundColor: colors.inputBg, gap: spacing.sm }}>
           <Text style={{ color: colors.text }}>{name}</Text>
+          {descriptions[name] ? (
+            <Text testID={`hub-token-desc-${name}`} style={{ color: colors.textSecondary, fontSize: type.small }}>{descriptions[name]}</Text>
+          ) : null}
           {isInConfusableGroup(name, confusableGroups) ? (
             <Text testID={`hub-token-confusable-row-${name}`} style={{ color: colors.blocked, fontSize: 12 }}>{t('hubToken.confusableRow')}</Text>
           ) : null}
           {canWrite ? (
             <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
-              <View style={{ flex: 1, minWidth: 110 }}>
-                {button('hubToken.replace', () => { setConfirmDelete(null); setKey(name); setValue(''); }, busy, false, `hub-token-replace-${name}`)}
+              <View style={{ flex: 1, minWidth: 100 }}>
+                {button('hubToken.replace', () => {
+                  setConfirmDelete(null);
+                  setEditingDescKey(null);
+                  setKey(name);
+                  setValue('');
+                  setDescription(descriptions[name] ?? '');
+                }, busy, false, `hub-token-replace-${name}`)}
               </View>
               {canDelete ? (
-                <Pressable
-                  testID={`hub-token-delete-${name}`}
-                  accessibilityRole="button"
-                  accessibilityState={{ disabled: busy || !secure }}
-                  disabled={busy || !secure}
-                  onPress={() => { setShowDeleteMore(false); setConfirmDelete(cur => cur === name ? null : name); }}
-                  style={[buttonStyle('secondary'), (busy || !secure) && { opacity: .45 }]}
-                >
-                  <Text style={[buttonTextStyle('secondary'), { color: colors.failed }]}>{t('hubToken.delete')}</Text>
-                </Pressable>
+                <>
+                  {button('hubToken.editDescription', () => {
+                    setConfirmDelete(null);
+                    setEditingDescKey(cur => {
+                      if (cur === name) return null;
+                      setEditingDescValue(descriptions[name] ?? '');
+                      return name;
+                    });
+                  }, busy || !secure, false, `hub-token-edit-desc-${name}`)}
+                  <Pressable
+                    testID={`hub-token-delete-${name}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ disabled: busy || !secure }}
+                    disabled={busy || !secure}
+                    onPress={() => { setShowDeleteMore(false); setEditingDescKey(null); setConfirmDelete(cur => cur === name ? null : name); }}
+                    style={[buttonStyle('secondary'), (busy || !secure) && { opacity: .45 }]}
+                  >
+                    <Text style={[buttonTextStyle('secondary'), { color: colors.failed }]}>{t('hubToken.delete')}</Text>
+                  </Pressable>
+                </>
               ) : null}
+            </View>
+          ) : null}
+          {canDelete && editingDescKey === name ? (
+            <View testID={`hub-token-desc-editor-${name}`} style={{ gap: spacing.xs, paddingTop: spacing.xs, borderTopWidth: 1, borderTopColor: colors.border }}>
+              <Text style={{ color: colors.textSecondary, fontSize: 12 }}>{t('hubToken.description')}</Text>
+              <TextInput
+                testID={`hub-token-desc-input-${name}`}
+                value={editingDescValue}
+                onChangeText={setEditingDescValue}
+                placeholder={t('hubToken.descriptionPlaceholder')}
+                placeholderTextColor={colors.textMuted}
+                editable={!busy}
+                maxLength={MAX_HUB_TOKEN_DESCRIPTION_LEN + 20}
+                style={{ color: colors.text, backgroundColor: colors.card, borderRadius: radius.sm, padding: spacing.sm, borderWidth: 1, borderColor: inlineDescLeak || inlineDescTooLong ? colors.failed : colors.border }}
+              />
+              {inlineDescLeak ? (
+                <Text testID={`hub-token-desc-leak-${name}`} style={{ color: colors.failed, fontSize: 12 }}>{t('hubToken.descriptionLeakWarning')}</Text>
+              ) : inlineDescTooLong ? (
+                <Text style={{ color: colors.failed, fontSize: 12 }}>{t('hubToken.descriptionTooLong')}</Text>
+              ) : null}
+              <View style={{ flexDirection: 'row', gap: spacing.sm }}>
+                {button('hubToken.saveDescription', () => void saveInlineDescription(name), busy || !secure || inlineDescLeak || inlineDescTooLong, true, `hub-token-desc-save-${name}`)}
+                {button('hubToken.deleteCancel', () => setEditingDescKey(null), busy, false, `hub-token-desc-cancel-${name}`)}
+              </View>
             </View>
           ) : null}
           {canDelete && confirmDelete === name ? (
@@ -205,7 +317,7 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
       </View>
       <View style={card}>
         <Text style={{ color: colors.text, fontSize: type.title }}>{t('hubToken.form')}</Text>
-        {button('hubToken.new', () => { setKey(''); setValue(''); }, busy || !canWrite)}
+        {button('hubToken.new', () => { setKey(''); setValue(''); setDescription(''); }, busy || !canWrite)}
         <Text style={{ color: colors.textSecondary }}>{t('hubToken.name')}</Text>
         <TextInput testID="hub-token-name" value={key} onChangeText={setKey} editable={!busy && canWrite} autoCapitalize="none" autoCorrect={false}
           style={{ color: colors.text, backgroundColor: colors.inputBg, borderRadius: radius.md, padding: spacing.md }} />
@@ -215,7 +327,15 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
         <Text style={{ color: colors.textSecondary }}>{t('hubToken.value')}</Text>
         <TextInput testID="hub-token-value" value={value} onChangeText={setValue} editable={!busy && canWrite} secureTextEntry autoCapitalize="none" autoCorrect={false}
           style={{ color: colors.text, backgroundColor: colors.inputBg, borderRadius: radius.md, padding: spacing.md }} />
-        {button('hubToken.save', () => void save(), busy || !secure || !canWrite || names === null || !hubTokenInput(key, value), true, 'hub-token-save')}
+        <Text style={{ color: colors.textSecondary }}>{t('hubToken.description')}</Text>
+        <TextInput testID="hub-token-description" value={description} onChangeText={setDescription} placeholder={t('hubToken.descriptionPlaceholder')} placeholderTextColor={colors.textMuted} editable={!busy && canWrite} maxLength={MAX_HUB_TOKEN_DESCRIPTION_LEN + 20}
+          style={{ color: colors.text, backgroundColor: colors.inputBg, borderRadius: radius.md, padding: spacing.md }} />
+        {formDescLeak ? (
+          <Text testID="hub-token-description-leak" style={{ color: colors.failed, fontSize: 12 }}>{t('hubToken.descriptionLeakWarning')}</Text>
+        ) : formDescTooLong ? (
+          <Text style={{ color: colors.failed, fontSize: 12 }}>{t('hubToken.descriptionTooLong')}</Text>
+        ) : null}
+        {button('hubToken.save', () => void save(), busy || !secure || !canWrite || names === null || !hubTokenInput(key, value) || formDescLeak || formDescTooLong, true, 'hub-token-save')}
         <Text style={{ color: colors.textMuted }}>{t('hubToken.usage')}</Text>
       </View>
     </View>

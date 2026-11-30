@@ -1,11 +1,34 @@
-import { deleteHubSecretApi, type DeleteHubSecretResult, type HubConfig } from './api';
+import {
+  deleteHubSecretApi,
+  fetchHubSecrets,
+  updateSecretMetaApi,
+  type DeleteHubSecretResult,
+  type HubConfig,
+  type UpdateSecretMetaResult,
+} from './api';
 import { hubManagementRpc } from './hub-provider-management-api';
-import { hubTokenInput, parseHubTokenNames } from './hub-token-management';
+import { hubTokenInput, normalizeHubTokenDescription, parseHubTokenNames } from './hub-token-management';
 export async function readHubTokenNames(cfg: HubConfig, signal: AbortSignal) {
   try {
     const result = await hubManagementRpc(cfg, 'list_network_secrets', {}, signal);
     return result.kind === 'payload' ? parseHubTokenNames(result.value) : null;
   } catch { return null; }
+}
+/** Best-effort read of optional per-key descriptions from GET /api/secrets?include_grants=1 (old Hubs return {}). */
+export async function readHubTokenDescriptions(cfg: HubConfig): Promise<Record<string, string>> {
+  try {
+    const res = await fetchHubSecrets(cfg, { includeGrants: true });
+    if (!res.ok) return {};
+    const out: Record<string, string> = {};
+    for (const k of res.keys) {
+      if (k && typeof k.key === 'string' && typeof k.description === 'string' && k.description.trim()) {
+        out[k.key] = k.description.trim();
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
 }
 export async function saveHubToken(cfg: HubConfig, key: string, value: string, signal: AbortSignal) {
   const input = hubTokenInput(key, value); if (!input) return null;
@@ -15,6 +38,14 @@ export async function saveHubToken(cfg: HubConfig, key: string, value: string, s
     const names = await readHubTokenNames(cfg, signal);
     return names?.includes(input.key) ? names : null;
   } catch { return null; }
+}
+export async function saveHubTokenDescription(
+  cfg: HubConfig,
+  key: string,
+  description: string,
+  signal: AbortSignal,
+): Promise<UpdateSecretMetaResult> {
+  return updateSecretMetaApi(cfg, key.trim(), normalizeHubTokenDescription(description), signal);
 }
 export async function deleteHubToken(
   cfg: HubConfig,

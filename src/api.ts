@@ -2570,6 +2570,7 @@ export type HubSecretKey = {
   version?: number | null;
   fingerprint?: string | null;
   delivery_mode?: SecretDeliveryMode;
+  description?: string | null;
   active_grants_count?: number;
   synced_grants_count?: number;
 };
@@ -2856,6 +2857,81 @@ export const deleteHubSecretApi = async (
       key: String(body.key ?? key),
       revoked_grants: Number(body.revoked_grants ?? 0),
       notified_count: Number(body.notified_count ?? 0),
+    };
+  } catch (e: any) {
+    return { ok: false, code: 'error', error: String(e?.message ?? e) };
+  }
+};
+
+export type UpdateSecretMetaResult =
+  | { ok: true; key: string; description: string | null; updated_at: number }
+  | { ok: false; code: 'unsupported' | 'forbidden' | 'not_found' | 'invalid' | 'error'; error: string };
+
+export const updateSecretMetaApi = async (
+  cfg: HubConfig,
+  key: string,
+  description: string | null,
+  externalSignal?: AbortSignal,
+): Promise<UpdateSecretMetaResult> => {
+  const qs = cfg.networkId ? `?network_id=${encodeURIComponent(cfg.networkId)}` : '';
+  try {
+    const res = await withTimeout(signal => {
+      if (!externalSignal) {
+        return appFetch(`${cfg.serverUrl}/api/secrets/${encodeURIComponent(key)}/meta${qs}`, {
+          method: 'PATCH',
+          headers: { ...headers(cfg), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ description }),
+          signal,
+        });
+      }
+      const merged = new AbortController();
+      const onAbort = () => merged.abort();
+      if (signal.aborted || externalSignal.aborted) {
+        merged.abort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+        externalSignal.addEventListener('abort', onAbort, { once: true });
+      }
+      return appFetch(`${cfg.serverUrl}/api/secrets/${encodeURIComponent(key)}/meta${qs}`, {
+        method: 'PATCH',
+        headers: { ...headers(cfg), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ description }),
+        signal: merged.signal,
+      }).finally(() => {
+        signal.removeEventListener('abort', onAbort);
+        externalSignal.removeEventListener('abort', onAbort);
+      });
+    });
+    const body = await readJsonOrNull(res);
+    if (res.status === 405 || res.status === 501) {
+      return { ok: false, code: 'unsupported', error: '当前 Hub 尚未升级至支持密钥描述的版本' };
+    }
+    if (res.status === 404) {
+      if (body?.error === 'vault_key_missing') {
+        return { ok: false, code: 'not_found', error: '密钥已不存在，请刷新列表' };
+      }
+      return { ok: false, code: 'unsupported', error: '当前 Hub 尚未升级至支持密钥描述的版本' };
+    }
+    if (res.status === 403) {
+      return { ok: false, code: 'forbidden', error: secretForbiddenText(body?.error, true) };
+    }
+    if (res.status === 400) {
+      if (body?.error === 'description_looks_like_secret' || body?.error === 'description_contains_secret') {
+        return { ok: false, code: 'invalid', error: '描述中疑似包含密钥明文，已拦截：请仅填写用途、账号或到期备注' };
+      }
+      if (body?.error === 'invalid_secret_description') {
+        return { ok: false, code: 'invalid', error: '描述长度不能超过 200 字' };
+      }
+      return { ok: false, code: 'invalid', error: String(body?.error ?? '描述格式不合法') };
+    }
+    if (!res.ok || !body || body.ok !== true) {
+      return { ok: false, code: 'error', error: String(body?.error ?? `HTTP ${res.status}`) };
+    }
+    return {
+      ok: true,
+      key: String(body.key ?? key),
+      description: typeof body.description === 'string' && body.description.trim() ? body.description : null,
+      updated_at: Number(body.updated_at ?? Date.now()),
     };
   } catch (e: any) {
     return { ok: false, code: 'error', error: String(e?.message ?? e) };

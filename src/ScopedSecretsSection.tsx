@@ -47,8 +47,9 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
   const [noticeTone, setNoticeTone] = useState<'muted' | 'running' | 'blocked'>('muted');
   const [activationKind, setActivationKind] = useState<SecretActivation | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
-  // ANet Hub 保险库已有键名（仅名称，永不含值）：供本节点/Daemon 一键免明文授权导入。
+  // ANet Hub 保险库已有键名（仅名称与用途备注，永不含值）：供本节点/Daemon 一键免明文授权导入。
   const [vaultKeys, setVaultKeys] = useState<string[]>([]);
+  const [vaultDescriptions, setVaultDescriptions] = useState<Record<string, string>>({});
   const [vaultPickerOpen, setVaultPickerOpen] = useState(false);
   const [vaultAliasInput, setVaultAliasInput] = useState('');
   const [selectedVaultKey, setSelectedVaultKey] = useState<string | null>(null);
@@ -270,8 +271,14 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
     mounted.current = true;
     void loadList();
     if (cfg.networkId) {
-      void fetchHubSecrets(cfg).then(res => {
-        if (mounted.current && res.ok) setVaultKeys(res.keys.map(k => k.key).filter(validSecretKey).sort());
+      void fetchHubSecrets(cfg, { includeGrants: true }).then(res => {
+        if (!mounted.current || !res.ok) return;
+        setVaultKeys(res.keys.map(k => k.key).filter(validSecretKey).sort());
+        const descs: Record<string, string> = {};
+        for (const k of res.keys) {
+          if (typeof k.description === 'string' && k.description.trim()) descs[k.key] = k.description.trim();
+        }
+        setVaultDescriptions(descs);
       }).catch(() => {});
     }
     return () => {
@@ -399,6 +406,11 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
               </View>
               {selectedVaultKey ? (
                 <View style={{ gap: spacing.xs }}>
+                  {vaultDescriptions[selectedVaultKey] ? (
+                    <Text testID={`scoped-secret-vault-desc-${selectedVaultKey}`} style={{ color: colors.textSecondary, fontSize: type.small }}>
+                      用途说明：{vaultDescriptions[selectedVaultKey]}
+                    </Text>
+                  ) : null}
                   <Text style={{ color: colors.textMuted, fontSize: type.small }}>
                     写入为目标环境变量名（默认同名，可按需改别名，如 GITHUB_TOKEN）：
                   </Text>

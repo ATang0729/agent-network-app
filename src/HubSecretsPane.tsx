@@ -404,6 +404,9 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
               <View style={styles.row}>
                 <View style={styles.rowMain}>
                   <Text style={styles.keyName}>{row.key}</Text>
+                  {row.description ? (
+                    <Text testID={`hub-secret-desc-${row.key}`} style={styles.meta}>{row.description}</Text>
+                  ) : null}
                   <Text style={styles.meta}>{metaLine}</Text>
                 </View>
                 <Pressable

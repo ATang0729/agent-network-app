@@ -334,6 +334,12 @@ export interface HubNode extends TurnCapabilityReport {
   attrs_revision?: number;
   /** Hub ≥ .93(#2275):调用者能不能改这个节点的模式 —— 「权限」分区只在它为 true 时出现。 */
   viewer_can?: { permission_mode?: boolean } | null;
+  /** #5867 —— 节点是否具备保险库自动授权能力（新 Hub 必返 boolean，旧 Hub 缺省为 undefined）。 */
+  secret_grants_capable?: boolean;
+  /** #5867 —— 节点是否连接外置/共享服务（如外置 Codex / 共享 OpenCode），暂不支持自动下发密钥。 */
+  external_secret_server?: boolean;
+  /** #5867 —— 节点重启后缺失的密钥名列表（仅对人类 owner/admin 投影，普通成员不可见）。 */
+  missing_secret_keys?: string[] | null;
   config_snapshot?: {
     turn_interrupt_capable?: boolean | null;
     turn_steer_capable?: boolean | null;
@@ -343,6 +349,7 @@ export interface HubNode extends TurnCapabilityReport {
     flags?: Record<string, unknown>;
     /** 节点上报的 OpenCode serve 地址（loopback）。多数节点还没报 → 界面写「端口未上报」。 */
     opencode_server?: string | null;
+    external_secret_server?: boolean;
   } | null;
   /**
    * #2293（admin 2026-10-25）—— 这台机器上的 OpenCode V2 服务器**自己上报**的模型 id 清单
@@ -2580,6 +2587,7 @@ export type SecretGrantSyncState =
   | 'revoked_cleaned'
   | 'expired'
   | 'shadowed'
+  | 'unsupported'
   | 'failed';
 
 export interface SecretGrantChildState {
@@ -2688,7 +2696,16 @@ export const createSecretGrantsApi = async (
     if (res.status === 501) return { ok: false, unsupported: true, error: '当前 Hub 尚未升级持久授权接口' };
     if (res.status === 403) return { ok: false, forbidden: true, error: '需要网络管理员权限' };
     const body = await readJsonOrNull(res);
-    if (!res.ok || !body || body.ok !== true) return { ok: false, error: String(body?.error ?? `HTTP ${res.status}`) };
+    if (!res.ok || !body || body.ok !== true) {
+      if (body?.error === 'grant_target_unsupported') {
+        const who = typeof body.alias === 'string' && body.alias.trim() ? `节点「${body.alias.trim()}」` : '该节点';
+        const msg = body.reason === 'external_secret_server_unsupported'
+          ? `${who}连接的是外部或共享服务，暂不支持自动下发密钥（请直接到对应服务端配置）`
+          : `${who}暂不支持自动下发密钥（可能需要先升级节点程序，或在该节点本地手动配置）`;
+        return { ok: false, error: msg };
+      }
+      return { ok: false, error: String(body?.error ?? `HTTP ${res.status}`) };
+    }
     return {
       ok: true,
       grants: Array.isArray(body.grants) ? body.grants : [],

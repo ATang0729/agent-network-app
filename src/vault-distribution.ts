@@ -27,6 +27,7 @@ export function grantSyncStateLabel(syncState: SecretGrantSyncState, syncedVersi
     case 'revoked_cleaned': return '已吊销并清出进程';
     case 'expired': return '已过期';
     case 'shadowed': return '已同步但被节点外层环境变量遮蔽';
+    case 'unsupported': return '此节点暂不支持';
     case 'failed': return '同步失败';
     default: return '同步中';
   }
@@ -130,12 +131,35 @@ export interface VaultDistributeTarget {
   online?: boolean;
 }
 
-/** 把 /api/nodes 列表整理成可授权分发的目标列表（宿主机 Daemon 置顶，其次普通节点）。 */
+/** #5867 P1-①: 按节点实际能力判断是否支持自动下发密钥（不靠写死 runtime 名单）：
+ *  - 宿主机（host_supervisor）本身可作为授权目标（其不支持的子节点由 Hub 侧自动过滤）；
+ *  - 外置/共享服务节点一律不支持；
+ *  - 新 Hub 明确投影 secret_grants_capable=false 的普通节点一律不支持（自动覆盖 claude-code / 插件 / 老节点）；
+ *  - 旧 Hub 未返回该布尔字段（undefined）时保持兼容不误藏全部节点。 */
+export function isVaultGrantUnsupportedNode(n: HubNode): boolean {
+  if (!n || n.role === 'host_supervisor') return false;
+  if (n.external_secret_server === true || n.config_snapshot?.external_secret_server === true) return true;
+  if (typeof n.secret_grants_capable === 'boolean') return !n.secret_grants_capable;
+  return false;
+}
+
+/** 统计被自动过滤的不支持保险库授权节点数量，供界面做温和提示。 */
+export function countUnsupportedVaultNodes(nodes: readonly HubNode[]): number {
+  let count = 0;
+  for (const n of nodes) {
+    if (!n?.node_id || !n.alias) continue;
+    if (isVaultGrantUnsupportedNode(n)) count += 1;
+  }
+  return count;
+}
+
+/** 把 /api/nodes 列表整理成可授权分发的目标列表（宿主机 Daemon 置顶，其次普通节点；自动排除不支持授权的节点）。 */
 export function vaultTargetsFromHubNodes(nodes: readonly HubNode[]): VaultDistributeTarget[] {
   const daemons: VaultDistributeTarget[] = [];
   const workers: VaultDistributeTarget[] = [];
   for (const n of nodes) {
     if (!n?.node_id || !n.alias) continue;
+    if (isVaultGrantUnsupportedNode(n)) continue;
     const isDaemon = n.role === 'host_supervisor';
     const online = n.lifecycle_state ? n.lifecycle_state !== 'stopped' && n.lifecycle_state !== 'offline' : undefined;
     if (isDaemon) {

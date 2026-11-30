@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, View, useWindowDimensions } from 'react-native';
-import type { HubConfig } from './api';
+import { fetchSecretGrants, type HubConfig } from './api';
 import { Text, TextInput } from './ui-text';
 import { deleteHubToken, readHubTokenNames, saveHubToken } from './hub-token-management-api';
-import { hubTokenInput } from './hub-token-management';
+import { hubTokenInput, summarizeAffectedGrantTargets, type AffectedGrantTargetsSummary } from './hub-token-management';
 import { confusableSecretGroups, confusableSecretName, isInConfusableGroup } from './secret-name-hints';
 import { providerWriteTransportAllowed, providerHttpWarning } from './daemon-provider-management-api';
 import { buttonStyle, buttonTextStyle } from './elevation';
@@ -25,6 +25,12 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
   const canWrite = ownerState === 'owner' || ownerState === 'legacy_unknown';
   const [key, setKey] = useState(''); const [value, setValue] = useState('');
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [deleteAffected, setDeleteAffected] = useState<
+    | { kind: 'idle' }
+    | { kind: 'loading' }
+    | { kind: 'loaded'; summary: AffectedGrantTargetsSummary }
+    | { kind: 'unavailable' }
+  >({ kind: 'idle' });
   const [showDeleteMore, setShowDeleteMore] = useState(false);
   const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false);
   const [note, setNote] = useState(''); const [noteText, setNoteText] = useState('');
@@ -55,6 +61,25 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
     });
     return () => { active = false; };
   }, [cfg.serverUrl, cfg.token, cfg.networkId]);
+  useEffect(() => {
+    if (!confirmDelete || !canDelete) {
+      setDeleteAffected({ kind: 'idle' });
+      return;
+    }
+    let cancelled = false;
+    setDeleteAffected({ kind: 'loading' });
+    void fetchSecretGrants(cfg, { key: confirmDelete }).then(res => {
+      if (cancelled) return;
+      if (res.ok) {
+        setDeleteAffected({ kind: 'loaded', summary: summarizeAffectedGrantTargets(res.grants) });
+      } else {
+        setDeleteAffected({ kind: 'unavailable' });
+      }
+    }).catch(() => {
+      if (!cancelled) setDeleteAffected({ kind: 'unavailable' });
+    });
+    return () => { cancelled = true; };
+  }, [confirmDelete, canDelete, cfg.serverUrl, cfg.token, cfg.networkId]);
   const save = async () => {
     if (locked.current || !secure || !canWrite || names === null || !hubTokenInput(key, value)) return;
     current.current?.abort(); const ctrl = new AbortController(); current.current = ctrl;
@@ -139,6 +164,20 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
           {canDelete && confirmDelete === name ? (
             <View testID={`hub-token-delete-confirm-box-${name}`} style={{ gap: spacing.xs, paddingTop: spacing.xs, borderTopWidth: 1, borderTopColor: colors.border }}>
               <Text style={{ color: colors.failed, fontSize: 12 }}>{t('hubToken.deletePrompt', { name })}</Text>
+              <Text testID={`hub-token-delete-affected-${name}`} style={{ color: colors.blocked, fontSize: 12 }}>
+                {deleteAffected.kind === 'loading'
+                  ? t('hubToken.deleteAffectedLoading')
+                  : deleteAffected.kind === 'loaded'
+                    ? (deleteAffected.summary.total > 0
+                      ? t('hubToken.deleteAffectedList', {
+                        count: String(deleteAffected.summary.total),
+                        names: deleteAffected.summary.more > 0
+                          ? `${deleteAffected.summary.shown.join('、')} 等 ${deleteAffected.summary.total} 个`
+                          : deleteAffected.summary.shown.join('、'),
+                      })
+                      : t('hubToken.deleteAffectedNone'))
+                    : t('hubToken.deleteAffectedFallback')}
+              </Text>
               <Pressable testID={`hub-token-delete-more-${name}`} onPress={() => setShowDeleteMore(v => !v)}>
                 <Text style={{ color: colors.accent, fontSize: 12 }}>{t(showDeleteMore ? 'hubToken.hideMore' : 'hubToken.learnMore')}</Text>
               </Pressable>

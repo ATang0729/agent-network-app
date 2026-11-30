@@ -1,15 +1,17 @@
 // ANet Hub 密钥授权与分发 Phase 1 — 客户端协议、匹配、并发分组与零明文单测
 // run: bun src/vault-distribution.test.ts
-import type { HubConfig, HubNode } from './api';
+import { createSecretGrantsApi, type HubConfig, type HubNode } from './api';
 import { manageSecrets } from './scoped-secrets';
 import { scopedSecrets } from './scoped-secrets-api';
 import {
   auditActionLabel,
+  countUnsupportedVaultNodes,
   deliveryModeLabel,
   distributeVaultKeyBatch,
   distributeVaultKeyToTarget,
   GRANT_TTL_PRESETS,
   grantSyncStateLabel,
+  isVaultGrantUnsupportedNode,
   matchVaultKeysForRequest,
   vaultActivationLabel,
   vaultDistributionErrorText,
@@ -135,16 +137,54 @@ const cfg: HubConfig = { serverUrl: 'https://hub.example.invalid', token: 'utok_
   }
 }
 
-// ── 3. 目标列表排序（Daemon 置顶 + 节点分组） ──
+// ── 3. 目标列表排序（宿主机置顶 + 节点分组）与 #5867 P1-① 按能力自动过滤（不靠写死 runtime 名单） ──
 {
-  const targets = vaultTargetsFromHubNodes([
-    { node_id: 'n_b', alias: 'worker-b', role: 'agent', lifecycle_daemon_node_id: 'd_1' } as HubNode,
+  const mixedNodes: HubNode[] = [
+    { node_id: 'n_b', alias: 'worker-b', role: 'agent', runtime: 'claude-sdk', secret_grants_capable: true, lifecycle_daemon_node_id: 'd_1' } as HubNode,
     { node_id: 'd_1', alias: 'host-daemon', role: 'host_supervisor' } as HubNode,
-    { node_id: 'n_a', alias: 'worker-a', role: 'agent' } as HubNode,
-  ]);
-  ck('目标列表把 Daemon 置顶并按别名排序',
-    targets.map(t => t.id).join(',') === 'daemon:d_1,node:n_a,node:n_b',
+    { node_id: 'n_a', alias: 'worker-a', role: 'agent', runtime: 'opencode-sdk', secret_grants_capable: true, opencode_server: 'http://127.0.0.1:4096' } as HubNode,
+    { node_id: 'n_old_hub', alias: 'worker-c', role: 'agent', runtime: 'codex-sdk' } as HubNode, // 旧 Hub 未投影该字段时保持兼容
+    { node_id: 'n_ext', alias: 'codex-ext', role: 'agent', runtime: 'codex-app-server-sdk', secret_grants_capable: false, external_secret_server: true } as HubNode,
+    { node_id: 'n_ext_snap', alias: 'oc-shared', role: 'agent', runtime: 'opencode-sdk', config_snapshot: { external_secret_server: true } } as HubNode,
+    { node_id: 'n_cc', alias: 'claude-direct', role: 'agent', runtime: 'claude-code', secret_grants_capable: false } as HubNode,
+    { node_id: 'n_plugin', alias: 'tmwork-node', role: 'agent', runtime: 'tmwork-opencode-plugin', secret_grants_capable: false } as HubNode,
+    { node_id: 'n_dsh', alias: 'dsh-node', role: 'agent', runtime: 'dsh', secret_grants_capable: false } as HubNode,
+  ];
+  const targets = vaultTargetsFromHubNodes(mixedNodes);
+  ck('目标列表把宿主机置顶并按别名排序，且按能力自动排除外置服务、claude-code、tmwork-opencode-plugin 与 dsh（私有 opencode-sdk 与旧 Hub 节点保留）',
+    targets.map(t => t.id).join(',') === 'daemon:d_1,node:n_a,node:n_b,node:n_old_hub',
     targets);
+  ck('countUnsupportedVaultNodes 准确统计被过滤的 5 个不支持节点',
+    countUnsupportedVaultNodes(mixedNodes) === 5
+    && !isVaultGrantUnsupportedNode(mixedNodes[1])
+    && !isVaultGrantUnsupportedNode(mixedNodes[2])
+    && !isVaultGrantUnsupportedNode(mixedNodes[3])
+    && isVaultGrantUnsupportedNode(mixedNodes[4])
+    && isVaultGrantUnsupportedNode(mixedNodes[5])
+    && isVaultGrantUnsupportedNode(mixedNodes[6])
+    && isVaultGrantUnsupportedNode(mixedNodes[7])
+    && isVaultGrantUnsupportedNode(mixedNodes[8]));
+}
+
+// ── 3b. #5867 createSecretGrantsApi 将 grant_target_unsupported 映射为通俗中文提示 + unsupported 同步态文案 ──
+{
+  const origFetch = globalThis.fetch;
+  try {
+    (globalThis as any).fetch = async () => new Response(JSON.stringify({
+      ok: false, error: 'grant_target_unsupported', alias: 'codex-ext', reason: 'external_secret_server_unsupported',
+    }), { status: 400 });
+    const rExt = await createSecretGrantsApi(cfg, { vault_key: 'K1', targets: [{ target_type: 'node', target_id: 'n_ext' }] });
+    ck('外置服务节点拒授映射为通俗中文提示（无技术术语）', !rExt.ok && rExt.error.includes('codex-ext') && rExt.error.includes('外部或共享服务') && !/Daemon|config\.json|_envRef|claude-code-cli|保险库/.test(rExt.error), rExt);
+
+    (globalThis as any).fetch = async () => new Response(JSON.stringify({
+      ok: false, error: 'grant_target_unsupported', alias: 'claude-direct', reason: 'secret_grants_not_capable',
+    }), { status: 400 });
+    const rNoCap = await createSecretGrantsApi(cfg, { vault_key: 'K1', targets: [{ target_type: 'node', target_id: 'n_cc' }] });
+    ck('无自动授权能力节点拒授映射为通俗中文提示', !rNoCap.ok && rNoCap.error.includes('claude-direct') && rNoCap.error.includes('暂不支持自动下发密钥') && !/Daemon|config\.json|_envRef|claude-code-cli|保险库/.test(rNoCap.error), rNoCap);
+    ck('unsupported 同步态显示「此节点暂不支持」', grantSyncStateLabel('unsupported', 0, 1) === '此节点暂不支持');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 }
 
 // ── 4. 批量分发：同 Daemon 串行防 secret_store_busy，不同宿主/独立节点并发 ──

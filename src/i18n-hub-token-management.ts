@@ -18,6 +18,22 @@ registerTranslations({
     '删除后，授权过的电脑会自动清掉它。以前手动复制过去的不会清，怀疑泄露请到服务商作废旧 Key。',
     'After deletion, authorized machines will remove it automatically. Previously hand-copied keys will not be removed; if leaked, revoke the old key at the provider.',
   ],
+  'hubToken.deleteAffectedLoading': [
+    '正在检查已授权的节点…',
+    'Checking authorized nodes…',
+  ],
+  'hubToken.deleteAffectedList': [
+    '下面这些已授权的节点正在用它或尚未清完（{count}）：{names}。删掉后它们会失去这个密钥；如果节点设置里还写着它，机器重启后会启动不了，请先去掉（此名单仅含已授权节点，不含手动写入设置的机器）。',
+    'Authorized nodes using this key or still cleaning up ({count}): {names}. After deletion they will lose it; if any node settings still reference it, the node may fail to start after a machine reboot—remove it first (this list only covers authorized nodes, not manually configured ones).',
+  ],
+  'hubToken.deleteAffectedNone': [
+    '当前没有通过这里授权过的节点。如果某些节点设置里还手动写着它，机器重启后会启动不了，请先去掉。',
+    'No nodes are currently authorized here. If any node settings still reference this key manually, it may fail to start after a machine reboot—remove it first.',
+  ],
+  'hubToken.deleteAffectedFallback': [
+    '暂时无法读取已授权节点名单。删掉后已授权节点会失去这个密钥；如果节点设置里还写着它，机器重启后会启动不了，请先去掉。',
+    'Could not load authorized nodes right now. Authorized nodes will lose this key after deletion; if any node settings still reference it, the node may fail to start after a machine reboot—remove it first.',
+  ],
   'hubToken.learnMore': ['了解更多', 'Learn more'],
   'hubToken.hideMore': ['收起说明', 'Hide details'],
   'hubToken.deleteMoreDetail': [

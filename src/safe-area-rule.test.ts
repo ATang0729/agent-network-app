@@ -10,6 +10,9 @@
 //       value derived from it) — a Modal is its own window under Android edge-to-edge.
 //   R4  the inset tables are only called through that hook (single path, so the rule and the web
 //       simulation apply uniformly): no direct rulesFullscreenPadding( / modalSafePadding( calls.
+//   R5  no file anywhere in App.tsx / src/** imports deprecated `SafeAreaView` from `'react-native'`
+//       (#5426), and every `<SafeAreaView` in App.tsx passes `edges={rootSafeEdges}` so Android
+//       never double-pads with rootInset / navContent / mobileTabBar / composerInset.
 //
 // Two layers, checked separately (CLAUDE.md ⑤): the judge (does a bad line get flagged?) and the
 // collection (does a file in a sub-directory / a new *Screen.tsx get scanned at all?).
@@ -157,6 +160,33 @@ export function judgeRootStyle(src: string): string[] {
   return /\bpadding\w*\s*:/.test(m[1].split('\n').map(stripComment).join('\n')) ? ['root style pads'] : [];
 }
 
+/** R5: no file may import deprecated `SafeAreaView` from `'react-native'` (#5426). */
+export function judgeNoDeprecatedSafeAreaView(raw: string): string[] {
+  const src = stripComments(raw);
+  const out: string[] = [];
+  for (const m of src.matchAll(/\bimport\s*\{([^}]*)\}\s*from\s*['"]react-native['"]/g)) {
+    if (/\bSafeAreaView\b/.test(m[1])) {
+      const line = src.slice(0, m.index ?? 0).split('\n').length;
+      out.push(`${line}: deprecated SafeAreaView from react-native`);
+    }
+  }
+  return out;
+}
+
+/** R5b: every `<SafeAreaView` in App.tsx must bind `edges={rootSafeEdges}` so Android never double-pads. */
+export function judgeRootSafeAreaEdges(raw: string): { count: number; bad: string[] } {
+  const src = stripComments(raw);
+  const bad: string[] = [];
+  let count = 0;
+  for (const m of src.matchAll(/<SafeAreaView\b([^>]*)>/g)) {
+    count++;
+    if (!/\bedges=\{rootSafeEdges\}/.test(m[1])) {
+      bad.push(`${src.slice(0, m.index ?? 0).split('\n').length}`);
+    }
+  }
+  return { count, bad };
+}
+
 // ── selftest: the judges ─────────────────────────────────────────────────────────────────────
 ck('judge R2 flags paddingTop: insets.top', judgeNoSecondInset(`const s = { paddingTop: insets.top };`).length === 1);
 ck('judge R2 flags StatusBar.currentHeight padding', judgeNoSecondInset(`<View style={{ paddingTop: StatusBar.currentHeight }} />`).length === 1);
@@ -175,6 +205,12 @@ ck('judge R3 survives CRLF sources (Windows checkout)', judgeModalsUseHelper(nor
 ck('collect: CRLF source is read with \\n line ends', (() => { const t = mkdtempSync(join(tmpdir(), 'eol-')); try { writeFileSync(join(t, 'a.ts'), 'x\r\ny\r\n'); return !readFileSync(join(t, 'a.ts'), 'utf8').includes('\r'); } finally { rmSync(t, { recursive: true, force: true }); } })());
 ck('judge R1 flags a padded root', judgeRootStyle(`\n  root: {\n    flex: 1,\n    paddingTop: 24,\n  },`).length === 1);
 ck('judge R1 passes the plain root', judgeRootStyle(`\n  root: {\n    flex: 1,\n    // paddingTop: was here\n  },`).length === 0);
+ck('judge R5 flags single-line react-native SafeAreaView import', judgeNoDeprecatedSafeAreaView(`import { View, SafeAreaView } from 'react-native';`).length === 1);
+ck('judge R5 flags multi-line react-native SafeAreaView import', judgeNoDeprecatedSafeAreaView(`import {\n  View,\n  SafeAreaView,\n} from "react-native";`).length === 1);
+ck('judge R5 allows react-native-safe-area-context SafeAreaView', judgeNoDeprecatedSafeAreaView(`import { SafeAreaView } from 'react-native-safe-area-context';`).length === 0);
+ck('judge R5 ignores comments', judgeNoDeprecatedSafeAreaView(`// import { SafeAreaView } from 'react-native';\nimport { View } from 'react-native';`).length === 0);
+ck('judge R5b flags App SafeAreaView missing edges={rootSafeEdges}', judgeRootSafeAreaEdges(`<SafeAreaView style={s.root} />`).bad.length === 1);
+ck('judge R5b passes App SafeAreaView with edges={rootSafeEdges}', judgeRootSafeAreaEdges(`<SafeAreaView edges={rootSafeEdges} style={s.root} />`).bad.length === 0);
 
 // ── selftest: the collection (a nested screen, a helper it imports, an App-rendered component) ──
 {
@@ -215,6 +251,7 @@ const all = [join(ROOT, 'App.tsx'), ...walk(join(ROOT, 'src'))];
 let modalCount = 0;
 const r3: string[] = [];
 const r4: string[] = [];
+const r5: string[] = [];
 for (const abs of all) {
   const rel = posix(relative(ROOT, abs));
   const src = readFileSync(abs, 'utf8');
@@ -224,10 +261,14 @@ for (const abs of all) {
     for (const b of bad) r3.push(`${rel}:${b}`);
   }
   if (!PRIMITIVE_OWNERS.has(rel)) for (const f of judgeHelperBypass(src)) r4.push(`${rel}:${f}`);
+  for (const f of judgeNoDeprecatedSafeAreaView(src)) r5.push(`${rel}:${f}`);
 }
 ck('scope: found the app\'s Modals (≥ 20; 23 on 2026-09-26)', modalCount >= 20, `${modalCount} Modals`);
 ck(`R3 every <Modal> subtree applies useModalSafePadding (${modalCount} Modals)`, r3.length === 0, r3.join(' | '));
 ck('R4 inset tables only reached through useModalSafePadding / mainWindowTopPadding', r4.length === 0, r4.join(' | '));
+ck(`R5 no file imports deprecated SafeAreaView from react-native (${all.length} files)`, r5.length === 0, r5.join(' | '));
+const r5b = judgeRootSafeAreaEdges(readFileSync(join(ROOT, 'App.tsx'), 'utf8'));
+ck(`R5b every <SafeAreaView> in App.tsx binds edges={rootSafeEdges} (${r5b.count} roots)`, r5b.count >= 5 && r5b.bad.length === 0, r5b.bad.join(' | '));
 
 console.log(`\n${pass}/${pass + failures.length} passed`);
 if (failures.length) { console.error(`FAILED: ${failures.join('; ')}`); process.exit(1); }

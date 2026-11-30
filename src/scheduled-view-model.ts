@@ -420,10 +420,23 @@ export function filterExternalNodes(nodes: readonly HubNodeExternalSchedules[], 
   return out;
 }
 
+/**
+ * 总列表里收拢进次级折叠区的未上报节点列表：上报了快照但一条计划都没有（#5428）。
+ * 选了具体机器或开启搜索/启用态筛选时不单独归组（返回空数组），避免与筛选结果打架。
+ */
+export function externalSilentNodeList(
+  nodes: readonly HubNodeExternalSchedules[],
+  scope: ExternalListScope,
+): HubNodeExternalSchedules[] {
+  if (scope.nodeId || (scope.query ?? '').trim() || (scope.enabled ?? 'all') !== 'all') return [];
+  return nodes
+    .filter(node => node.schedules.length === 0)
+    .sort((a, b) => (a.alias || a.node_id).localeCompare(b.alias || b.node_id, 'zh-Hans-CN') || a.node_id.localeCompare(b.node_id));
+}
+
 /** 总列表里被省掉的机器数:上报了快照但一条计划都没有(选了具体机器时不省,返回 0)。 */
 export function externalSilentNodes(nodes: readonly HubNodeExternalSchedules[], scope: ExternalListScope): number {
-  if (scope.nodeId || (scope.query ?? '').trim() || (scope.enabled ?? 'all') !== 'all') return 0;
-  return nodes.filter(node => node.schedules.length === 0).length;
+  return externalSilentNodeList(nodes, scope).length;
 }
 
 export function externalEnabledChips(

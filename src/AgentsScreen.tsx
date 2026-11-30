@@ -110,13 +110,10 @@ import AvatarStatusRing from './AvatarStatusRing';
 import { isAliasInViewport, sameAliasSet } from './avatar-motion';
 import { agentQueryScope } from './nav-chrome';
 import { descriptionByAlias } from './node-description';
-import { getSharedTaskTimeResolver, recallLiveSessions, rememberLiveSessions, shouldApplyDiskSessionsCache } from './warm-resume-state';
+import { getSharedTaskTimeResolver, recallAgentQuery, recallLiveSessions, rememberAgentQuery, rememberLiveSessions, shouldApplyDiskSessionsCache } from './warm-resume-state';
 
 // 受限成员的空态文案比「还没有 agent」长,窄屏会折行:居中并留出与列表同宽的边距。
 const restrictedEmptyCopy = () => ({ textAlign: 'center' as const, paddingHorizontal: spacing.xl });
-
-/** 本次打开 App 期间各账号最后的 Agent 搜索词(只在内存里,重启清空)。 */
-const rememberedQueries = new Map<string, string>();
 
 
 export default function AgentsScreen({
@@ -212,13 +209,13 @@ export default function AgentsScreen({
   const [loading, setLoading] = useState(!preview && !(initialLiveSessions && initialLiveSessions.length > 0));
   const [refreshing, setRefreshing] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [query, setQueryState] = useState(() => rememberedQueries.get(queryScope) ?? '');
-  const setQuery = useCallback((q: string) => { rememberedQueries.set(queryScope, q); setQueryState(q); }, [queryScope]);
+  const [query, setQueryState] = useState(() => recallAgentQuery(queryScope));
+  const setQuery = useCallback((q: string) => { rememberAgentQuery(queryScope, q); setQueryState(q); }, [queryScope]);
   const lastQueryScope = useRef(queryScope);
   useEffect(() => {
     if (lastQueryScope.current === queryScope) return;
     lastQueryScope.current = queryScope;
-    setQueryState(rememberedQueries.get(queryScope) ?? '');
+    setQueryState(recallAgentQuery(queryScope));
   }, [queryScope]);
   // 多用户 Agent 权限:当前网络里我是不是受限成员(只看管理员分配的 Agent)。决定空列表说什么。
   const [restricted, setRestricted] = useState(false);

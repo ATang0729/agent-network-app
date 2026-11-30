@@ -101,13 +101,13 @@ export function agentQueryScope(cfg: { serverUrl: string; networkId?: string; pr
 const AGENT_PANE_SCREENS = new Set(['agents', 'chat', 'dm', 'group']);
 
 /**
- * 0.2.618(#5428):折叠屏上从「组织」等 tab 回到「Agent」,右侧打开的会话被清掉(以前一律回到空列表)。
- * 双栏布局下记住最后一个「列表 + 会话」画面,从别的 tab 点回 Agent 时还原它;手机单栏不变(会话是全屏页)。
+ * 0.2.618(#5428):折叠屏双栏与桌面多栏从「组织」等 tab 回到「Agent」,保留右侧最后打开的会话
+ * (以前一律回到空列表)。手机单栏不变(会话是全屏页)。
  */
 export function agentTabReturnScreen<S extends { name: string }>(key: string, currentScreenName: string, layout: string, remembered: S | null): S | { name: string } | null {
   const plain = screenForNavPress(key, currentScreenName);
   if (!plain) return null;
-  if (key === 'agents' && layout === 'twoPane' && remembered && AGENT_PANE_SCREENS.has(remembered.name)) return remembered;
+  if (key === 'agents' && (layout === 'twoPane' || layout === 'desktop') && remembered && AGENT_PANE_SCREENS.has(remembered.name)) return remembered;
   return plain;
 }
 
@@ -115,12 +115,13 @@ export function agentTabReturnScreen<S extends { name: string }>(key: string, cu
 export interface AgentPaneMemory<S> { scope: string; screen: S | null; stale: S | null }
 
 /**
- * 每次渲染更新记忆(#1710 评审):scope 一变就清空,并把**当时正显示的画面**记为 stale ——
- * 网络纠正只改 cfg、不换 screen 时,旧网络的会话不会被重新记到新网络名下;用户在新 scope
- * 里真正打开新的画面(新对象)后才开始记。
+ * 每次渲染更新记忆(#1710 评审 + #5428):
+ * - 首次挂载(mem === null):当前 screen 属于本 scope,若已在会话/列表则直接记下(避免冷启通知直达或热恢复会话后切 tab 丢失);
+ * - scope 变化(mem.scope !== scope):清空并把旧对象记为 stale —— 网络纠正只改 cfg、不换 screen 时,旧网络的会话不会被重新记到新网络名下。
  */
 export function rememberAgentPane<S extends { name: string }>(mem: AgentPaneMemory<S> | null, scope: string, screen: S): AgentPaneMemory<S> {
-  if (!mem || mem.scope !== scope) return { scope, screen: null, stale: screen };
+  if (!mem) return { scope, screen: AGENT_PANE_SCREENS.has(screen.name) ? screen : null, stale: null };
+  if (mem.scope !== scope) return { scope, screen: null, stale: screen };
   if (AGENT_PANE_SCREENS.has(screen.name) && screen !== mem.stale) return mem.screen === screen ? mem : { ...mem, screen };
   return mem;
 }

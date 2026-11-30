@@ -60,7 +60,7 @@ export default function PromptPendingCard({
   if (!view.visible || !view.signal) {
     if (!showEmpty) return null;
     return (
-      <View testID={`${testID}-empty`} style={[styles.emptyBox, compact && styles.emptyCompact]}>
+      <View testID={`${testID}-empty`} style={[styles.emptyBox, compact ? styles.emptyCompact : styles.emptySurface]}>
         <Text style={styles.emptyText}>{t('promptPending.emptyNeutral')}</Text>
       </View>
     );
@@ -217,12 +217,13 @@ const makeStyles = () => StyleSheet.create({
   },
   emptyBox: {
     backgroundColor: colors.card,
-    borderRadius: radius.surface,
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.md,
   },
+  emptySurface: {
+    borderRadius: radius.surface,
+  },
   emptyCompact: {
-    borderRadius: 0,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
   },

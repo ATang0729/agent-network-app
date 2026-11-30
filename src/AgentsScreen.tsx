@@ -108,6 +108,7 @@ import { pointerUi } from './pointer-ui';
 import { conversationDraftKey, draftPreview, draftTextFor, useDraftsVersion, type DraftConversation } from './composer-drafts';
 import { rememberAgentNetworks } from './agent-network';
 import AvatarStatusRing from './AvatarStatusRing';
+import { isAliasInViewport, sameAliasSet } from './avatar-motion';
 import { agentQueryScope } from './nav-chrome';
 import { descriptionByAlias } from './node-description';
 
@@ -690,6 +691,24 @@ export default function AgentsScreen({
     if (firstHeaderHRef.current == null) return;
     publishListFirstRowTop(top + firstHeaderHRef.current);
   };
+  // #5420: 仅对可视区内的 Agent 脉冲环运行动画，并在双栏收起（宽/高为 0）时立刻暂停。
+  const [listVisible, setListVisible] = useState(true);
+  const [viewableAliases, setViewableAliases] = useState<ReadonlySet<string> | null>(null);
+  const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 10 }).current;
+  const onViewableItemsChanged = useRef(({ viewableItems }: { viewableItems: Array<{ item?: Session | null; isViewable?: boolean | null }> }) => {
+    const next = new Set<string>();
+    for (const token of viewableItems) {
+      if (token.isViewable !== false && token.item?.alias) next.add(token.item.alias);
+    }
+    setViewableAliases(prev => (sameAliasSet(prev, next) ? prev : next));
+  }).current;
+  const onListContainerLayout = useCallback((e: { nativeEvent: { layout: { width: number; height: number } } }) => {
+    const { width, height } = e.nativeEvent.layout;
+    const visible = width > 0 && height > 0;
+    setListVisible(prev => (prev === visible ? prev : visible));
+  }, []);
+  const isRingActive = (alias: string) => isAliasInViewport(alias, viewableAliases, listVisible);
+
   const nowMs = Date.now();
 
   if (loading) {
@@ -821,7 +840,7 @@ export default function AgentsScreen({
       delayLongPress={400}
     >
       <View style={styles.avatarWrap}>
-        <AvatarStatusRing status={item.status} size={ds(34)} testID={`agent-ring-${item.alias}`}>
+        <AvatarStatusRing status={item.status} active={isRingActive(item.alias)} size={ds(34)} testID={`agent-ring-${item.alias}`}>
           <AliasAvatar alias={item.alias} size={34} />
         </AvatarStatusRing>
         {/* 更像微信·round-5: 头像右下在线态圆点(带描边环·offline 灰暗) */}
@@ -1048,7 +1067,7 @@ export default function AgentsScreen({
       >
         <View style={[rowStyles.avatar, isNarrow && { width: narrowAvatarSize, height: narrowAvatarSize }]}>
           <View style={!model.status.online ? rowStyles.avatarOffline : null}>
-            <AvatarStatusRing status={item.status} size={rowAvatarSize} testID={`agent-ring-${item.alias}`}>
+            <AvatarStatusRing status={item.status} active={isRingActive(item.alias)} size={rowAvatarSize} testID={`agent-ring-${item.alias}`}>
               <AliasAvatar alias={item.alias} size={rowAvatarSize} fixedSize />
             </AvatarStatusRing>
           </View>
@@ -1097,7 +1116,7 @@ export default function AgentsScreen({
   // 桌面整窗渐变（glass-chrome.tsx）：列表各条底色让出来，光才连得上；手机 / 非桌面仍是实底。
   const listChromeBg = glass || mobileGlowActive() ? 'transparent' : compact ? colors.listBg : colors.bg;
   return (
-    <View style={{ flex: 1, backgroundColor: listChromeBg }} {...({ dataSet: { narrow: isNarrow ? '1' : '0' } } as any)}>
+    <View style={{ flex: 1, backgroundColor: listChromeBg }} onLayout={onListContainerLayout} {...({ dataSet: { narrow: isNarrow ? '1' : '0' } } as any)}>
       {/* Everything above the list (head + filter bar): its height is where the first group header starts. */}
       <View onLayout={alignFirstRow ? e => { listYRef.current = e.nativeEvent.layout.y + e.nativeEvent.layout.height; publishFirstRowTop(); } : undefined}>
       {compact ? (
@@ -1247,6 +1266,8 @@ export default function AgentsScreen({
       keyExtractor={s => s.alias}
       onScroll={markListActive}
       scrollEventThrottle={100}
+      viewabilityConfig={viewabilityConfig}
+      onViewableItemsChanged={onViewableItemsChanged}
       stickySectionHeadersEnabled={false}
       renderSectionHeader={({ section }) => {
         // 部门视图:子部门缩进跟在父部门下面,只写自己的名字;父部门不在列表里时前缀灰着留下。

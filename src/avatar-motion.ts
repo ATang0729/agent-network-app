@@ -37,6 +37,8 @@ export function avatarMotion(status?: string | null, processing = false): Avatar
 export const AVATAR_SPIN_MS = 1600;
 /** One attention breath (in + out). */
 export const AVATAR_PULSE_MS = 1400;
+/** Shared low-rate mobile ticker interval (100 ms = 10 fps, ≤30 fps; #5420 / BUG-09). */
+export const AVATAR_TICK_MS = 100;
 /** Gap between the avatar and the ring, and the ring's stroke, in design px (scaled by the caller). */
 export const AVATAR_RING_GAP = 2;
 export const AVATAR_RING_STROKE = 2;
@@ -44,4 +46,46 @@ export const AVATAR_RING_STROKE = 2;
 /** Outer box of the ring for an avatar of `size` px. */
 export function avatarRingBox(size: number): number {
   return size + 2 * (AVATAR_RING_GAP + AVATAR_RING_STROKE);
+}
+
+/** Whether a status ring should actively tick/animate right now (#5420). */
+export function shouldAnimateAvatarRing(
+  motion: AvatarMotion,
+  opts: { active?: boolean; appActive?: boolean; reduceMotion?: boolean } = {},
+): boolean {
+  if (motion === 'none') return false;
+  if (opts.reduceMotion) return false;
+  if (opts.active === false) return false;
+  if (opts.appActive === false) return false;
+  return true;
+}
+
+/** Deterministic stepped animation value for the shared mobile low-rate ticker (#5420). */
+export function avatarRingFrame(motion: Exclude<AvatarMotion, 'none'>, nowMs: number): number {
+  const t = Number.isFinite(nowMs) && nowMs >= 0 ? nowMs : 0;
+  if (motion === 'working') return (t % AVATAR_SPIN_MS) / AVATAR_SPIN_MS;
+  const phase = (t % AVATAR_PULSE_MS) / AVATAR_PULSE_MS; // 0→1
+  const tri = phase < 0.5 ? 1 - phase * 2 : (phase - 0.5) * 2; // 1→0→1
+  return 0.25 + 0.75 * tri;
+}
+
+/** Viewport gating for SectionList rows: pause off-screen rows and collapsed panes (#5420).
+ *  `viewableAliases === null` means the list has not yet reported viewability (initial mount / non-scrolling web). */
+export function isAliasInViewport(
+  alias: string,
+  viewableAliases: ReadonlySet<string> | null,
+  listVisible: boolean,
+): boolean {
+  if (!listVisible) return false;
+  if (viewableAliases === null) return true;
+  return viewableAliases.has(alias);
+}
+
+/** Avoid redundant React state updates when SectionList viewability callback yields the same alias set. */
+export function sameAliasSet(prev: ReadonlySet<string> | null, next: ReadonlySet<string>): boolean {
+  if (prev === null || prev.size !== next.size) return false;
+  for (const alias of next) {
+    if (!prev.has(alias)) return false;
+  }
+  return true;
 }

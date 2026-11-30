@@ -175,7 +175,7 @@ export function SettingsRow({ label, subtitle, subtitleTone, value, valueTone, v
       ) : null}
       <RowLabel label={label} subtitle={subtitle} tone={tone} subtitleTone={subtitleTone} testID={`${id}-label`} centered={centered} />
       {busy ? <ActivityIndicator size="small" color={colors.textMuted} /> : null}
-      {valueExtra ? <View style={styles.valueExtra}>{valueExtra}</View> : null}
+      {valueExtra ? <View style={[styles.valueExtra, !value && styles.valueExtraAlone]}>{valueExtra}</View> : null}
       {value ? <Text style={[styles.value, valueExtra ? styles.valueFit : null, { color: toneColor(valueTone, colors.textMuted) }]} numberOfLines={1} testID={`${id}-value`}>{value}</Text> : null}
       {showChevron || external ? (
         <View style={styles.accessory} testID={`${id}-accessory`}>
@@ -593,6 +593,8 @@ const makeStyles = () => StyleSheet.create({
   subtitle: { fontSize: 13, lineHeight: 18 },
   value: { flex: 1, minWidth: 0, fontSize: 15, textAlign: 'right' },
   valueExtra: { marginLeft: 'auto', flexShrink: 0 },
+  // 只有自绘块、没有文字值时：它和 › 的两个 marginLeft:auto 会平分空白，把它推到行中间。占满剩余宽度、内容靠右。
+  valueExtraAlone: { flex: 1, alignItems: 'flex-end' },
   // 有 valueExtra 时值按字宽(flex: -1 = 按内容、放不下再缩),两者一起靠右。
   valueFit: { flex: -1 },
   accessory: { width: ACCESSORY, height: ACCESSORY, marginLeft: 'auto', alignItems: 'center', justifyContent: 'center' },

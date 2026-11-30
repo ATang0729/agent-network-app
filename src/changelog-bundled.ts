@@ -5,6 +5,12 @@
 export const BUNDLED_RELEASE_BODY: string = [
   "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.",
   "",
+  "What's new in 0.2.650:",
+  "",
+  "- 改进：账号页头像不再摊开成一个编辑区，收成一行「我的头像」，点开才编辑；图片地址默认收起。",
+  "- 修复：组织架构图的部门名与计数不再被气泡圆点和光晕压住，小气泡（如 SF）的文案也不会溢出画布。",
+  "- 修复：Android 从后台切回时不再重建界面（不再出现整屏重画、列表回到空），切 Tab 的内存占用也降下来了。",
+  "",
   "What's new in 0.2.649:",
   "",
   "- 改进：Agent 列表里的「人员」区块默认收起，需要时点一下展开；手动展开过会记住，重启后仍展开。搜索时命中的人员照常直接显示。",

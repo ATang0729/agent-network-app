@@ -8,8 +8,8 @@
 //   · 交互 —— 点簇钻进去（有子部门才可钻），点 agent 点头像进聊天。
 //
 // 形态：<700dp 单屏聚焦（主形态）；≥700dp 单屏 + 右侧详情栏（部门 agent 列表 + 最近派活）。
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, Easing, Platform, Pressable, StyleSheet, useWindowDimensions, View, type LayoutChangeEvent } from 'react-native';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AppState, Platform, Pressable, StyleSheet, useWindowDimensions, View, type LayoutChangeEvent } from 'react-native';
 import Svg, { Circle, Path, Text as SvgText } from 'react-native-svg';
 import { Text } from './ui-text';
 import { fetchScopedStatus, fetchTasks, type HubConfig, type HubTask } from './api';
@@ -20,7 +20,9 @@ import { colors, radius, spacing, themeMode, type as typeScale, weight } from '.
 const WINDOW_MS = 10 * 60_000;
 const TASK_LIMIT = 200;
 const POLL_MS = 30_000;
-const AnimatedCircle = Animated.createAnimatedComponent(Circle);
+const BREATH_PERIOD_MS = 3000;
+/** Low-frequency breath cadence (4 fps vs old 60 fps Animated.addListener) to avoid Fabric/RNSVG Native Heap churn (#5421). */
+const BREATH_TICK_MS = 250;
 
 const clusterTint = clusterTintHex;
 
@@ -70,13 +72,13 @@ export default function LiveOrgMapNative(p: {
   const flow = useMemo(() => buildEdges(tasks, clusters, now, WINDOW_MS, TASK_LIMIT), [tasks, clusters, now]);
   const online = agents.filter(a => a.online).length;
   const dark = themeMode() === 'dark';
-  const byId = new Map(clusters.map(c => [c.id, c]));
+  const byId = useMemo(() => new Map(clusters.map(c => [c.id, c])), [clusters]);
   const core = useMemo(() => corePosition(clusters, W, H), [clusters, W, H]);
   const maxCount = Math.max(1, ...flow.edges.map(e => e.count));
   const countLabel = flow.truncated ? `≥${flow.total}` : String(flow.total);
   // ≥700dp：单屏 + 右侧详情栏（负责人 2026-11-20 定：<700 只单屏，600 时右栏会把簇压到 300 宽）。
   const wide = (p.besideSidebar ? win.width - 272 : win.width) >= 700;
-  const detailAgents = clusters.flatMap(c => c.agents);
+  const detailAgents = useMemo(() => clusters.flatMap(c => c.agents), [clusters]);
   const recent = flow.edges.slice(0, 3).map(e => ({
     key: `${e.from}>${e.to}`,
     from: e.from === CORE ? '组织核心' : byId.get(e.from)?.name ?? e.from,
@@ -84,25 +86,122 @@ export default function LiveOrgMapNative(p: {
     count: e.count,
   }));
 
-  // 呼吸相位：只在原生跑（web 上也有这个组件是为了截图，动效照旧）。
-  const phase = useRef(new Animated.Value(0)).current;
+  // 呼吸相位（#5421）：避免 60Hz Animated.addListener → setState 每秒重建整棵几百节点的 SVG 树；
+  // 改用 4fps 低频节拍，仅在前台且存在在线簇时运行，后台/卸载立即停表。
+  const hasOnlineCluster = useMemo(() => clusters.some(c => c.online > 0), [clusters]);
+  const [appActive, setAppActive] = useState(() => AppState.currentState !== 'background' && AppState.currentState !== 'inactive');
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', s => {
+      setAppActive(s === 'active');
+    });
+    return () => sub.remove();
+  }, []);
   const [breath, setBreath] = useState(0);
   useEffect(() => {
-    const loop = Animated.loop(Animated.timing(phase, { toValue: 1, duration: 3000, easing: Easing.inOut(Easing.sin), useNativeDriver: false }));
-    loop.start();
-    const id = phase.addListener(({ value }) => setBreath(value));
-    return () => { id && phase.removeListener(id); loop.stop(); };
-  }, [phase]);
+    if (!hasOnlineCluster || !appActive) return;
+    const id = setInterval(() => {
+      setBreath((Date.now() % BREATH_PERIOD_MS) / BREATH_PERIOD_MS);
+    }, BREATH_TICK_MS);
+    return () => clearInterval(id);
+  }, [hasOnlineCluster, appActive]);
 
   const onLayout = (e: LayoutChangeEvent) => {
     const { width, height } = e.nativeEvent.layout;
     if (Math.abs(width - size.w) > 2 || Math.abs(height - size.h) > 2) setSize({ w: width, h: height });
   };
 
-  const openCluster = (c: Cluster) => {
+  const openCluster = useCallback((c: Cluster) => {
     if (c.id === UNASSIGNED || c.id.endsWith('::direct')) return;
     if (c.hasChildren) setRoot(c.id);
-  };
+  }, []);
+
+  const onOpenAgent = p.onOpenAgent;
+  const staticEdges = useMemo(() => flow.edges.map(e => {
+    const a = e.from === CORE ? { ...core, r: 10 } : byId.get(e.from);
+    const b = byId.get(e.to);
+    if (!a || !b) return null;
+    const { x1, y1, x2, y2 } = edgeEnds(a, b);
+    const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+    const dx = x2 - x1, dy = y2 - y1; const len = Math.hypot(dx, dy) || 1;
+    const cx = mx - (dy / len) * len * 0.12, cy = my + (dx / len) * len * 0.12;
+    return (
+      <Path
+        key={`${e.from}>${e.to}`}
+        d={`M${x1},${y1} Q${cx},${cy} ${x2},${y2}`}
+        fill="none"
+        stroke={colors.accent}
+        strokeOpacity={dark ? 0.5 : 0.4}
+        strokeWidth={1.2 + (e.count / maxCount) * 3.6}
+        strokeLinecap="round"
+        strokeDasharray="3 6"
+      />
+    );
+  }), [flow.edges, core, byId, dark, maxCount]);
+
+  const staticClustersAndDots = useMemo(() => (
+    <>
+      {clusters.map(c => {
+        const tint = clusterTint(c.hue, dark);
+        return (
+          <Circle
+            key={`ring-${c.id}`}
+            cx={c.x}
+            cy={c.y}
+            r={c.r}
+            fill={colors.card}
+            fillOpacity={0.9}
+            stroke={tint}
+            strokeOpacity={0.65}
+            strokeWidth={1.2}
+            onPress={() => openCluster(c)}
+          />
+        );
+      })}
+      {/* 0.2.618(#5425):名字和「x/y 在跑」以前画在圈中心,点画在它们上面 ⇒ TMAI 这种大部门的字被点盖住,
+          小圈（如 SF 0/0）文字还撑出圈外。和桌面版一致:标签放在圈下方(布局本来就给标签留了 ~45px,见 corePosition)。 */}
+      {clusters.map(c => (
+        <SvgText
+          key={`name-${c.id}`}
+          x={c.x}
+          y={c.y + c.r + 18}
+          fill={colors.text}
+          fontSize={c.r > 46 ? 13 : 11}
+          fontWeight="600"
+          textAnchor="middle"
+        >
+          {c.name}
+        </SvgText>
+      ))}
+      {clusters.map(c => (
+        <SvgText
+          key={`meta-${c.id}`}
+          x={c.x}
+          y={c.y + c.r + 32}
+          fill={colors.textSecondary}
+          fontSize={10}
+          textAnchor="middle"
+        >
+          {`${c.online}/${c.agents.length} 在跑`}
+        </SvgText>
+      ))}
+      {clusters.flatMap(c => dotPositions(c.agents.length, c.r).map((pos, i) => {
+        const agent = c.agents[i];
+        if (!agent) return null;
+        const tint = clusterTint(c.hue, dark, 10);
+        return (
+          <Circle
+            key={`dot-${c.id}-${agent.alias}`}
+            cx={c.x + pos.x}
+            cy={c.y + pos.y}
+            r={dotRadius(c.r, agent.online)}
+            fill={agent.online ? tint : colors.textMuted}
+            fillOpacity={agent.online ? 1 : 0.5}
+            onPress={() => onOpenAgent?.(agent.alias)}
+          />
+        );
+      }))}
+    </>
+  ), [clusters, dark, openCluster, onOpenAgent]);
 
   return (
     <View style={{ flex: 1, minHeight: 0, paddingHorizontal: spacing.lg, paddingTop: spacing.lg }} testID="live-org-map-native">
@@ -119,29 +218,9 @@ export default function LiveOrgMapNative(p: {
         {W > 0 && H > 0 ? (
           <Svg width={W} height={H} viewBox={`0 0 ${W} ${H}`}>
             {/* 派活线：静态虚线（不做持续流光） */}
-            {flow.edges.map(e => {
-              const a = e.from === CORE ? { ...core, r: 10 } : byId.get(e.from);
-              const b = byId.get(e.to);
-              if (!a || !b) return null;
-              const { x1, y1, x2, y2 } = edgeEnds(a, b);
-              const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
-              const dx = x2 - x1, dy = y2 - y1; const len = Math.hypot(dx, dy) || 1;
-              const cx = mx - (dy / len) * len * 0.12, cy = my + (dx / len) * len * 0.12;
-              return (
-                <Path
-                  key={`${e.from}>${e.to}`}
-                  d={`M${x1},${y1} Q${cx},${cy} ${x2},${y2}`}
-                  fill="none"
-                  stroke={colors.accent}
-                  strokeOpacity={dark ? 0.5 : 0.4}
-                  strokeWidth={1.2 + (e.count / maxCount) * 3.6}
-                  strokeLinecap="round"
-                  strokeDasharray="3 6"
-                />
-              );
-            })}
+            {staticEdges}
 
-            {/* 部门簇 + agent 点 */}
+            {/* 部门簇呼吸光环（仅此层随低频节拍更新） */}
             {clusters.map(c => {
               const tint = clusterTint(c.hue, dark);
               const r = c.online > 0 ? breathRadius(c.r, breath) : c.r;
@@ -157,66 +236,7 @@ export default function LiveOrgMapNative(p: {
                 />
               );
             })}
-            {clusters.map(c => {
-              const tint = clusterTint(c.hue, dark);
-              return (
-                <Circle
-                  key={`ring-${c.id}`}
-                  cx={c.x}
-                  cy={c.y}
-                  r={c.r}
-                  fill={colors.card}
-                  fillOpacity={0.9}
-                  stroke={tint}
-                  strokeOpacity={0.65}
-                  strokeWidth={1.2}
-                  onPress={() => openCluster(c)}
-                />
-              );
-            })}
-            {/* 0.2.618(#5425):名字和「x/y 在跑」以前画在圈中心,点画在它们上面 ⇒ TMAI 这种大部门的字被点盖住,
-                小圈（如 SF 0/0）文字还撑出圈外。和桌面版一致:标签放在圈下方(布局本来就给标签留了 ~45px,见 corePosition)。 */}
-            {clusters.map(c => (
-              <SvgText
-                key={`name-${c.id}`}
-                x={c.x}
-                y={c.y + c.r + 18}
-                fill={colors.text}
-                fontSize={c.r > 46 ? 13 : 11}
-                fontWeight="600"
-                textAnchor="middle"
-              >
-                {c.name}
-              </SvgText>
-            ))}
-            {clusters.map(c => (
-              <SvgText
-                key={`meta-${c.id}`}
-                x={c.x}
-                y={c.y + c.r + 32}
-                fill={colors.textSecondary}
-                fontSize={10}
-                textAnchor="middle"
-              >
-                {`${c.online}/${c.agents.length} 在跑`}
-              </SvgText>
-            ))}
-            {clusters.flatMap(c => dotPositions(c.agents.length, c.r).map((pos, i) => {
-              const agent = c.agents[i];
-              if (!agent) return null;
-              const tint = clusterTint(c.hue, dark, 10);
-              return (
-                <Circle
-                  key={`dot-${c.id}-${agent.alias}`}
-                  cx={c.x + pos.x}
-                  cy={c.y + pos.y}
-                  r={dotRadius(c.r, agent.online)}
-                  fill={agent.online ? tint : colors.textMuted}
-                  fillOpacity={agent.online ? 1 : 0.5}
-                  onPress={() => p.onOpenAgent?.(agent.alias)}
-                />
-              );
-            }))}
+            {staticClustersAndDots}
           </Svg>
         ) : null}
       </View>

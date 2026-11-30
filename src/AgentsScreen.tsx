@@ -80,7 +80,6 @@ import {
 import { styles } from './app-styles';
 import { applyCollapsed, buildSections, countShown, holdWhileActive, SORT_BY_ACTIVITY, toggleCollapsed } from './agents-list';
 import { AGENT_ROW_AVATAR, AGENT_ROW_DOT, AGENT_ROW_GAP, AGENT_ROW_HEIGHT, AGENT_ROW_PAD_X, AGENT_ROW_PAD_Y, AGENT_ROW_SEPARATOR_INSET, AGENT_ROW_TOUCH_MIN, agentRowGeometry, agentRowModel, latestForAgentRow, latestMessageByAgent, rowActivity, rowStatus } from './agent-row-model';
-import { TaskTimeResolver } from './agent-task-time';
 import { GROUP_BY_CYCLE, GROUP_CHIP_VISUAL_HEIGHT, GROUP_OPTION_MIN_HEIGHT, GROUP_TOGGLE_HIT_SLOP, effectiveGroupBy as effectiveGroupByFor, groupByHint, groupByLabel, groupCountLabel, groupHeaderHint, groupUnlockHint, headerViewSuffix, runtimeGroupOf, runtimeGroupRank, statusGroupOf, statusGroupRank, type GroupBy } from './agent-list-grouping';
 import { loadCollapsedGroups, loadConversationTab, peekConversationTab, saveCollapsedGroups, saveConversationTab, loadGroupBy, saveGroupBy } from './agent-list-prefs';
 import { CONVERSATION_TABS, applyConversationTab, applyConversationTabToPeople, formatTabCount, unreadConversationCount, type ConversationTab } from './conversation-tab';
@@ -111,6 +110,7 @@ import AvatarStatusRing from './AvatarStatusRing';
 import { isAliasInViewport, sameAliasSet } from './avatar-motion';
 import { agentQueryScope } from './nav-chrome';
 import { descriptionByAlias } from './node-description';
+import { getSharedTaskTimeResolver, recallLiveSessions, rememberLiveSessions, shouldApplyDiskSessionsCache } from './warm-resume-state';
 
 // 受限成员的空态文案比「还没有 agent」长,窄屏会折行:居中并留出与列表同宽的边距。
 const restrictedEmptyCopy = () => ({ textAlign: 'center' as const, paddingHorizontal: spacing.xl });
@@ -189,7 +189,11 @@ export default function AgentsScreen({
       {' '}{draftPreview(text)}
     </Text>
   );
-  const [sessions, setSessions] = useState<Session[]>(preview?.sessions ?? []);
+  // #5428:切到别的 tab 再回来,搜索词不再清空。按 账号(profile / 用户名)+ Hub + 网络 记,
+  // 同一 Hub 的不同账号、不同网络互不串;组件没卸载但换了账号 / 网络时,也换成那一份。
+  const queryScope = agentQueryScope(cfg);
+  const initialLiveSessions = preview ? preview.sessions : recallLiveSessions<Session>(queryScope);
+  const [sessions, setSessions] = useState<Session[]>(initialLiveSessions ?? []);
   // Hub #3711 —— 机器别名：同一台机器的多个节点按 hostname 去重后各查一次。
   const [machineAliasTick, setMachineAliasTick] = useState(0);
   useEffect(() => subscribeMachineAliases(() => setMachineAliasTick(v => v + 1)), []);
@@ -205,12 +209,9 @@ export default function AgentsScreen({
   const agentDirectory = useAgentDirectory(cfg, !preview);
   // 默认折叠：49 个「已登记节点」铺在列表最前面会把真正的 Agent 顶到屏幕外（admin 2026-10-22 反馈）。
   const [registeredCollapsed, setRegisteredCollapsed] = useState(true);
-  const [loading, setLoading] = useState(!preview);
+  const [loading, setLoading] = useState(!preview && !(initialLiveSessions && initialLiveSessions.length > 0));
   const [refreshing, setRefreshing] = useState(false);
   const [failed, setFailed] = useState(false);
-  // #5428:切到别的 tab 再回来,搜索词不再清空。按 账号(profile / 用户名)+ Hub + 网络 记,
-  // 同一 Hub 的不同账号、不同网络互不串;组件没卸载但换了账号 / 网络时,也换成那一份。
-  const queryScope = agentQueryScope(cfg);
   const [query, setQueryState] = useState(() => rememberedQueries.get(queryScope) ?? '');
   const setQuery = useCallback((q: string) => { rememberedQueries.set(queryScope, q); setQueryState(q); }, [queryScope]);
   const lastQueryScope = useRef(queryScope);
@@ -351,9 +352,12 @@ export default function AgentsScreen({
     [latestByAgent, chatLatest, cfg.networkId],
   );
   // Rows whose second line is the task text get the time of the task that text came from
-  // (agent-task-time.ts). One resolver per hub + network; a heartbeat never triggers a read.
-  const taskTimes = useMemo(() => new TaskTimeResolver(async alias =>
-    (await fetchTasks(cfg, { to_name: alias, limit: 1, skipStats: true })).tasks ?? []),
+  // (agent-task-time.ts). Reused across tab switches / warm remounts per (hub, token, network)
+  // so resolved timestamps never flash empty/stale on resume (#5421).
+  const taskTimes = useMemo(() => getSharedTaskTimeResolver(
+    `${cfg.serverUrl}|${cfg.token}|${cfg.networkId ?? ''}`,
+    async alias => (await fetchTasks(cfg, { to_name: alias, limit: 1, skipStats: true })).tasks ?? [],
+  ),
   // eslint-disable-next-line react-hooks/exhaustive-deps
   [cfg.serverUrl, cfg.token, cfg.networkId]);
   const [taskTimesTick, setTaskTimesTick] = useState(0);
@@ -480,6 +484,7 @@ export default function AgentsScreen({
       const data = await statusRead;
       const next = data.sessions ?? [];
       setSessions(next);
+      rememberLiveSessions(queryScope, next);
       rememberAgentNetworks(cfg, next);
       setFailed(false);
       // Persist for the next cold start's stale-while-revalidate paint.
@@ -507,20 +512,20 @@ export default function AgentsScreen({
 
   // Perf (load time): paint the last-known agents from the disk cache
   // immediately so cold start shows content instead of a blank spinner; the
-  // live fetch below refreshes within the same tick. Only fills in if the
-  // fetch hasn't already populated the list (prev.length guard), so fresh
-  // data always wins the race.
+  // live fetch below refreshes within the same tick. Never overwrite fresher
+  // live sessions already fetched in this process (#5421).
   useEffect(() => {
     if (preview) return;
+    if (!shouldApplyDiskSessionsCache(sessions.length, queryScope)) return;
     let live = true;
     loadSessionsCache(cfg.profileId).then(cached => {
-      if (live && cached && cached.length) {
-        setSessions(prev => (prev.length ? prev : cached));
+      if (live && cached && cached.length && shouldApplyDiskSessionsCache(0, queryScope)) {
+        setSessions(prev => (shouldApplyDiskSessionsCache(prev.length, queryScope) ? cached : prev));
         setLoading(false);
       }
     });
     return () => { live = false; };
-  }, [cfg.profileId]);
+  }, [cfg.profileId, queryScope]);
 
   // Foreground-only polling: 10s while visible, paused in background, instant
   // refresh on resume (shared hook — see usePoll).
@@ -1349,7 +1354,7 @@ export default function AgentsScreen({
       // some RN versions, and correctness beats the marginal extra saving.)
       initialNumToRender={12}
       maxToRenderPerBatch={12}
-      windowSize={9}
+      windowSize={Platform.OS === 'android' ? 5 : 9}
       updateCellsBatchingPeriod={50}
       contentContainerStyle={compact ? { paddingHorizontal: spacing.sm, paddingBottom: spacing.sm } : { paddingBottom: spacing.sm }}
       refreshControl={

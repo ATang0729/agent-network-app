@@ -49,14 +49,15 @@ function Picture({ plan, name, size, testID, hubUrl, token }: {
     ...(Platform.OS === 'android' ? null : { borderRadius: avatarRadius(size) }),
   };
   const fadeDuration = Platform.OS === 'android' ? 0 : undefined;
+  const resizeMethod = Platform.OS === 'android' ? 'resize' as const : undefined;
   return <View testID={testID} style={{ width: size, height: size, borderRadius: avatarRadius(size),
     overflow: 'hidden', alignItems: 'center', justifyContent: 'center', backgroundColor: colors.rowHover }}>
     <Text fixedSize style={{ color: colors.text, fontSize: Math.max(10, Math.round(size * 0.42)) }}>
       {Array.from(name.trim())[0]?.toUpperCase() || '·'}
     </Text>
     {source && !failed && plan && 'uri' in plan ? <UserAvatarImage value={plan.uri} hubUrl={hubUrl} token={token}
-      testID={testID ? `${testID}-image` : undefined} onError={handleError} fadeDuration={fadeDuration}
+      testID={testID ? `${testID}-image` : undefined} onError={handleError} fadeDuration={fadeDuration} resizeMethod={resizeMethod}
       style={imgStyle} /> : source && !failed ? <Image testID={testID ? `${testID}-image` : undefined} source={source}
-      onError={handleError} fadeDuration={fadeDuration} style={imgStyle} /> : null}
+      onError={handleError} fadeDuration={fadeDuration} resizeMethod={resizeMethod} style={imgStyle} /> : null}
   </View>;
 }

@@ -12,9 +12,32 @@
 
 export interface ConditionalCfg { serverUrl: string; token: string; profileId?: string }
 
-const MAX_ENTRIES = 32;
+const MAX_ENTRIES = 16;
+/** Total retained response body char budget (~8 MB UTF-16 max) so large /api/status + /api/requirements ETags cannot hoard heap. */
+const MAX_TOTAL_CHARS = 4 * 1024 * 1024;
 const store = new Map<string, { etag: string; text: string }>();
+let totalChars = 0;
 const keyOf = (cfg: ConditionalCfg, path: string) => `${cfg.profileId ?? ''}\u0000${cfg.serverUrl}\u0000${cfg.token}\u0000${path}`;
+
+function deleteEntry(key: string): void {
+  const prev = store.get(key);
+  if (!prev) return;
+  totalChars = Math.max(0, totalChars - prev.text.length);
+  store.delete(key);
+}
+
+function setEntry(key: string, entry: { etag: string; text: string }): void {
+  deleteEntry(key);
+  // Single huge body larger than the entire budget is not retained in RAM.
+  if (entry.text.length > MAX_TOTAL_CHARS) return;
+  store.set(key, entry);
+  totalChars += entry.text.length;
+  while (store.size > MAX_ENTRIES || (totalChars > MAX_TOTAL_CHARS && store.size > 1)) {
+    const oldest = store.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    deleteEntry(oldest);
+  }
+}
 
 /** 要带的请求头:记着这个读的 ETag 就带 If-None-Match,没有就是空对象。 */
 export function conditionalHeaders(cfg: ConditionalCfg, path: string): Record<string, string> {
@@ -42,19 +65,29 @@ export async function readConditionalText(cfg: ConditionalCfg, path: string, res
   const text = await res.text();
   const etag = res.headers?.get?.('etag') ?? null;
   if (etag) {
-    store.delete(key);
-    store.set(key, { etag, text });
-    while (store.size > MAX_ENTRIES) store.delete(store.keys().next().value as string);
+    setEntry(key, { etag, text });
   } else {
-    store.delete(key);
+    deleteEntry(key);
   }
   return text;
+}
+
+/** Keep at most `keepEntries` most-recent ETag bodies (called on mobile background trim). */
+export function trimConditionalReads(keepEntries = 4): void {
+  const limit = Math.max(0, Math.floor(keepEntries));
+  while (store.size > limit) {
+    const oldest = store.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    deleteEntry(oldest);
+  }
 }
 
 /** 退出登录 / 切换账号 / 重新登录 / 删除本机数据:一律清空。 */
 export function clearConditionalReads(): void {
   store.clear();
+  totalChars = 0;
 }
 
 /** Test-only. */
 export function __conditionalReadsSize(): number { return store.size; }
+export function __conditionalReadsChars(): number { return totalChars; }

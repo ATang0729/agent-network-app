@@ -21,7 +21,17 @@ export type PinyinProvider = (text: string) => PinyinPair;
 
 let provider: PinyinProvider | null = null;
 let loadFailed = false;
+const MAX_PINYIN_CACHE = 2000;
 const cache = new Map<string, PinyinPair>();
+
+function cachePinyin(text: string, entry: PinyinPair): void {
+  cache.delete(text);
+  cache.set(text, entry);
+  while (cache.size > MAX_PINYIN_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+}
 
 /**
  * 测试注入点:避免单测依赖 564KB 字典包。生产路径不调用它。
@@ -81,7 +91,7 @@ export function pinyinMatch(text: string, filter: string): boolean {
   let entry = cache.get(text);
   if (!entry) {
     entry = p(text);
-    cache.set(text, entry);
+    cachePinyin(text, entry);
   }
   return entry[0].includes(f) || entry[1].includes(f);
 }
@@ -97,7 +107,7 @@ export function toPinyin(text: string): string | null {
   let entry = cache.get(text);
   if (!entry) {
     entry = p(text);
-    cache.set(text, entry);
+    cachePinyin(text, entry);
   }
   return entry[0];
 }

@@ -80,6 +80,12 @@ export const createConversationStore = <T>(maxEntries = 50) => {
       cache.clear();
     },
 
+    /** Keep only the `keepEntries` most recently used conversations (background memory trim). */
+    trim(keepEntries: number): void {
+      const limit = Math.max(0, Math.floor(keepEntries));
+      while (cache.size > limit) cache.delete(cache.keys().next().value as string);
+    },
+
     size(): number {
       return cache.size;
     },

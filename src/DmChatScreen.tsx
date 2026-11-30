@@ -531,6 +531,10 @@ export default function DmChatScreen({ cfg, networkId, peer: peerProp, group, on
           data={data}
           keyExtractor={m => m.message_id}
           contentContainerStyle={{ padding: spacing.lg }}
+          initialNumToRender={12}
+          maxToRenderPerBatch={8}
+          windowSize={7}
+          updateCellsBatchingPeriod={50}
           testID="dm-list"
           ListFooterComponent={data.length ? null : <Text style={styles.beginning}>{isGroup ? t('group.empty') : t('dm.empty', { name })}</Text>}
           renderItem={({ item, index }) => {

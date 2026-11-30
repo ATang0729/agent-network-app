@@ -109,6 +109,7 @@ const AliasAvatar = memo(function AliasAvatar({ alias, size: baseSize = 32, fixe
           source={source!}
           onError={handleError}
           fadeDuration={Platform.OS === 'android' ? 0 : undefined}
+          resizeMethod={Platform.OS === 'android' ? 'resize' : undefined}
           style={{
             position: 'absolute',
             top: 0,

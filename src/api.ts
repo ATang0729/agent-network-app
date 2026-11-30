@@ -334,7 +334,9 @@ export interface HubNode extends TurnCapabilityReport {
   attrs_revision?: number;
   /** Hub ≥ .93(#2275):调用者能不能改这个节点的模式 —— 「权限」分区只在它为 true 时出现。 */
   viewer_can?: { permission_mode?: boolean } | null;
-  /** #5867 —— 节点是否连接外置/共享服务（如外置 Codex / 共享 OpenCode），暂不支持保险库授权。 */
+  /** #5867 —— 节点是否具备保险库自动授权能力（新 Hub 必返 boolean，旧 Hub 缺省为 undefined）。 */
+  secret_grants_capable?: boolean;
+  /** #5867 —— 节点是否连接外置/共享服务（如外置 Codex / 共享 OpenCode），暂不支持自动下发密钥。 */
   external_secret_server?: boolean;
   /** #5867 —— 节点重启后缺失的密钥名列表（仅对人类 owner/admin 投影，普通成员不可见）。 */
   missing_secret_keys?: string[] | null;
@@ -2585,6 +2587,7 @@ export type SecretGrantSyncState =
   | 'revoked_cleaned'
   | 'expired'
   | 'shadowed'
+  | 'unsupported'
   | 'failed';
 
 export interface SecretGrantChildState {
@@ -2696,9 +2699,9 @@ export const createSecretGrantsApi = async (
     if (!res.ok || !body || body.ok !== true) {
       if (body?.error === 'grant_target_unsupported') {
         const who = typeof body.alias === 'string' && body.alias.trim() ? `节点「${body.alias.trim()}」` : '该节点';
-        const msg = body.reason === 'claude_code_cli_unsupported'
-          ? `${who}为 claude-code-cli 直跑节点，暂不支持保险库自动授权（请直接在节点本地配置）`
-          : `${who}运行外置/共享服务，暂不支持保险库自动授权（请直接在对应服务端配置）`;
+        const msg = body.reason === 'external_secret_server_unsupported'
+          ? `${who}连接的是外部或共享服务，暂不支持自动下发密钥（请直接到对应服务端配置）`
+          : `${who}暂不支持自动下发密钥（可能需要先升级节点程序，或在该节点本地手动配置）`;
         return { ok: false, error: msg };
       }
       return { ok: false, error: String(body?.error ?? `HTTP ${res.status}`) };

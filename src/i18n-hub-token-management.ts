@@ -19,20 +19,20 @@ registerTranslations({
     'After deletion, authorized machines will remove it automatically. Previously hand-copied keys will not be removed; if leaked, revoke the old key at the provider.',
   ],
   'hubToken.deleteAffectedLoading': [
-    '正在检查当前授权关联的节点…',
-    'Checking currently authorized nodes…',
+    '正在检查已授权的节点…',
+    'Checking authorized nodes…',
   ],
   'hubToken.deleteAffectedList': [
-    '受影响的已授权目标（{count}）：{names}。注意：若节点 config.json 的 _envRef 仍引用此密钥，冷重启或宿主机重启时会因缺键启动失败，请先移除引用或重新授权。',
-    'Affected authorized targets ({count}): {names}. Note: if a node config.json _envRef still references this key, cold reboot or daemon restart will fail to boot—remove the reference or re-authorize first.',
+    '下面这些已授权的节点正在用它或尚未清完（{count}）：{names}。删掉后它们会失去这个密钥；如果节点设置里还写着它，机器重启后会启动不了，请先去掉（此名单仅含已授权节点，不含手动写入设置的机器）。',
+    'Authorized nodes using this key or still cleaning up ({count}): {names}. After deletion they will lose it; if any node settings still reference it, the node may fail to start after a machine reboot—remove it first (this list only covers authorized nodes, not manually configured ones).',
   ],
   'hubToken.deleteAffectedNone': [
-    '当前无活跃授权节点。注意：若节点 config.json 的 _envRef 仍引用此密钥，冷重启时仍可能因缺键启动失败。',
-    'No active granted nodes right now. Note: if any node config.json _envRef still references this key, cold reboot may still fail to boot.',
+    '当前没有通过这里授权过的节点。如果某些节点设置里还手动写着它，机器重启后会启动不了，请先去掉。',
+    'No nodes are currently authorized here. If any node settings still reference this key manually, it may fail to start after a machine reboot—remove it first.',
   ],
   'hubToken.deleteAffectedFallback': [
-    '未能读取关联节点清单（可能是旧版 Hub 或网络波动）。注意：若节点 config.json 的 _envRef 仍引用此密钥，冷重启或宿主机重启时可能因缺键启动失败。',
-    'Could not load affected nodes (older Hub or network hiccup). Note: if any node config.json _envRef still references this key, cold reboot or daemon restart may fail to boot.',
+    '暂时无法读取已授权节点名单。删掉后已授权节点会失去这个密钥；如果节点设置里还写着它，机器重启后会启动不了，请先去掉。',
+    'Could not load authorized nodes right now. Authorized nodes will lose this key after deletion; if any node settings still reference it, the node may fail to start after a machine reboot—remove it first.',
   ],
   'hubToken.learnMore': ['了解更多', 'Learn more'],
   'hubToken.hideMore': ['收起说明', 'Hide details'],

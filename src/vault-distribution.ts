@@ -27,6 +27,7 @@ export function grantSyncStateLabel(syncState: SecretGrantSyncState, syncedVersi
     case 'revoked_cleaned': return '已吊销并清出进程';
     case 'expired': return '已过期';
     case 'shadowed': return '已同步但被节点外层环境变量遮蔽';
+    case 'unsupported': return '此节点暂不支持';
     case 'failed': return '同步失败';
     default: return '同步中';
   }
@@ -130,13 +131,15 @@ export interface VaultDistributeTarget {
   online?: boolean;
 }
 
-/** #5867: 外置/共享服务节点与 claude-code-cli 直跑节点无法接管保险库授权，前端不列入可勾选目标。
- *  注意：不得以 opencode_server 作为判据（私有 V2 共存节点同样会上报 opencode_server）。 */
+/** #5867 P1-①: 按节点实际能力判断是否支持自动下发密钥（不靠写死 runtime 名单）：
+ *  - 宿主机（host_supervisor）本身可作为授权目标（其不支持的子节点由 Hub 侧自动过滤）；
+ *  - 外置/共享服务节点一律不支持；
+ *  - 新 Hub 明确投影 secret_grants_capable=false 的普通节点一律不支持（自动覆盖 claude-code / 插件 / 老节点）；
+ *  - 旧 Hub 未返回该布尔字段（undefined）时保持兼容不误藏全部节点。 */
 export function isVaultGrantUnsupportedNode(n: HubNode): boolean {
   if (!n || n.role === 'host_supervisor') return false;
   if (n.external_secret_server === true || n.config_snapshot?.external_secret_server === true) return true;
-  const rt = String(n.runtime ?? '').trim().toLowerCase();
-  if (rt === 'claude-code-cli') return true;
+  if (typeof n.secret_grants_capable === 'boolean') return !n.secret_grants_capable;
   return false;
 }
 

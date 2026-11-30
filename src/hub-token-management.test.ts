@@ -81,17 +81,18 @@ await test('deleteHubSecretApi merges externalSignal, maps owner-only 403, and d
     globalThis.fetch = origFetch;
   }
 });
-await test('#5867 (b): delete confirmation lists active granted nodes/daemons and warns about cold-reboot _envRef', () => {
+await test('#5867 (b): delete confirmation lists active + uncleaned revoked authorized nodes with plain human copy', () => {
   const summary = summarizeAffectedGrantTargets([
-    { status: 'active', target_type: 'node', target_id: 'n_2', target_alias: 'worker-b' },
-    { status: 'active', target_type: 'node', target_id: 'n_2', target_alias: 'worker-b' }, // duplicate env alias
-    { status: 'active', target_type: 'daemon', target_id: 'd_1', target_alias: 'prod-host' },
-    { status: 'revoked', target_type: 'node', target_id: 'n_old', target_alias: 'revoked-node' },
-    { status: 'expired', target_type: 'node', target_id: 'n_exp', target_alias: 'expired-node' },
-    { status: 'active', target_type: 'node', target_id: 'n_1', target_alias: 'alpha' },
-  ], 2);
-  assert.equal(summary.total, 3);
-  assert.deepEqual(summary.shown, ['alpha', 'prod-host (Daemon)']);
+    { status: 'active', sync_state: 'synced', target_type: 'node', target_id: 'n_2', target_alias: 'worker-b' },
+    { status: 'active', sync_state: 'synced', target_type: 'node', target_id: 'n_2', target_alias: 'worker-b' }, // duplicate env alias
+    { status: 'active', sync_state: 'synced', target_type: 'daemon', target_id: 'd_1', target_alias: 'prod-host' },
+    { status: 'revoked', sync_state: 'revoked_pending_restart', target_type: 'node', target_id: 'n_pending', target_alias: 'beta-pending' },
+    { status: 'revoked', sync_state: 'revoked_cleaned', target_type: 'node', target_id: 'n_old', target_alias: 'cleaned-node' },
+    { status: 'expired', sync_state: 'expired', target_type: 'node', target_id: 'n_exp', target_alias: 'expired-node' },
+    { status: 'active', sync_state: 'synced', target_type: 'node', target_id: 'n_1', target_alias: 'alpha' },
+  ], 3);
+  assert.equal(summary.total, 4);
+  assert.deepEqual(summary.shown, ['alpha', 'beta-pending（待清理）', 'prod-host（宿主机）']);
   assert.equal(summary.more, 1);
 
   const read = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8');
@@ -99,8 +100,11 @@ await test('#5867 (b): delete confirmation lists active granted nodes/daemons an
   assert(ui.includes('fetchSecretGrants(cfg, { key: confirmDelete })'));
   assert(ui.includes('hub-token-delete-affected-${name}'));
   const i18n = read('./i18n-hub-token-management.ts');
-  assert(i18n.includes('_envRef') && i18n.includes('冷重启'));
+  const affectedBlock = i18n.slice(i18n.indexOf("'hubToken.deleteAffectedLoading'"), i18n.indexOf("'hubToken.learnMore'"));
+  assert(affectedBlock.includes('机器重启后会启动不了') && affectedBlock.includes('仅含已授权节点'));
+  assert(!/Daemon|config\.json|_envRef|claude-code-cli|保险库|Vault/.test(affectedBlock), 'new delete-confirm copy must avoid internal jargon');
   const secretsPane = read('./HubSecretsPane.tsx');
   assert(secretsPane.includes('hub-secrets-hidden-unsupported') && secretsPane.includes('countUnsupportedVaultNodes'));
+  assert(!secretsPane.includes('claude-code-cli'));
 });
 console.log(`${passed}/5 Hub token core groups passed`);

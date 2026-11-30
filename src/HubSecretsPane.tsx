@@ -608,7 +608,7 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
 
                   {hiddenUnsupportedCount > 0 ? (
                     <Text testID="hub-secrets-hidden-unsupported" style={styles.meta}>
-                      已自动隐藏 {hiddenUnsupportedCount} 个暂不支持保险库授权的节点（外置/共享服务或 claude-code-cli 直跑）
+                      已自动隐藏 {hiddenUnsupportedCount} 个暂不支持自动下发密钥的节点
                     </Text>
                   ) : null}
 

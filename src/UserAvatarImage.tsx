@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { Image, Platform, type ImageProps } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import { appFetch } from './app-fetch';
@@ -24,7 +24,7 @@ async function loadAvatar(url: string, token: string): Promise<AvatarResource> {
 }
 
 /** Reauthorize on every mount. Temporary pixels are released on unmount, never reused as an ACL cache. */
-export default function UserAvatarImage({ value, hubUrl, token, ...props }: Omit<ImageProps, 'source'> & {
+const UserAvatarImage = memo(function UserAvatarImage({ value, hubUrl, token, fadeDuration, ...props }: Omit<ImageProps, 'source'> & {
   value: string; hubUrl: string; token?: string;
 }) {
   const avatar = userAvatarPath(value);
@@ -41,8 +41,14 @@ export default function UserAvatarImage({ value, hubUrl, token, ...props }: Omit
     }).catch(() => { /* Keep the caller's fallback, never retry without auth. */ });
     return () => { live = false; release?.(); };
   }, [key, avatar?.path, hubUrl, token, value]);
-  if (avatar) return local?.key === key ? <Image {...props} source={{ uri: local.uri }} /> : null;
+  const localUri = avatar && local?.key === key ? local.uri : null;
+  const localSource = useMemo(() => (localUri ? { uri: localUri } : null), [localUri]);
+  const externalSource = useMemo(() => ({ uri: value }), [value]);
+  const resolvedFade = fadeDuration ?? (Platform.OS === 'android' ? 0 : undefined);
+  if (avatar) return localSource ? <Image {...props} fadeDuration={resolvedFade} source={localSource} /> : null;
   // Protected/legacy API routes must not fall through to unauthenticated external image loading.
   if (value.startsWith('/') || /\/api\/(?:files\/|users\/[^/?#]*\/avatar)/i.test(value) || !validateCustomAvatarUrl(value).ok) return null;
-  return <Image {...props} source={{ uri: value }} />;
-}
+  return <Image {...props} fadeDuration={resolvedFade} source={externalSource} />;
+});
+
+export default UserAvatarImage;

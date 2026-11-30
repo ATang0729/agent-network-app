@@ -31,6 +31,7 @@ import './i18n-node-permissions';
 import './i18n-node-grants';
 import './i18n-hub-voice';
 import './i18n-hub-storage';
+import './i18n-prompt-pending';
 
 let p = 0, t = 0;
 const ck = (name: string, ok: boolean) => { t++; if (ok) p++; console.log(`${ok ? 'PASS' : 'FAIL'}: ${name}`); };
@@ -72,6 +73,7 @@ migrated.push('src/NodePermissionSection.tsx');
 migrated.push('src/NodeGrantsCard.tsx');
 migrated.push('src/HubVoiceSettingsCard.tsx');
 migrated.push('src/HubStorageSettingsCard.tsx');
+migrated.push('src/PromptPendingCard.tsx');
 function untranslated(file: string, raw: string): string[] {
   const source = raw.replace(/\r\n?/g, '\n');
   const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);

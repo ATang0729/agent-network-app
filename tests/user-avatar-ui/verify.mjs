@@ -73,6 +73,7 @@ await run(out.pathname, async ({ c, page, test, shot, navigate, state }) => {
   const account = async () => {
     if (c.phone) { await el('settings-back').click(); await el('settings-row-account').click(); }
     else await el('settings-sidebar').getByText('账号', { exact: true }).click();
+    await el('user-avatar-row').click();
     await el('user-avatar-upload').waitFor();
     await page.waitForFunction(() => {
       const root = document.querySelector('[data-testid="user-avatar-preview"]');
@@ -114,6 +115,7 @@ await run(out.pathname, async ({ c, page, test, shot, navigate, state }) => {
     test('receipt displays new decoded preview and success', await preview() !== before && await message() === '已保存到 Hub' && downloads.some(d => d.url.endsWith('/v1.png') && d.authorized));
     await shot('uploaded');
     // Remount through real Settings navigation to verify persisted profile reads.
+    await el('user-avatar-dialog-close').click();
     if (c.phone) { await el('settings-back').click(); await el('settings-row-users').click(); }
     else await el('settings-sidebar').getByText('组织与权限', { exact: true }).click();
     await el('org-access-tab-members').click({ timeout: 10000 });

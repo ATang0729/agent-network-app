@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Image, Pressable, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Image, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { Text, TextInput } from './ui-text';
 import { Ionicons } from './icons';
 import type { HubConfig } from './api';
 import { fetchAuthMe, forgetAuthMeFor, HubRequestError, putUserAvatar } from './user-admin-api';
 import { POOL_FILENAMES, poolFileNameForAlias, validateCustomAvatarUrl } from './lib/avatar-resolve';
 import { sourceForFile } from './lib/avatars';
-import { SettingsButton, SettingsCardContent, SettingsGroup } from './settings-kit';
+import DialogFrame from './DialogFrame';
+import { SettingsButton, SettingsGroup, SettingsRow } from './settings-kit';
 import { colors, onThemeChange, avatarRadius, radius, spacing } from './theme';
 import { useTranslation } from './i18n-react';
 import { t } from './i18n';
@@ -23,10 +24,15 @@ export default function UserAvatarEditor({ cfg }: { cfg: HubConfig }) {
 
 function Editor({ cfg }: { cfg: HubConfig }) {
   useTranslation();
+  // 20 个预设：宽屏 10 个一行 × 2，窄屏 5 个一行 × 4，最后一行不剩零头。
+  const perRow = useWindowDimensions().width >= 600 ? 10 : 5;
   const live = useRef(true);
   const busyRef = useRef(false);
   const [user, setUser] = useState<{ id: string; avatar: string | null } | null>(null);
   const [url, setUrl] = useState('');
+  // 2026-11-30 admin「这些东西留在这里很难看」：账号页只留一行，编辑都收进弹窗；图片网址再收一层。
+  const [open, setOpen] = useState(false);
+  const [urlOpen, setUrlOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [stage, setStage] = useState('userAvatar.busy');
@@ -84,19 +90,31 @@ function Editor({ cfg }: { cfg: HubConfig }) {
   const canSaveUrl = !disabled && !!url.trim();
   const isErrorMsg = message !== '' && message !== 'userAvatar.saved';
 
-  return <SettingsGroup title={t('userAvatar.title')} testID="user-avatar-editor">
-    <SettingsCardContent>
-      <View style={styles.heroRow}>
-        <View style={styles.previewFrame}>
-          <Text style={styles.fallbackText} numberOfLines={1} testID="user-avatar-fallback">{cfg.username || '·'}</Text>
-          {source && !imageError ? avatar && !avatar.startsWith('/avatars/')
-            ? <UserAvatarImage key={avatar} value={avatar} hubUrl={cfg.serverUrl} token={cfg.token} testID="user-avatar-preview" onError={() => setImageError(true)} style={styles.previewImg} />
-            : <Image testID="user-avatar-preview" source={source} onError={() => setImageError(true)} style={styles.previewImg} /> : null}
-        </View>
-        <View style={styles.heroCopy}>
-          <Text testID="user-avatar-hint" style={styles.heroHint}>{t('userAvatar.hint')}</Text>
-          {user ? <Text testID="user-avatar-upload-hint" style={styles.uploadHint}>{t('userAvatar.uploadHint')}</Text> : null}
-        </View>
+  // 预览图两处用:账号页那一行(小)和弹窗(大)。同一个 source / 失败回退规则。
+  const picture = (size: number, testID: string, fallbackID?: string) => (
+    <View style={[styles.previewFrame, { width: size, height: size }]}>
+      <Text style={[styles.fallbackText, { fontSize: Math.round(size * 0.28) }]} numberOfLines={1} testID={fallbackID}>{cfg.username || '·'}</Text>
+      {source && !imageError ? avatar && !avatar.startsWith('/avatars/')
+        ? <UserAvatarImage key={avatar} value={avatar} hubUrl={cfg.serverUrl} token={cfg.token} testID={testID} onError={() => setImageError(true)} style={[styles.previewImg, { width: size, height: size, borderRadius: avatarRadius(size) }]} />
+        : <Image testID={testID} source={source} onError={() => setImageError(true)} style={[styles.previewImg, { width: size, height: size, borderRadius: avatarRadius(size) }]} /> : null}
+    </View>
+  );
+  const close = () => { setOpen(false); setUrlOpen(false); setUrl(''); if (message === 'userAvatar.saved' || message === 'userAvatar.invalid') setMessage(''); };
+
+  return <>
+    <SettingsGroup testID="user-avatar-editor">
+      <SettingsRow
+        label={t('userAvatar.title')}
+        icon="person-circle-outline"
+        valueExtra={picture(32, 'user-avatar-row-preview')}
+        onPress={() => setOpen(true)}
+        testID="user-avatar-row"
+      />
+    </SettingsGroup>
+    {open ? <DialogFrame title={t('userAvatar.title')} closeLabel={t('userAvatar.close')} onClose={close} maxWidth={DIALOG_WIDTH} testID="user-avatar-dialog">
+      <View style={styles.hero}>
+        {picture(80, 'user-avatar-preview', 'user-avatar-fallback')}
+        <Text testID="user-avatar-hint" style={styles.heroHint}>{t('userAvatar.hint')}</Text>
       </View>
       {user ? <View style={styles.actionRow}>
         <Pressable
@@ -130,6 +148,7 @@ function Editor({ cfg }: { cfg: HubConfig }) {
           <Text style={styles.resetBtnText}>{t('userAvatar.reset')}</Text>
         </Pressable>
       </View> : null}
+      {user ? <Text testID="user-avatar-upload-hint" style={styles.uploadHint}>{t('userAvatar.uploadHint')}</Text> : null}
 
       {loading ? <View style={styles.statusRow}>
         <ActivityIndicator size="small" color={colors.textMuted} />
@@ -137,9 +156,8 @@ function Editor({ cfg }: { cfg: HubConfig }) {
       </View> : null}
 
       {user ? <>
-        <View style={styles.divider} />
         <Text style={styles.sectionLabel}>{t('userAvatar.presets')}</Text>
-        <View style={styles.presetGrid}>
+        <View style={[styles.presetGrid, { maxWidth: perRow * PRESET_TILE + (perRow - 1) * spacing.sm }]}>
           {POOL_FILENAMES.map((file, i) => {
             const selected = activePoolFile === file;
             return <Pressable
@@ -162,7 +180,20 @@ function Editor({ cfg }: { cfg: HubConfig }) {
           })}
         </View>
 
-        <View style={styles.divider} />
+        {/* 高级的收起来:填网址的人很少,默认只露一行字。 */}
+        <Pressable
+          testID="user-avatar-url-toggle"
+          accessibilityRole="button"
+          accessibilityState={{ expanded: urlOpen }}
+          aria-expanded={urlOpen}
+          disabled={disabled}
+          onPress={() => setUrlOpen(v => !v)}
+          style={({ pressed, hovered }: any) => [styles.urlToggle, (pressed || hovered) && !disabled && { opacity: 0.72 }]}
+        >
+          <Text style={styles.urlToggleText}>{t('userAvatar.useUrl')}</Text>
+          <Ionicons name={urlOpen ? 'chevron-up' : 'chevron-down'} size={14} color={colors.textMuted} />
+        </Pressable>
+        {urlOpen ? <>
         <View style={styles.urlRow}>
           <TextInput
             testID="user-avatar-url"
@@ -198,6 +229,7 @@ function Editor({ cfg }: { cfg: HubConfig }) {
           </Pressable>
         </View>
         <Text style={styles.remoteNote}>{t('userAvatar.remote')}</Text>
+        </> : null}
       </> : !loading ? <SettingsButton label={t('userAvatar.retry')} testID="user-avatar-retry" onPress={() => void load()} /> : null}
 
       {busy ? <View style={styles.statusRow}>
@@ -209,22 +241,23 @@ function Editor({ cfg }: { cfg: HubConfig }) {
           {t(message)}
         </Text>
       </View> : null}
-    </SettingsCardContent>
-  </SettingsGroup>;
+    </DialogFrame> : null}
+  </>;
 }
 
+const PRESET_TILE = 46;
+/** 10 个一行 × 2 行的预设头像刚好放下。 */
+const DIALOG_WIDTH = 580;
+
 const makeStyles = () => StyleSheet.create({
-  heroRow: {
-    flexDirection: 'row',
+  hero: {
     alignItems: 'center',
-    gap: spacing.md + 2,
+    gap: spacing.sm + 2,
   },
   previewFrame: {
-    width: 64,
-    height: 64,
     borderRadius: radius.pill,
     backgroundColor: colors.subtleFill,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.border,
     alignItems: 'center',
     justifyContent: 'center',
@@ -239,32 +272,26 @@ const makeStyles = () => StyleSheet.create({
   },
   previewImg: {
     position: 'absolute',
-    width: 64,
-    height: 64,
-    borderRadius: avatarRadius(64),
-  },
-  heroCopy: {
-    flex: 1,
-    minWidth: 0,
   },
   heroHint: {
     color: colors.text,
-    fontSize: 14,
-    fontWeight: '500',
-    lineHeight: 20,
+    fontSize: 13,
+    lineHeight: 19,
+    textAlign: 'center',
   },
   uploadHint: {
     color: colors.textMuted,
     fontSize: 12,
     lineHeight: 17,
-    marginTop: spacing.xs,
+    marginTop: -spacing.xs,
+    textAlign: 'center',
   },
   actionRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: spacing.sm,
-    marginTop: spacing.md,
   },
   uploadBtn: {
     flexDirection: 'row',
@@ -299,26 +326,21 @@ const makeStyles = () => StyleSheet.create({
   neutralHover: {
     backgroundColor: colors.groupedRowPressed,
   },
-  divider: {
-    height: StyleSheet.hairlineWidth,
-    backgroundColor: colors.border,
-    marginVertical: spacing.lg,
-  },
   sectionLabel: {
     color: colors.textMuted,
     fontSize: 12,
     fontWeight: '500',
-    marginBottom: spacing.sm + 2,
+    marginTop: spacing.sm,
   },
   presetGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
+    alignSelf: 'center',
     gap: spacing.sm,
-    maxWidth: 534,
   },
   presetTile: {
-    width: 46,
-    height: 46,
+    width: PRESET_TILE,
+    height: PRESET_TILE,
     borderRadius: radius.pill,
     backgroundColor: colors.subtleFill,
     borderWidth: 2,
@@ -338,6 +360,17 @@ const makeStyles = () => StyleSheet.create({
     width: 40,
     height: 40,
     borderRadius: avatarRadius(40),
+  },
+  urlToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 4,
+    minHeight: 32,
+  },
+  urlToggleText: {
+    color: colors.textSecondary,
+    fontSize: 13,
   },
   urlRow: {
     flexDirection: 'row',

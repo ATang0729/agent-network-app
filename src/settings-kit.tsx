@@ -178,7 +178,7 @@ export function SettingsRow({ label, subtitle, subtitleTone, value, valueTone, v
       {valueExtra ? <View style={styles.valueExtra}>{valueExtra}</View> : null}
       {value ? <Text style={[styles.value, valueExtra ? styles.valueFit : null, { color: toneColor(valueTone, colors.textMuted) }]} numberOfLines={1} testID={`${id}-value`}>{value}</Text> : null}
       {showChevron || external ? (
-        <View style={styles.accessory} testID={`${id}-accessory`}>
+        <View style={[styles.accessory, valueExtra && !value ? styles.accessoryAfterExtra : null]} testID={`${id}-accessory`}>
           <Ionicons name={external ? 'open-outline' : 'chevron-forward'} size={external ? 16 : 18} color={colors.textMuted} />
         </View>
       ) : null}
@@ -595,6 +595,8 @@ const makeStyles = () => StyleSheet.create({
   valueExtra: { marginLeft: 'auto', flexShrink: 0 },
   // 有 valueExtra 时值按字宽(flex: -1 = 按内容、放不下再缩),两者一起靠右。
   valueFit: { flex: -1 },
+  // 只有自绘块、没有文字值时：两个 marginLeft:auto 会平分空白，把自绘块推到行中间。让它贴着 ›。
+  accessoryAfterExtra: { marginLeft: 0 },
   accessory: { width: ACCESSORY, height: ACCESSORY, marginLeft: 'auto', alignItems: 'center', justifyContent: 'center' },
   switch: { marginLeft: 'auto' },
   control: { marginLeft: 'auto', flexShrink: 0, alignItems: 'flex-end' },

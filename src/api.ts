@@ -2574,6 +2574,7 @@ export type SecretGrantSyncState =
   | 'synced'
   | 'pending_sync'
   | 'pending_revoke'
+  | 'revoked_shadowed'
   | 'revoked_pending_idle'
   | 'revoked_pending_restart'
   | 'revoked_cleaned'

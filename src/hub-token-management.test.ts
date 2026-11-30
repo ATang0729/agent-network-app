@@ -28,7 +28,9 @@ await test('both actual routes select scoped write-only screen and gate non-owne
   assert(api.includes('deleteHubSecretApi'));
   assert(ui.includes('hub-token-delete-${name}') && ui.includes('hub-token-delete-confirm-${name}'));
   assert(ui.includes('fetchAuthMe(cfg)') && ui.includes('hub-token-owner-only-notice'));
-  assert(ui.includes("useState<'unknown' | 'owner' | 'not_owner'>('unknown')"), 'owner state must default to unknown to avoid button flash for non-owners');
+  assert(ui.includes("useState<'loading' | 'owner' | 'not_owner' | 'legacy_unknown' | 'error'>('loading')"), 'owner state must default to loading to avoid button flash for non-owners');
+  assert(ui.includes("const canDelete = ownerState === 'owner'"), 'delete must be strictly gated on confirmed owner');
+  assert(ui.includes("const canWrite = ownerState === 'owner' || ownerState === 'legacy_unknown'"), 'write form preserves legacy Hub / fixture compatibility when member_role is omitted');
   const i18n = read('./i18n-hub-token-management.ts');
   assert(i18n.includes('授权过的电脑会自动清掉它') && i18n.includes('到服务商作废旧 Key') && i18n.includes('hubToken.learnMore'));
   const apiSrc = read('./api.ts');

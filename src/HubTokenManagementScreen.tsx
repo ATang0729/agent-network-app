@@ -20,8 +20,9 @@ export default function HubTokenManagementScreen({ cfg }: { cfg: HubConfig }) {
 function HubTokenPage({ cfg }: { cfg: HubConfig }) {
   const { t } = useTranslation(); const wide = useWindowDimensions().width >= 1000;
   const [names, setNames] = useState<string[] | null>(null);
-  const [ownerState, setOwnerState] = useState<'unknown' | 'owner' | 'not_owner'>('unknown');
-  const isOwner = ownerState === 'owner';
+  const [ownerState, setOwnerState] = useState<'loading' | 'owner' | 'not_owner' | 'legacy_unknown' | 'error'>('loading');
+  const canDelete = ownerState === 'owner';
+  const canWrite = ownerState === 'owner' || ownerState === 'legacy_unknown';
   const [key, setKey] = useState(''); const [value, setValue] = useState('');
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [showDeleteMore, setShowDeleteMore] = useState(false);
@@ -42,17 +43,20 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
   useEffect(() => { live.current = true; void refresh(); return () => { live.current = false; current.current?.abort(); }; }, []);
   useEffect(() => {
     let active = true;
-    setOwnerState('unknown');
+    setOwnerState('loading');
     void fetchAuthMe(cfg).then(me => {
       if (!active) return;
       const netId = cfg.networkId || (typeof me.current_network === 'string' ? me.current_network : me.current_network?.network_id);
       const row = currentNetworkRow(me, netId);
       if (row?.member_role) setOwnerState(row.member_role === 'owner' ? 'owner' : 'not_owner');
-    }).catch(() => {});
+      else setOwnerState('legacy_unknown');
+    }).catch(() => {
+      if (active) setOwnerState('error');
+    });
     return () => { active = false; };
   }, [cfg.serverUrl, cfg.token, cfg.networkId]);
   const save = async () => {
-    if (locked.current || !secure || !isOwner || names === null || !hubTokenInput(key, value)) return;
+    if (locked.current || !secure || !canWrite || names === null || !hubTokenInput(key, value)) return;
     current.current?.abort(); const ctrl = new AbortController(); current.current = ctrl;
     locked.current = true; setBusy(true); setConfirmDelete(null); setNote('hubToken.saving'); setNoteText('');
     let captured = value; setValue('');
@@ -63,7 +67,7 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
     } finally { captured = ''; locked.current = false; if (live.current) setBusy(false); }
   };
   const remove = async (targetName: string) => {
-    if (locked.current || !secure || !isOwner || names === null) return;
+    if (locked.current || !secure || !canDelete || names === null) return;
     current.current?.abort(); const ctrl = new AbortController(); current.current = ctrl;
     locked.current = true; setBusy(true); setConfirmDelete(null); setNote('hubToken.deleting'); setNoteText('');
     try {
@@ -113,24 +117,26 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
           {isInConfusableGroup(name, confusableGroups) ? (
             <Text testID={`hub-token-confusable-row-${name}`} style={{ color: colors.blocked, fontSize: 12 }}>{t('hubToken.confusableRow')}</Text>
           ) : null}
-          {isOwner ? (
+          {canWrite ? (
             <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
               <View style={{ flex: 1, minWidth: 110 }}>
                 {button('hubToken.replace', () => { setConfirmDelete(null); setKey(name); setValue(''); }, busy, false, `hub-token-replace-${name}`)}
               </View>
-              <Pressable
-                testID={`hub-token-delete-${name}`}
-                accessibilityRole="button"
-                accessibilityState={{ disabled: busy || !secure }}
-                disabled={busy || !secure}
-                onPress={() => { setShowDeleteMore(false); setConfirmDelete(cur => cur === name ? null : name); }}
-                style={[buttonStyle('secondary'), (busy || !secure) && { opacity: .45 }]}
-              >
-                <Text style={[buttonTextStyle('secondary'), { color: colors.failed }]}>{t('hubToken.delete')}</Text>
-              </Pressable>
+              {canDelete ? (
+                <Pressable
+                  testID={`hub-token-delete-${name}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: busy || !secure }}
+                  disabled={busy || !secure}
+                  onPress={() => { setShowDeleteMore(false); setConfirmDelete(cur => cur === name ? null : name); }}
+                  style={[buttonStyle('secondary'), (busy || !secure) && { opacity: .45 }]}
+                >
+                  <Text style={[buttonTextStyle('secondary'), { color: colors.failed }]}>{t('hubToken.delete')}</Text>
+                </Pressable>
+              ) : null}
             </View>
           ) : null}
-          {isOwner && confirmDelete === name ? (
+          {canDelete && confirmDelete === name ? (
             <View testID={`hub-token-delete-confirm-box-${name}`} style={{ gap: spacing.xs, paddingTop: spacing.xs, borderTopWidth: 1, borderTopColor: colors.border }}>
               <Text style={{ color: colors.failed, fontSize: 12 }}>{t('hubToken.deletePrompt', { name })}</Text>
               <Pressable testID={`hub-token-delete-more-${name}`} onPress={() => setShowDeleteMore(v => !v)}>
@@ -160,17 +166,17 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
       </View>
       <View style={card}>
         <Text style={{ color: colors.text, fontSize: type.title }}>{t('hubToken.form')}</Text>
-        {button('hubToken.new', () => { setKey(''); setValue(''); }, busy || !isOwner)}
+        {button('hubToken.new', () => { setKey(''); setValue(''); }, busy || !canWrite)}
         <Text style={{ color: colors.textSecondary }}>{t('hubToken.name')}</Text>
-        <TextInput testID="hub-token-name" value={key} onChangeText={setKey} editable={!busy && isOwner} autoCapitalize="none" autoCorrect={false}
+        <TextInput testID="hub-token-name" value={key} onChangeText={setKey} editable={!busy && canWrite} autoCapitalize="none" autoCorrect={false}
           style={{ color: colors.text, backgroundColor: colors.inputBg, borderRadius: radius.md, padding: spacing.md }} />
         {confusableSecretName(key, names ?? []) ? (
           <Text testID="hub-token-confusable-hint" style={{ color: colors.blocked, fontSize: 12 }}>{t('hubToken.confusableHint', { name: confusableSecretName(key, names ?? []) ?? '' })}</Text>
         ) : null}
         <Text style={{ color: colors.textSecondary }}>{t('hubToken.value')}</Text>
-        <TextInput testID="hub-token-value" value={value} onChangeText={setValue} editable={!busy && isOwner} secureTextEntry autoCapitalize="none" autoCorrect={false}
+        <TextInput testID="hub-token-value" value={value} onChangeText={setValue} editable={!busy && canWrite} secureTextEntry autoCapitalize="none" autoCorrect={false}
           style={{ color: colors.text, backgroundColor: colors.inputBg, borderRadius: radius.md, padding: spacing.md }} />
-        {button('hubToken.save', () => void save(), busy || !secure || !isOwner || names === null || !hubTokenInput(key, value), true, 'hub-token-save')}
+        {button('hubToken.save', () => void save(), busy || !secure || !canWrite || names === null || !hubTokenInput(key, value), true, 'hub-token-save')}
         <Text style={{ color: colors.textMuted }}>{t('hubToken.usage')}</Text>
       </View>
     </View>

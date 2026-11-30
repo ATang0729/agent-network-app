@@ -231,6 +231,7 @@ const cfg: HubConfig = { serverUrl: 'https://hub.example.invalid', token: 'utok_
     && grantSyncStateLabel('synced', 2, 2).includes('v2')
     && grantSyncStateLabel('pending_sync', 1, 2).includes('v1→v2')
     && grantSyncStateLabel('pending_revoke', 2, 2).includes('清理')
+    && grantSyncStateLabel('revoked_shadowed', 0, 2).includes('外层环境')
     && grantSyncStateLabel('revoked_pending_idle', 0, 2).includes('空闲')
     && grantSyncStateLabel('revoked_pending_restart', 0, 2).includes('重启')
     && grantSyncStateLabel('revoked_cleaned', 0, 2).includes('清出进程')

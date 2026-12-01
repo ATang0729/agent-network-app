@@ -74,6 +74,8 @@ const EXEMPT: Record<string, { gate: RegExp; why: string }> = {
   ScheduledTasksScreen: { gate: /onBack=\{wide \? undefined :/, why: 'detail back only in the narrow master/detail branch' },
   // Phone 设置 → 服务器 (Vincent 2026-09-29): back only when onBack is passed; the workspace never passes it
   // (phone-server-entry.test.ts checks that side).
+  // #5924: same rule — 密钥库 gets onBack only from the phone / two-pane shell (mobile-hub-secrets.test.ts).
+  HubTokenManagementScreen: { gate: /\{onBack \? <Pressable testID=\{PANE_BACK_TEST_ID\}/, why: 'back only when App passes onBack' },
   ServerScreen: { gate: /\{onBack \? \(\s*<Pressable onPress=\{onBack\}/, why: 'back only when App passes onBack (phone, pushed from 设置)' },
 };
 function collect(block: string, fileOf: (name: string) => string | null): { name: string; verdict: string }[] {

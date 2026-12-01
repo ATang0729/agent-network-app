@@ -1,5 +1,7 @@
 import { registerTranslations } from './i18n';
 registerTranslations({
+  'hubToken.entryGrant': ['密钥授权', 'Grant keys'],
+  'hubToken.entryVault': ['密钥库', 'Key vault'],
   'hubToken.title': ['Hub 令牌 · API 密钥库', 'Hub tokens · API key vault'],
   'hubToken.boundary': ['当前网络的共享 API 密钥，加密保存在 Hub，只显示名称。不是 Hub 登录令牌或节点身份令牌。', 'Shared API keys for this network, encrypted in the Hub. Only names are shown. These are not Hub login or node identity tokens.'],
   'hubToken.confusableRow': ['金库里还有一个只差大小写/下划线的名字，别当成新钥匙', 'The vault already has a name that differs only in case or underscores — not a new key'],

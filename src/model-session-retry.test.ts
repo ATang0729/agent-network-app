@@ -2,9 +2,9 @@ import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 
 // Execute the production effects with controlled HTTP promises. No Hub writes.
-const chat = readFileSync('src/ChatScreen.tsx', 'utf8');
-const palette = readFileSync('src/ComposerModelPalette.tsx', 'utf8');
-const i18n = readFileSync('src/i18n.ts', 'utf8');
+const chat = readFileSync('src/ChatScreen.tsx', 'utf8').replace(/\r\n/g, '\n');
+const palette = readFileSync('src/ComposerModelPalette.tsx', 'utf8').replace(/\r\n/g, '\n');
+const i18n = readFileSync('src/i18n.ts', 'utf8').replace(/\r\n/g, '\n');
 const loaderStart = chat.indexOf('  useEffect(() => {\n    let live = true;\n    setControlState(');
 assert(loaderStart >= 0, 'session loader must expose explicit loading state');
 const loader = chat.slice(loaderStart, chat.indexOf('\n\n', loaderStart));

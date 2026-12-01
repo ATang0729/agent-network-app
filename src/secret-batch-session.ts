@@ -7,6 +7,7 @@
 //   5) 旧版节点兼容推送结果逐格回写，推送失败绝不计入新增；重试 legacy_push_failed 时只重做推送不再发授权；重试结果自动与上一轮成功结果合并显示。
 import {
   friendlyNetworkErrorText,
+  revokeSecretGrantApi,
   type BatchSecretGrantCellResult,
   type BatchSecretGrantSummary,
   type HubConfig,
@@ -14,6 +15,7 @@ import {
   type SecretGrantRecord,
 } from './api';
 import {
+  LEGACY_NO_EXPIRY_CLEANUP_FAILED_MESSAGE,
   LEGACY_NO_EXPIRY_MESSAGE,
   detectBatchResultDrift,
   executeBatchSecretGrantsWithFallback,
@@ -474,7 +476,7 @@ export function startBatchGrantJob(
             update({ ...cur, progress: { stage: 'legacy_push', completed, total, label } });
           },
           shouldStop,
-          { ttlSeconds, confirmedLegacyTargetIds },
+          { cfg, ttlSeconds, confirmedLegacyTargetIds },
         );
         if (shouldStop()) return initial;
 
@@ -570,7 +572,7 @@ export function startBatchGrantJob(
                 update({ ...cur, progress: { stage: 'legacy_push', completed, total, label } });
               },
               shouldStop,
-              { ttlSeconds, confirmedLegacyTargetIds },
+              { cfg, ttlSeconds, confirmedLegacyTargetIds },
             );
           }
         }
@@ -646,7 +648,7 @@ export function startBatchGrantJob(
             update({ ...cur, progress: { stage: 'legacy_push', completed, total, label } });
           },
           shouldStop,
-          { ttlSeconds, confirmedLegacyTargetIds },
+          { cfg, ttlSeconds, confirmedLegacyTargetIds },
         );
       }
       if (shouldStop()) return initial;
@@ -724,22 +726,57 @@ async function runAndWriteBackLegacyPush(
   runLegacyPush: LegacyPushRunner,
   onProgress: (completed: number, total: number, label: string) => void,
   shouldStop?: () => boolean,
-  gate?: { ttlSeconds: number | null; confirmedLegacyTargetIds: readonly string[] },
+  gate?: { cfg: HubConfig; ttlSeconds: number | null; confirmedLegacyTargetIds: readonly string[] },
 ): Promise<BatchGrantSessionOutcome> {
   if (shouldStop?.()) return outcome;
   const hasFiniteTtl = gate != null && gate.ttlSeconds !== null && gate.ttlSeconds > 0;
   const confirmedSet = new Set(gate?.confirmedLegacyTargetIds ?? []);
-  const blockedNoExpirySigs = new Set<string>();
+  const blockedCells: Array<{ sig: string; cell: BatchSecretGrantCellResult }> = [];
   const allowedLegacyCells: BatchSecretGrantCellResult[] = [];
   for (const c of legacyCells) {
     const targetSig = `${c.target_type}:${c.target_id}`;
     const cellSig = `${c.vault_key}|${targetSig}`;
     if (hasFiniteTtl && !confirmedSet.has(targetSig)) {
-      blockedNoExpirySigs.add(cellSig);
+      blockedCells.push({ sig: cellSig, cell: c });
     } else {
       allowedLegacyCells.push(c);
     }
   }
+
+  // 被限时有效期兜底拦下的老节点格：若确为本轮新建（created === true 且带 grant_id，非 applied/unchanged/inherited），
+  // 立即撤销 Hub 刚落库的限时授权记录，避免用户改「永久」重提时撞 unchanged 陷入死路；撤销失败记 legacy_no_expiry_cleanup_failed。
+  const blockedOutcomeBySig = new Map<string, { error: 'legacy_no_expiry' | 'legacy_no_expiry_cleanup_failed'; message: string }>();
+  let cleanBlockedCount = 0;
+  let cleanupFailedCount = 0;
+  for (const { sig, cell } of blockedCells) {
+    if (shouldStop?.()) return outcome;
+    const shouldRevoke = cell.created === true
+      && typeof cell.grant_id === 'string'
+      && cell.grant_id.length > 0
+      && cell.unchanged !== true
+      && cell.inherited !== true
+      && cell.reconciled !== 'applied'
+      && cell.reconciled !== 'unchanged';
+    if (shouldRevoke && gate) {
+      const revRes = await revokeSecretGrantApi(gate.cfg, cell.grant_id!);
+      if (shouldStop?.()) return outcome;
+      if (!revRes.ok) {
+        cleanupFailedCount++;
+        blockedOutcomeBySig.set(sig, {
+          error: 'legacy_no_expiry_cleanup_failed',
+          message: LEGACY_NO_EXPIRY_CLEANUP_FAILED_MESSAGE,
+        });
+        continue;
+      }
+    }
+    cleanBlockedCount++;
+    blockedOutcomeBySig.set(sig, {
+      error: 'legacy_no_expiry',
+      message: LEGACY_NO_EXPIRY_MESSAGE,
+    });
+  }
+
+  if (shouldStop?.()) return outcome;
 
   let pushRes: LegacyPushResult | null = null;
   if (allowedLegacyCells.length > 0) {
@@ -750,15 +787,17 @@ async function runAndWriteBackLegacyPush(
   const allowedKeySet = new Set(allowedLegacyCells.map(c => `${c.vault_key}|${c.target_type}:${c.target_id}`));
   const rewrittenResults = outcome.results.map(cell => {
     const sig = `${cell.vault_key}|${cell.target_type}:${cell.target_id}`;
-    if (blockedNoExpirySigs.has(sig)) {
+    const blockedOutcome = blockedOutcomeBySig.get(sig);
+    if (blockedOutcome) {
+      const { reconciled: _r, ...rest } = cell;
       return {
-        ...cell,
+        ...rest,
         ok: false,
         created: false,
         unchanged: false,
         legacy: true,
-        error: 'legacy_no_expiry',
-        message: LEGACY_NO_EXPIRY_MESSAGE,
+        error: blockedOutcome.error,
+        message: blockedOutcome.message,
       };
     }
     if (!allowedKeySet.has(sig)) return cell;
@@ -783,8 +822,11 @@ async function runAndWriteBackLegacyPush(
 
   const progressParts: string[] = [];
   if (pushRes?.summaryText) progressParts.push(pushRes.summaryText);
-  if (blockedNoExpirySigs.size > 0) {
-    progressParts.push(`有 ${blockedNoExpirySigs.size} 项旧版目标不支持自动到期，已拦下未下发（请改「永久」后重新提交）。`);
+  if (cleanupFailedCount > 0) {
+    progressParts.push(`有 ${cleanupFailedCount} 项旧版目标不支持自动到期且授权记录没撤掉，请在授权列表里取消后再试。`);
+  }
+  if (cleanBlockedCount > 0) {
+    progressParts.push(`有 ${cleanBlockedCount} 项旧版目标不支持自动到期，已拦下未下发（请改「永久」后重新提交）。`);
   }
 
   return {
@@ -914,7 +956,7 @@ export async function reconcileBatchGrantSession(
         emit(key, sessions.get(key)!);
       },
       shouldStop,
-      { ttlSeconds: cur.ttlSeconds, confirmedLegacyTargetIds: cur.confirmedLegacyTargetIds },
+      { cfg, ttlSeconds: cur.ttlSeconds, confirmedLegacyTargetIds: cur.confirmedLegacyTargetIds },
     );
   }
   if (shouldStop()) return null;

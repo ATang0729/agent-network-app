@@ -33,6 +33,7 @@ export const RECONCILE_SETTLE_WINDOW_MS = 25_000;
 export const HUB_TTL_UNSUPPORTED_MESSAGE = '这个 Hub 不支持有效期，授权会一直有效';
 export const LEGACY_TARGETS_NO_EXPIRY_HEADING = '这些节点不支持自动到期';
 export const LEGACY_NO_EXPIRY_MESSAGE = '这个节点不支持自动到期，授权没有下发';
+export const LEGACY_NO_EXPIRY_CLEANUP_FAILED_MESSAGE = '这个节点不支持自动到期。授权记录没撤掉，请在授权列表里取消后再试';
 
 export function formatCustomEnvConflictMessage(conflictVaultKey: string): string {
   return `这个名字已经给了 ${conflictVaultKey}，换个名字或先取消它`;
@@ -481,14 +482,14 @@ export function detectBatchResultDrift(
 }
 
 export function batchCellOutcomeLabel(cell: BatchSecretGrantCellResult): string {
-  if (cell.reconciled === 'created') {
+  if (cell.ok && cell.reconciled === 'created') {
     if (cell.reconcileLegacyUnknown) return '已生效（本次新增；无法判断节点版本，请核对旧版兼容）';
     return cell.legacy ? '已生效（本次新增，旧版节点兼容推送）' : '已生效（本次新增）';
   }
-  if (cell.reconciled === 'unchanged') {
+  if (cell.ok && cell.reconciled === 'unchanged') {
     return cell.inherited ? '已从所属机器继承，保持不变' : '已有授权，保持不变';
   }
-  if (cell.reconciled === 'applied') {
+  if (cell.ok && cell.reconciled === 'applied') {
     if (cell.reconcileLegacyUnknown) return '已生效（无法判断节点版本，请核对旧版兼容）';
     return '已生效（服务端已确认）';
   }
@@ -513,6 +514,9 @@ export function batchCellOutcomeLabel(cell: BatchSecretGrantCellResult): string 
     return cell.conflict_vault_key
       ? `冲突跳过：${src}已将同名变量指向「${cell.conflict_vault_key}」`
       : `冲突跳过：${src}已有同名变量占用`;
+  }
+  if (cell.error === 'legacy_no_expiry_cleanup_failed') {
+    return cell.message || LEGACY_NO_EXPIRY_CLEANUP_FAILED_MESSAGE;
   }
   if (cell.error === 'legacy_no_expiry') {
     return cell.message || LEGACY_NO_EXPIRY_MESSAGE;
@@ -626,6 +630,7 @@ export function extractRetryableBatchCells(
     r => !r.ok
       && r.error !== 'target_env_conflict'
       && r.error !== 'legacy_no_expiry'
+      && r.error !== 'legacy_no_expiry_cleanup_failed'
       && r.error !== 'reconcile_uncertain'
       && r.reconciled !== 'uncertain',
   );

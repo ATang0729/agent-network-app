@@ -427,6 +427,11 @@ await check('R6-3. Capability-unknown legacy node with finite TTL is blocked by 
     if (req.method === 'GET' && req.pathname === '/api/secrets/grants') {
       return sendJson(res, 200, { ok: true, grants: hubGrants });
     }
+    if (req.method === 'DELETE' && req.pathname.startsWith('/api/secrets/grants/')) {
+      const gid = decodeURIComponent(req.pathname.slice('/api/secrets/grants/'.length));
+      hubGrants = hubGrants.filter(g => g.grant_id !== gid);
+      return sendJson(res, 200, { ok: true, grant: { grant_id: gid, status: 'revoked' } });
+    }
     if (req.method === 'POST' && req.pathname === '/api/secrets/grants/batch') {
       if (mode === 'batch_legacy') {
         return sendJson(res, 200, {

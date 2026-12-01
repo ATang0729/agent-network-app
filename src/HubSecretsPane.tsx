@@ -59,6 +59,7 @@ import {
 import {
   ALL_GROUPS_FILTER,
   HUB_TTL_UNSUPPORTED_MESSAGE,
+  LEGACY_NO_EXPIRY_CLEANUP_FAILED_MESSAGE,
   LEGACY_NO_EXPIRY_MESSAGE,
   LEGACY_TARGETS_NO_EXPIRY_HEADING,
   UNGROUPED_FILTER,
@@ -742,6 +743,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
 
     try {
       let legacyFallbackTargets: VaultDistributeTarget[] = chosen;
+      const createdGrantByTargetId = new Map<string, SecretGrantRecord>();
       if (grantsSupported) {
         const created = await createSecretGrantsApi(cfg, {
           vault_key: vaultKey,
@@ -751,6 +753,9 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
         });
         if (ctrl.signal.aborted) return;
         if (created.ok) {
+          for (const g of created.grants) {
+            createdGrantByTargetId.set(`${g.target_type}:${g.target_id}`, g);
+          }
           const legacyIdSet = new Set(created.legacy_targets.map(lt => `${lt.target_type}:${lt.target_id}`));
           legacyFallbackTargets = chosen.filter(t => legacyIdSet.has(t.id));
           const hasFiniteTtl = ttlSeconds !== null && ttlSeconds > 0;
@@ -795,16 +800,29 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
         const allowedLegacyTargets = hasFiniteTtl
           ? legacyFallbackTargets.filter(t => confirmedSet.has(t.id))
           : legacyFallbackTargets;
-        const blockedResults: VaultDistributeItemResult[] = blockedLegacyTargets.map(t => ({
-          targetId: t.id,
-          alias: t.alias,
-          kind: t.kind,
-          ok: false,
-          errorKind: 'legacy_no_expiry',
-          message: LEGACY_NO_EXPIRY_MESSAGE,
-        }));
+        const blockedResults: VaultDistributeItemResult[] = [];
+        for (const t of blockedLegacyTargets) {
+          if (ctrl.signal.aborted) return;
+          const createdGrant = createdGrantByTargetId.get(t.id);
+          let cleanupFailed = false;
+          if (createdGrant?.grant_id) {
+            const revRes = await revokeSecretGrantApi(cfg, createdGrant.grant_id);
+            if (ctrl.signal.aborted) return;
+            if (!revRes.ok) cleanupFailed = true;
+          }
+          blockedResults.push({
+            targetId: t.id,
+            alias: t.alias,
+            kind: t.kind,
+            ok: false,
+            errorKind: cleanupFailed ? 'legacy_no_expiry_cleanup_failed' : 'legacy_no_expiry',
+            message: cleanupFailed ? LEGACY_NO_EXPIRY_CLEANUP_FAILED_MESSAGE : LEGACY_NO_EXPIRY_MESSAGE,
+          });
+        }
         if (blockedResults.length > 0 && !ctrl.signal.aborted) {
           setDistResults(blockedResults);
+          void loadGrantsForKey(vaultKey);
+          setReloadKey(k => k + 1);
         }
         if (allowedLegacyTargets.length > 0) {
           const finalResults = await distributeVaultKeyBatch(

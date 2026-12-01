@@ -1072,7 +1072,7 @@ export default function HubBatchGrantPane({
         r => r.reconciled === 'uncertain' || r.error === 'reconcile_uncertain',
       ).length ?? 0;
       const legacyNoExpiryCount = batchSession?.outcome?.results.filter(
-        r => r.error === 'legacy_no_expiry',
+        r => r.error === 'legacy_no_expiry' || r.error === 'legacy_no_expiry_cleanup_failed',
       ).length ?? 0;
       const retryCount = retryableInfo?.count ?? 0;
       return (

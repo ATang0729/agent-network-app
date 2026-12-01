@@ -50,6 +50,9 @@ export interface Session extends TurnCapabilityReport {
    *  doorbell (agent-node, or a claude-code session's channel server). Absent on
    *  older hubs / older nodes ⇒ treat as false. */
   rules_file_capable?: boolean;
+  /** agy（antigravity-acp）远程 `agy acp --login` 能力位与登录状态投影。 */
+  agy_login_capable?: boolean | null;
+  agy_login_state?: 'logged_in' | 'needs_login' | 'not_logged_in' | 'unknown' | null;
   /** #460 — hub ≥ #460: failing health layers, present only when the node's fresh health says a layer is down
    *  (light and full projections). Older hubs omit it; node-degraded.ts then reads `health` (full projection). */
   degraded?: Array<{ layer: string; label: string; reason: string }> | null;
@@ -359,6 +362,8 @@ export interface HubNode extends TurnCapabilityReport {
   config_snapshot?: {
     turn_interrupt_capable?: boolean | null;
     turn_steer_capable?: boolean | null;
+    agy_login_capable?: boolean | null;
+    agy_login_state?: 'logged_in' | 'needs_login' | 'not_logged_in' | 'unknown' | null;
     model?: string | null;
     role?: string | null;
     channels?: unknown[];
@@ -380,8 +385,10 @@ export interface HubNode extends TurnCapabilityReport {
   opencode_catalog_variants?: string[] | null;
   /** #5321（Hub #3774）—— agy 节点自报的可用模型 slug 清单（来自 `agy models`）。 */
   agy_models?: string[] | null;
-  /** #5321（Hub #3774）—— agy 登录态（logged_in / not_logged_in / unknown）。 */
-  agy_login_state?: 'logged_in' | 'not_logged_in' | 'unknown' | null;
+  /** #5321（Hub #3774）—— agy 登录态（logged_in / needs_login / unknown；兼容旧字段 not_logged_in）。 */
+  agy_login_state?: 'logged_in' | 'needs_login' | 'not_logged_in' | 'unknown' | null;
+  /** agy 节点是否支持远程触发 `agy acp --login` 登录 / 切换账号。 */
+  agy_login_capable?: boolean | null;
   /** agy 节点是否支持纯改模型热切换（不重启、不丢进程内会话）。 */
   agy_hot_model_capable?: boolean | null;
   /**

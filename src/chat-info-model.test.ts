@@ -10,7 +10,9 @@ import {
   chatInfoDrawerWidth,
   chatInfoGroups,
   chatInfoPresentation,
+  hasAgyLoginCapability,
   isChatFindKey,
+  normalizeAgyLoginState,
   type ChatInfoInput,
 } from './chat-info-model';
 import { nodeInfoSectionKey, requestNodeSection, takeNodeSectionRequest } from './node-section-request';
@@ -160,4 +162,26 @@ console.log(`chat info: ${ck}/${ck} checks passed`);
   check(/permissionsAllowed: canShowPermissionSection\(node\)/.test(screen) && /permissionsAllowed: deptInfo\?\.permissionsAllowed === true/.test(screen), 'ChatScreen feeds viewer_can from the same /api/nodes row');
   const i18n = read('i18n-chat.ts');
   check(/'chat\.info\.section:permissions': \['权限'/.test(i18n), '权限 row has an i18n label (no raw key)');
+}
+
+// agy（antigravity-acp）聊天右上角「⋯」菜单登录状态与一键触发 `agy acp --login` 切号入口
+{
+  check(normalizeAgyLoginState('logged_in') === 'logged_in', 'normalizeAgyLoginState: logged_in');
+  check(normalizeAgyLoginState('needs_login') === 'needs_login' && normalizeAgyLoginState('not_logged_in') === 'needs_login', 'normalizeAgyLoginState: needs_login & legacy not_logged_in');
+  check(normalizeAgyLoginState('unknown') === 'unknown' && normalizeAgyLoginState(null) === 'unknown', 'normalizeAgyLoginState: unknown / null');
+  check(hasAgyLoginCapability({ agy_login_capable: true }, null) === true, 'hasAgyLoginCapability: top-level node true');
+  check(hasAgyLoginCapability({ config_snapshot: { agy_login_capable: true } }, null) === true, 'hasAgyLoginCapability: snapshot true');
+  check(hasAgyLoginCapability(null, { agy_login_capable: true }) === true, 'hasAgyLoginCapability: session true');
+  check(hasAgyLoginCapability({ agy_login_capable: false }, { agy_login_capable: null }) === false, 'hasAgyLoginCapability: strict false without capability');
+
+  const withoutAgy = keys({ ...base }).flat();
+  check(!withoutAgy.includes('agyLogin'), 'non-agy node has no agyLogin row in chat info');
+  const withAgy = chatInfoGroups({ ...base, agyLogin: { state: 'logged_in', detail: '已登录 · 切换账号' } });
+  const agyRow = withAgy[0]?.find(r => r.key === 'agyLogin');
+  check(agyRow?.kind === 'link' && agyRow.detail === '已登录 · 切换账号', 'agy-capable node puts agyLogin row in top group with status detail');
+  const screen = read('ChatScreen.tsx');
+  check(/case 'agyLogin':[\s\S]*?setInfoOpen\(false\);[\s\S]*?setAgyLoginOpen\(true\);/.test(screen), 'ChatScreen: tapping agyLogin closes ChatInfoPanel and opens AgyLoginCard modal');
+  check(/\{agyCapable \? \(\s*<AgyLoginCard[\s\S]*?hideTrigger[\s\S]*?open=\{agyLoginOpen\}/.test(screen), 'ChatScreen: renders controlled AgyLoginCard only when agyCapable');
+  const i18n = read('i18n-chat.ts');
+  check(/'chat\.info\.agyLogin': \['Antigravity 账号'/.test(i18n), 'agyLogin row has an i18n label (no raw key)');
 }

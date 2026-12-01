@@ -78,7 +78,7 @@ import { localizedChatHeader as formatChatHeader } from './i18n-chat-time';
 import { canShowPermissionSection } from './node-permission-model';
 import { descriptionForNode } from './node-description';
 import AvatarStatusRing from './AvatarStatusRing';
-import { chatInfoCaps, chatInfoGroups, chatInfoPresentation, isChatFindKey, type ChatInfoCaps, type ChatInfoRow } from './chat-info-model';
+import { chatInfoCaps, chatInfoGroups, chatInfoPresentation, hasAgyLoginCapability, isChatFindKey, normalizeAgyLoginState, type AgyLoginDisplayState, type ChatInfoCaps, type ChatInfoRow } from './chat-info-model';
 import { activeComposerModelValue, composerVariantLabel, composerVariantPillLabel, composerShowsVariantControl, composerModelRowInset, reportedComposerModel, type ComposerModelSnapshot } from './composer-model-label';
 import type { HubNode } from './api';
 import ComposerModelPalette from './ComposerModelPalette';
@@ -94,6 +94,7 @@ import { mobileGlowActive } from './glow-mode';
 import { chatCornerGlow } from './chat-glow';
 import { useGlassChrome } from './glass-chrome';
 import ChatInfoPanel from './ChatInfoPanel';
+import AgyLoginCard from './AgyLoginCard';
 import MessageSenderInfo from './MessageSenderInfo';
 import { messageAvatarAuthor } from './message-avatar-target';
 import NodeDepartmentPicker from './NodeDepartmentPicker';
@@ -724,6 +725,8 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
   // #4863 —— 聊天信息里的「所属部门」：值 + 节点/组织上下文（点开直接改，未归属也显示）。
   const [deptInfo, setDeptInfo] = useState<{ label: string; nodeId: string | null; departmentId: string | null; org: OrgLike; editable: boolean; permissionsAllowed: boolean } | null>(null);
   const [deptPickerOpen, setDeptPickerOpen] = useState(false);
+  const [agyLoginOpen, setAgyLoginOpen] = useState(false);
+  const [agyNodeInfo, setAgyNodeInfo] = useState<{ capable: boolean; state: AgyLoginDisplayState; nodeId: string | null }>({ capable: false, state: 'unknown', nodeId: null });
   const [forkOpenScope, setForkOpenScope] = useState<object | null>(null);
   // 右侧边栏(ChatToolRail)停靠:root 的 paddingRight 让出它的宽度,气泡区随之变窄。
   // root 的 onLayout 量到的是含 padding 的外宽,paneWidth 要扣掉侧栏才是聊天区真实宽度。
@@ -2833,6 +2836,8 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
     setNodeDescription('');
     setPromptPending(null);
     setNodeRuntimeMeta({ runtime: null, generation: null });
+    setAgyLoginOpen(false);
+    setAgyNodeInfo({ capable: false, state: 'unknown', nodeId: null });
   }, [cfg, alias]);
   const controlFlagGen = controlSession?.config_snapshot?.flags?.opencodeGeneration;
   const showVariantControl = composerShowsVariantControl({
@@ -2861,6 +2866,11 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
           setNodeRuntimeMeta({
             runtime: matched?.runtime ?? null,
             generation: matched?.opencode_generation ?? (typeof matchedFlagGen === 'string' ? matchedFlagGen : null),
+          });
+          setAgyNodeInfo({
+            capable: hasAgyLoginCapability(matched, null),
+            state: normalizeAgyLoginState(matched?.agy_login_state ?? matched?.config_snapshot?.agy_login_state),
+            nodeId: matched?.node_id ?? null,
           });
         })
         .catch(() => { /* keep previous on transient network error */ });
@@ -2930,6 +2940,11 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
         // 「权限」行：同一份 /api/nodes 行的 viewer_can（口径同节点页 canShowPermissionSection）。
         permissionsAllowed: canShowPermissionSection(node),
       });
+      setAgyNodeInfo({
+        capable: hasAgyLoginCapability(node, null),
+        state: normalizeAgyLoginState(node?.agy_login_state ?? node?.config_snapshot?.agy_login_state),
+        nodeId: node?.node_id ?? null,
+      });
     })();
     return () => { live = false; };
   }, [cfg, alias, infoOpen, controlSession?.node_id]);
@@ -2995,6 +3010,11 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
     }
     : undefined;
 
+  const agyCapable = agyNodeInfo.capable || hasAgyLoginCapability(null, controlSession);
+  const agyLoginState: AgyLoginDisplayState = agyNodeInfo.state !== 'unknown'
+    ? agyNodeInfo.state
+    : normalizeAgyLoginState(controlSession?.agy_login_state);
+
   const infoGroups = chatInfoGroups({
     alias,
     canOpenNode: !!onOpenNodeSettings,
@@ -3008,6 +3028,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
     secretsCapable: sessionCaps.secrets,
     permissionsAllowed: deptInfo?.permissionsAllowed === true,
     department: deptInfo ? { label: deptInfo.label, editable: deptInfo.editable } : null,
+    agyLogin: agyCapable ? { state: agyLoginState, detail: t(`chat.info.agyLoginState.${agyLoginState}`) } : null,
   });
   const onInfoRow = (row: ChatInfoRow) => {
     switch (row.key) {
@@ -3017,6 +3038,10 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
       case 'search': setInfoOpen(false); openSearch(); return;
       case 'btw': setInfoOpen(false); runPlusItem('btw'); return;
       case 'fork': setInfoOpen(false); setForkOpenScope(composerModelScope); return;
+      case 'agyLogin':
+        setInfoOpen(false);
+        setAgyLoginOpen(true);
+        return;
       case 'department':
         // #4863：不可编辑时**不弹选择器**（里面只有「未归属」，点了只会 403）；行上已标「（只读）」。
         setInfoOpen(false);
@@ -4288,6 +4313,36 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
               return;
             }
             setDeptInfo(prev => prev ? { ...prev, label: detail ? `${t(key)}（Hub：${detail}）` : t(key) } : prev);
+          }}
+        />
+      ) : null}
+      {agyCapable ? (
+        <AgyLoginCard
+          cfg={cfg}
+          nodeId={agyNodeInfo.nodeId ?? controlSession?.node_id ?? undefined}
+          alias={alias}
+          loginState={agyLoginState}
+          hideTrigger
+          open={agyLoginOpen}
+          onClose={() => setAgyLoginOpen(false)}
+          onDone={() => {
+            setAgyLoginOpen(false);
+            void fetchHubNodes(cfg).then(({ nodes }) => {
+              const list = nodes ?? [];
+              const wantedId = agyNodeInfo.nodeId ?? controlSession?.node_id ?? null;
+              const n = list.find(x => (wantedId ? x.node_id === wantedId : x.alias === alias)) ?? null;
+              if (n) {
+                setAgyNodeInfo({
+                  capable: hasAgyLoginCapability(n, null),
+                  state: normalizeAgyLoginState(n.agy_login_state ?? n.config_snapshot?.agy_login_state),
+                  nodeId: n.node_id ?? null,
+                });
+              }
+            }).catch(() => {});
+            void fetchNodeStatus(cfg, alias).then(data => {
+              const s = (data.sessions ?? []).find(x => x.alias === alias);
+              if (s) setControlSession(s);
+            }).catch(() => {});
           }}
         />
       ) : null}

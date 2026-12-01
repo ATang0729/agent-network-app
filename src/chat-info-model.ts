@@ -9,9 +9,28 @@ import type { Session } from './api';
 import { isAgentNodeSession } from './node-rules';
 import { comboFromEvent, FIXED_SHORTCUTS, type KeyEventLike } from './shortcuts-model';
 
+export type AgyLoginDisplayState = 'logged_in' | 'needs_login' | 'unknown';
+
+export function normalizeAgyLoginState(raw: unknown): AgyLoginDisplayState {
+  if (raw === 'logged_in') return 'logged_in';
+  if (raw === 'needs_login' || raw === 'not_logged_in') return 'needs_login';
+  return 'unknown';
+}
+
+export function hasAgyLoginCapability(
+  node?: { agy_login_capable?: boolean | null; config_snapshot?: { agy_login_capable?: boolean | null; [key: string]: unknown } | null } | null,
+  session?: { agy_login_capable?: boolean | null; config_snapshot?: { agy_login_capable?: boolean | null; [key: string]: unknown } | null } | null,
+): boolean {
+  return node?.agy_login_capable === true
+    || node?.config_snapshot?.agy_login_capable === true
+    || session?.agy_login_capable === true
+    || session?.config_snapshot?.agy_login_capable === true;
+}
+
 export type ChatInfoRowKey =
   | 'node'
   | 'department'
+  | 'agyLogin'
   | 'search'
   | 'btw'
   | 'fork'
@@ -58,6 +77,8 @@ export interface ChatInfoInput {
   permissionsAllowed?: boolean;
   /** #4863 —— 「所属部门」行。**未归属时必须给 `{ label: '未归属' }`**（这一行不能消失）。 */
   department?: { label: string; editable?: boolean } | null;
+  /** agy（antigravity-acp）节点登录状态与一键触发 `agy acp --login` 切号入口（仅 agy_login_capable === true 时传入）。 */
+  agyLogin?: { state: AgyLoginDisplayState; detail: string } | null;
 }
 
 /**
@@ -71,7 +92,10 @@ export function chatInfoGroups(input: ChatInfoInput): ChatInfoRow[][] {
     // #4863 —— 「所属部门」紧跟头像行：**未归属也显示**（label 已是「未归属」）。
     // admin 2026-11-15：节点在「未归属」组时在节点里找不到改归属的入口，就是因为这一行不存在。
     if (input.department) head.push({ key: 'department', kind: 'link', label: '所属部门', detail: input.department.editable === false ? `${input.department.label}（只读）` : input.department.label });
+    if (input.agyLogin) head.push({ key: 'agyLogin', kind: 'link', label: 'Antigravity 账号', detail: input.agyLogin.detail });
     groups.push(head);
+  } else if (input.agyLogin) {
+    groups.push([{ key: 'agyLogin', kind: 'link', label: 'Antigravity 账号', detail: input.agyLogin.detail }]);
   }
 
   const tools: ChatInfoRow[] = [{ key: 'search', kind: 'link', label: '查找聊天内容' }];

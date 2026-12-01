@@ -941,8 +941,14 @@ export default function NodeDetailScreen({
         {/* RFC-024 —— 不经 LLM 直接改模型;需要权威 node_id。 */}
         {node && !daemonProviderNodeRuntime(node.runtime) ? <NodeModelSection cfg={cfg} node={node} runtimeVersion={s.version} /> : null}
         {/* 2026-11-20 — agy 登录：只在节点上报 agy_login_capable 时出现；否则继续用概览页的「复制命令」卡片。 */}
-        {(node?.runtime === 'antigravity-acp' || node?.runtime === 'antigravity-sdk') && agyLoginCapable(node, s) ? (
-          <AgyLoginCard cfg={cfg} alias={s.alias} onDone={() => { void load(); }} />
+        {(node?.runtime === 'antigravity-acp' || node?.runtime === 'antigravity-sdk' || node?.runtime === 'antigravity') && agyLoginCapable(node, s) ? (
+          <AgyLoginCard
+            cfg={cfg}
+            nodeId={node?.node_id ?? s.node_id ?? undefined}
+            alias={s.alias}
+            loginState={node?.agy_login_state === 'logged_in' || s.agy_login_state === 'logged_in' ? 'logged_in' : (node?.agy_login_state === 'needs_login' || node?.agy_login_state === 'not_logged_in' || s.agy_login_state === 'needs_login' || s.agy_login_state === 'not_logged_in' ? 'needs_login' : 'unknown')}
+            onDone={() => { void load(); }}
+          />
         ) : null}
         {node && daemonProviderNodeRuntime(node.runtime) ? (
           <NodeDaemonProviderSection cfg={cfg} node={node} onManageBinding={() => setActiveSection('overview')} />

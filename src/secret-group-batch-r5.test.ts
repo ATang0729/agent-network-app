@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import {
   sendTask,
@@ -446,7 +447,7 @@ await check('R5-3. Network correction on send path stops old-network batch chunk
     assert(afterOrg !== null, 'org SWR memory cache must NOT be cleared on network correction');
 
     // TypeScript AST check on App.tsx: correctNetworkId must NOT call clearSwrMemoryCaches, must stop scope BEFORE setting target.networkId, and must NOT add secret-batch-session import
-    const appPath = new URL('../App.tsx', import.meta.url).pathname;
+    const appPath = fileURLToPath(new URL('../App.tsx', import.meta.url));
     const appAst = parseAst(appPath);
     const appImportedModules: string[] = [];
     let correctFn: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration | null = null;
@@ -584,7 +585,7 @@ await check('R5-5. ScopedSecretsSection uses secret-batch-session so unmount doe
   assert.equal(typeof createRunnerFn, 'function', 'must export createLegacyPushRunner for session-owned unmount-safe legacy pushes');
 
   // AST check: ScopedSecretsSection must wire startBatchGrantJob / retryBatchGrantSession / reconcileBatchGrantSession / subscribeBatchGrantSession
-  const scopedPath = new URL('./ScopedSecretsSection.tsx', import.meta.url).pathname;
+  const scopedPath = fileURLToPath(new URL('./ScopedSecretsSection.tsx', import.meta.url));
   const scopedAst = parseAst(scopedPath);
   const importedFromSession = new Set<string>();
   const calledNames = new Set<string>();
@@ -706,8 +707,8 @@ await check('R5-5. ScopedSecretsSection uses secret-batch-session so unmount doe
 
 // ── R5-6. 单点调用不变量（TypeScript AST 检查，绝非源码字符串匹配） ──
 await check('R5-6. TypeScript AST invariant: batch execution/merge/legacy/reconcile helpers are only imported/called by secret-batch-session.ts', () => {
-  const srcRoot = new URL('./', import.meta.url).pathname;
-  const appFile = new URL('../App.tsx', import.meta.url).pathname;
+  const srcRoot = fileURLToPath(new URL('./', import.meta.url));
+  const appFile = fileURLToPath(new URL('../App.tsx', import.meta.url));
   const files = [...walkTsFiles(srcRoot), appFile];
   const sessionOwnedSymbols = new Set([
     'mergeBatchRetryResults',

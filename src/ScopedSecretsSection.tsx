@@ -54,6 +54,14 @@ import { buttonStyle, buttonTextStyle } from './elevation';
 
 type Props = { cfg: HubConfig; daemonId?: string | null; nodeId?: string | null; nodeRuntimeVersion?: string | null; nodeSecretsCapable?: boolean; secretsHotCapable?: boolean; alias?: string; configUpdateCapable?: boolean | null | undefined; online?: boolean };
 
+function ScopedActionButton({ title, press, disabled = false, testID }: { title: string; press: () => void; disabled?: boolean; testID?: string }) {
+  return (
+    <Pressable testID={testID} accessibilityRole="button" accessibilityState={{ disabled }} disabled={disabled} onPress={press} style={[buttonStyle('secondary'), { opacity: disabled ? 0.45 : 1 }]}>
+      <Text style={buttonTextStyle('secondary')}>{title}</Text>
+    </Pressable>
+  );
+}
+
 export default function ScopedSecretsSection(props: Props) {
   return <Page key={JSON.stringify([props.cfg.serverUrl, props.cfg.networkId, props.cfg.token, props.daemonId, props.nodeId, props.nodeRuntimeVersion])} {...props} />;
 }
@@ -527,11 +535,6 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
   const vaultSubmitDisabled = saveDisabled || vaultBatchBusy || Boolean(vaultLimitError) || vaultNothingToCreate;
   const visibleConfirmVaultKeys = showAllVaultConfirmKeys ? selectedVaultKeys : selectedVaultKeys.slice(0, 8);
   const hiddenConfirmVaultKeyCount = Math.max(0, selectedVaultKeys.length - visibleConfirmVaultKeys.length);
-  const Button = ({ title, press, disabled = false, testID }: { title: string; press: () => void; disabled?: boolean; testID?: string }) => (
-    <Pressable testID={testID} accessibilityRole="button" accessibilityState={{ disabled }} disabled={disabled} onPress={press} style={[buttonStyle('secondary'), { opacity: disabled ? 0.45 : 1 }]}>
-      <Text style={buttonTextStyle('secondary')}>{title}</Text>
-    </Pressable>
-  );
 
   return <View testID="scoped-secrets" style={{ gap: spacing.md }}>
     <Text style={{ fontSize: type.title, fontWeight: '600', color: colors.text }}>{t('scopedSecrets.title')}</Text>
@@ -542,7 +545,7 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
       <Text style={{ color: colors.text }}>{t('scopedSecrets.nodeRuntimeVersion', { version: nodeRuntimeVersion! })}</Text>
       <Text style={{ color: colors.textMuted }}>{t('scopedSecrets.nodeUnsupported')}</Text>
     </View> : <>
-      <Button title={t('scopedSecrets.refresh')} testID="scoped-secret-refresh" disabled={writing || listState === 'loading'} press={() => void loadList()} />
+      <ScopedActionButton title={t('scopedSecrets.refresh')} testID="scoped-secret-refresh" disabled={writing || listState === 'loading'} press={() => void loadList()} />
       {writing ? <View style={{ flexDirection: 'row', gap: spacing.sm, alignItems: 'center' }}><ActivityIndicator color={colors.textMuted}/><Text style={{color:colors.textMuted}}>{t(independent ? 'scopedSecrets.nodeSaving' : 'scopedSecrets.saving')}</Text></View> : null}
       {restartChoice ? <View testID="node-secrets-restart-choice" style={{ borderWidth: 1, borderColor: colors.border, borderRadius: radius.md, padding: spacing.sm, gap: spacing.xs }}>
         <Text testID={`node-secrets-restart-${restartChoice.kind}`} style={{ color: restartChoice.kind === 'busy' ? colors.blocked : colors.textSecondary, fontSize: type.small }}>
@@ -580,7 +583,7 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
       ) : snapshot ? <View style={{ borderWidth: 1, borderColor: colors.border, borderRadius: radius.md, padding: spacing.md, gap: spacing.sm }}>
         {!displayedKeys.length ? <Text style={{ color: colors.textMuted }}>{t('scopedSecrets.empty')}</Text> : displayedKeys.map(item => <View key={item.key} style={{ gap: spacing.xs }}>
           <Text style={{ color: colors.text }}>{item.key}</Text><Text style={{ color: colors.textMuted, fontSize: type.small }}>{t(item.source === 'node' ? 'scopedSecrets.sourceNode' : nodeId ? 'scopedSecrets.sourceDaemon' : 'scopedSecrets.sourceOwnDaemon')}</Text>
-          {item.source === (nodeId ? 'node' : 'daemon') ? <Button title={t(deleting === item.key ? 'scopedSecrets.confirmDelete' : 'scopedSecrets.delete')} disabled={writing} press={() => {
+          {item.source === (nodeId ? 'node' : 'daemon') ? <ScopedActionButton title={t(deleting === item.key ? 'scopedSecrets.confirmDelete' : 'scopedSecrets.delete')} disabled={writing} press={() => {
             if (deleting === item.key) {
               if (item.independentOnly && independentSnap) {
                 void runWrite({ action: 'delete', key: item.key, revision: independentSnap.revision }, true);
@@ -830,7 +833,7 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
                               : `确认授权（新增 ${vaultPreview?.toCreate ?? selectedVaultKeys.length} 项）`}
                       </Text>
                     </Pressable>
-                    <Button
+                    <ScopedActionButton
                       title="清空选择"
                       testID="scoped-secret-vault-clear"
                       disabled={vaultBatchBusy}
@@ -862,7 +865,7 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
                     </Text>
                   ))}
                   {vaultRetryable && vaultRetryable.count > 0 ? (
-                    <Button
+                    <ScopedActionButton
                       title={`重试失败的 ${vaultRetryable.count} 项`}
                       testID="scoped-secret-vault-retry"
                       disabled={vaultBatchBusy}
@@ -881,7 +884,7 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
       <Text>{t('scopedSecrets.value')}</Text>
       <TextInput testID="scoped-secret-value" accessibilityLabel={t('scopedSecrets.value')} value={value} onChangeText={setValue} editable={formEditable} secureTextEntry autoCapitalize="none" autoCorrect={false}
         onFocus={() => setFocusedField('manual-value')} onBlur={() => setFocusedField(cur => (cur === 'manual-value' ? null : cur))} style={fieldStyle('manual-value')} />
-      <Button title={t('scopedSecrets.save')} testID="scoped-secret-save" disabled={saveDisabled} press={() => {
+      <ScopedActionButton title={t('scopedSecrets.save')} testID="scoped-secret-save" disabled={saveDisabled} press={() => {
         if (!validSecretInput(key.trim(), value)) { setNotice(t('scopedSecrets.invalid')); return; }
         void runWrite({ action: 'put', key: key.trim(), value });
       }} />

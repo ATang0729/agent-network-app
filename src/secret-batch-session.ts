@@ -14,6 +14,7 @@ import {
   type SecretGrantRecord,
 } from './api';
 import {
+  LEGACY_NO_EXPIRY_MESSAGE,
   detectBatchResultDrift,
   executeBatchSecretGrantsWithFallback,
   extractLegacyCellsForFallback,
@@ -77,6 +78,8 @@ export interface BatchGrantSessionState {
   ttlSeconds: number | null;
   /** 单把密钥改目标变量名时保留该变量名，供重试、核对和旧版补推使用。 */
   targetEnvName: string | null;
+  /** 用户明确勾选同意「不支持自动到期仍要永久下发」的旧版目标 ID 列表；重试与核对必须同样遵守。 */
+  confirmedLegacyTargetIds: string[];
   deliveryMode: SecretDeliveryMode | null;
   /** 提交前读到的现有授权快照，供核对时准确区分 unchanged 与 created。 */
   preSubmitGrants: readonly SecretGrantRecord[] | null;
@@ -146,7 +149,16 @@ function scopeKeyOf(cfg: ScopeConfig): string {
   return batchGrantScopeKeyOf(cfg);
 }
 
-/** 创建独立于组件生命周期（切页不中断）的旧版节点兼容推送器，供 Hub 页与节点详情页共用。 */
+let defaultScopedSecretsRunner: ScopedSecretsRunner = scopedSecrets;
+
+/** 测试钩子：替换 session 内部旧版推送默认使用的 scopedSecrets 执行器。 */
+export function setScopedSecretsRunnerForTest(fn: ScopedSecretsRunner | null): () => void {
+  const prev = defaultScopedSecretsRunner;
+  defaultScopedSecretsRunner = fn ?? scopedSecrets;
+  return () => { defaultScopedSecretsRunner = prev; };
+}
+
+/** 创建独立于组件生命周期（切页不中断）的旧版节点兼容推送器，由 session 自动使用 session.targetEnvName 构建。 */
 export function createLegacyPushRunner(
   cfg: HubConfig,
   opts?: {
@@ -155,8 +167,20 @@ export function createLegacyPushRunner(
     reloadChild?: DistributeDeps['reloadChild'];
   },
 ): LegacyPushRunner {
-  const runScopedSecrets = opts?.runScopedSecrets ?? scopedSecrets;
+  const runScopedSecrets = opts?.runScopedSecrets ?? defaultScopedSecretsRunner;
   const fixedTargetEnv = opts?.targetEnvName?.trim() || null;
+  const defaultReloadChild: DistributeDeps['reloadChild'] = async (childNodeId, secretKey, signal) => {
+    if (!cfg.networkId) return null;
+    const res = await runScopedSecrets(
+      cfg,
+      { networkId: cfg.networkId, daemonId: null, nodeId: childNodeId },
+      signal,
+      { action: 'reload', key: secretKey },
+      { timeoutMs: 5000 },
+    ).catch(() => null);
+    return res && res.kind === 'ready' ? res.snapshot.activation : null;
+  };
+  const reloadChild = opts?.reloadChild ?? defaultReloadChild;
   return async (legacyCells, targetsBySig, onLegacyProgress, shouldStop) => {
     const byKey = new Map<string, VaultDistributeTarget[]>();
     const cellOutcomes: Record<string, LegacyPushCellOutcome> = {};
@@ -188,7 +212,7 @@ export function createLegacyPushRunner(
           [targetObj],
           { vaultKey: vk, targetKey },
           legacyCtrl.signal,
-          { runScopedSecrets, ...(opts?.reloadChild ? { reloadChild: opts.reloadChild } : {}) },
+          { runScopedSecrets, reloadChild },
         );
         for (const item of pushed) {
           doneCount++;
@@ -316,6 +340,8 @@ export interface StartBatchGrantJobInput {
   preSubmitGrants?: readonly SecretGrantRecord[] | null;
   /** 单把密钥修改目标变量名时，改走 POST /api/secrets/grants（带 target_env_name + ttl_seconds）。 */
   targetEnvName?: string | null;
+  /** 用户在确认页明确勾选允许永久下发的旧版目标 ID 列表；未勾选目标遇限时 TTL 一律拦截旧推送。 */
+  confirmedLegacyTargetIds?: readonly string[];
   ttlSeconds?: number | null;
   deliveryMode?: SecretDeliveryMode | null;
   timeoutMs?: number;
@@ -336,6 +362,8 @@ export function startBatchGrantJob(
   const ttlSeconds = input.ttlSeconds ?? null;
   const deliveryMode = input.deliveryMode ?? null;
   const targetEnvName = input.targetEnvName?.trim() || null;
+  const confirmedLegacyTargetIds = [...new Set(input.confirmedLegacyTargetIds ?? [])];
+  const effectiveLegacyPush: LegacyPushRunner = input.runLegacyPush ?? createLegacyPushRunner(cfg, { targetEnvName });
   const legacyOnlyCells = [...(input.legacyOnlyCells ?? [])];
 
   const baseGroups: BatchCellGroup[] = input.cellGroups
@@ -398,6 +426,7 @@ export function startBatchGrantJob(
     targetsById,
     ttlSeconds,
     targetEnvName,
+    confirmedLegacyTargetIds,
     deliveryMode,
     preSubmitGrants: input.preSubmitGrants ?? null,
     progress: {
@@ -433,35 +462,20 @@ export function startBatchGrantJob(
           notifiedCount: prevSession?.outcome?.notifiedCount ?? 0,
           legacyProgress: null,
         };
-        if (input.runLegacyPush) {
-          retryOutcome = await runAndWriteBackLegacyPush(
-            retryOutcome,
-            legacyOnlyCells,
-            targetsById,
-            input.runLegacyPush,
-            (completed, total, label) => {
-              if (shouldStop()) return;
-              const cur = sessions.get(key);
-              if (!cur) return;
-              update({ ...cur, progress: { stage: 'legacy_push', completed, total, label } });
-            },
-            shouldStop,
-          );
-        } else {
-          // 未提供推送器时，绝不能伪造成功：保持 legacy_push_failed
-          retryOutcome = {
-            ...retryOutcome,
-            results: legacyOnlyCells.map(c => ({
-              ...c,
-              ok: false,
-              created: false,
-              legacy: true,
-              error: 'legacy_push_failed',
-              message: c.message || '旧版节点推送未执行，请重试',
-            })),
-            summary: summarizeBatchResults(legacyOnlyCells),
-          };
-        }
+        retryOutcome = await runAndWriteBackLegacyPush(
+          retryOutcome,
+          legacyOnlyCells,
+          targetsById,
+          effectiveLegacyPush,
+          (completed, total, label) => {
+            if (shouldStop()) return;
+            const cur = sessions.get(key);
+            if (!cur) return;
+            update({ ...cur, progress: { stage: 'legacy_push', completed, total, label } });
+          },
+          shouldStop,
+          { ttlSeconds, confirmedLegacyTargetIds },
+        );
         if (shouldStop()) return initial;
 
         const mergedResults = priorResults
@@ -536,7 +550,7 @@ export function startBatchGrantJob(
           legacyProgress: null,
         } : null);
 
-        if (roundOutcome && input.runLegacyPush && !shouldStop()) {
+        if (roundOutcome && !shouldStop()) {
           const allLegacy = dedupeCells([
             ...extractLegacyCellsForFallback(roundOutcome.results),
             ...legacyOnlyCells,
@@ -548,7 +562,7 @@ export function startBatchGrantJob(
               { ...roundOutcome, results: baseList },
               allLegacy,
               targetsById,
-              input.runLegacyPush,
+              effectiveLegacyPush,
               (completed, total, label) => {
                 if (shouldStop()) return;
                 const cur = sessions.get(key);
@@ -556,6 +570,7 @@ export function startBatchGrantJob(
                 update({ ...cur, progress: { stage: 'legacy_push', completed, total, label } });
               },
               shouldStop,
+              { ttlSeconds, confirmedLegacyTargetIds },
             );
           }
         }
@@ -607,7 +622,7 @@ export function startBatchGrantJob(
         ...extractLegacyCellsForFallback(execRes.results),
         ...legacyOnlyCells,
       ]);
-      if (legacyCells.length > 0 && input.runLegacyPush && !shouldStop()) {
+      if (legacyCells.length > 0 && !shouldStop()) {
         update({
           ...(sessions.get(key) ?? initial),
           phase: 'running',
@@ -623,7 +638,7 @@ export function startBatchGrantJob(
           outcome,
           legacyCells,
           targetsById,
-          input.runLegacyPush,
+          effectiveLegacyPush,
           (completed, total, label) => {
             if (shouldStop()) return;
             const cur = sessions.get(key);
@@ -631,6 +646,7 @@ export function startBatchGrantJob(
             update({ ...cur, progress: { stage: 'legacy_push', completed, total, label } });
           },
           shouldStop,
+          { ttlSeconds, confirmedLegacyTargetIds },
         );
       }
       if (shouldStop()) return initial;
@@ -708,16 +724,45 @@ async function runAndWriteBackLegacyPush(
   runLegacyPush: LegacyPushRunner,
   onProgress: (completed: number, total: number, label: string) => void,
   shouldStop?: () => boolean,
+  gate?: { ttlSeconds: number | null; confirmedLegacyTargetIds: readonly string[] },
 ): Promise<BatchGrantSessionOutcome> {
   if (shouldStop?.()) return outcome;
-  const targetBySig = new Map<string, VaultDistributeTarget>(Object.entries(targetsById));
-  const pushRes = await runLegacyPush(legacyCells, targetBySig, onProgress, shouldStop);
+  const hasFiniteTtl = gate != null && gate.ttlSeconds !== null && gate.ttlSeconds > 0;
+  const confirmedSet = new Set(gate?.confirmedLegacyTargetIds ?? []);
+  const blockedNoExpirySigs = new Set<string>();
+  const allowedLegacyCells: BatchSecretGrantCellResult[] = [];
+  for (const c of legacyCells) {
+    const targetSig = `${c.target_type}:${c.target_id}`;
+    const cellSig = `${c.vault_key}|${targetSig}`;
+    if (hasFiniteTtl && !confirmedSet.has(targetSig)) {
+      blockedNoExpirySigs.add(cellSig);
+    } else {
+      allowedLegacyCells.push(c);
+    }
+  }
 
-  const legacyKeySet = new Set(legacyCells.map(c => `${c.vault_key}|${c.target_type}:${c.target_id}`));
+  let pushRes: LegacyPushResult | null = null;
+  if (allowedLegacyCells.length > 0) {
+    const targetBySig = new Map<string, VaultDistributeTarget>(Object.entries(targetsById));
+    pushRes = await runLegacyPush(allowedLegacyCells, targetBySig, onProgress, shouldStop);
+  }
+
+  const allowedKeySet = new Set(allowedLegacyCells.map(c => `${c.vault_key}|${c.target_type}:${c.target_id}`));
   const rewrittenResults = outcome.results.map(cell => {
     const sig = `${cell.vault_key}|${cell.target_type}:${cell.target_id}`;
-    if (!legacyKeySet.has(sig)) return cell;
-    const cellRes = pushRes.cellOutcomes[sig];
+    if (blockedNoExpirySigs.has(sig)) {
+      return {
+        ...cell,
+        ok: false,
+        created: false,
+        unchanged: false,
+        legacy: true,
+        error: 'legacy_no_expiry',
+        message: LEGACY_NO_EXPIRY_MESSAGE,
+      };
+    }
+    if (!allowedKeySet.has(sig)) return cell;
+    const cellRes = pushRes?.cellOutcomes[sig];
     if (cellRes?.ok === true) {
       // 原先失败的 legacy_push_failed 格子推送成功后，正式转为 ok=true, created=true
       if (cell.error === 'legacy_push_failed') {
@@ -736,11 +781,17 @@ async function runAndWriteBackLegacyPush(
     };
   });
 
+  const progressParts: string[] = [];
+  if (pushRes?.summaryText) progressParts.push(pushRes.summaryText);
+  if (blockedNoExpirySigs.size > 0) {
+    progressParts.push(`有 ${blockedNoExpirySigs.size} 项旧版目标不支持自动到期，已拦下未下发（请改「永久」后重新提交）。`);
+  }
+
   return {
     ...outcome,
     results: rewrittenResults,
     summary: summarizeBatchResults(rewrittenResults),
-    legacyProgress: pushRes.summaryText,
+    legacyProgress: progressParts.length > 0 ? progressParts.join(' ') : outcome.legacyProgress,
   };
 }
 
@@ -779,6 +830,7 @@ export function retryBatchGrantSession(
     priorResults: cur.outcome.results,
     preSubmitGrants: cur.preSubmitGrants,
     targetEnvName: cur.targetEnvName,
+    confirmedLegacyTargetIds: cur.confirmedLegacyTargetIds,
     ttlSeconds: cur.ttlSeconds,
     deliveryMode: cur.deliveryMode,
     runLegacyPush,
@@ -845,14 +897,15 @@ export async function reconcileBatchGrantSession(
     summary: summarizeBatchResults(mergeBatchRetryResults(cur.outcome.results, rec.results)),
   };
 
-  // 核对出已生效的旧版节点必须补推送！
+  // 核对出已生效的旧版节点必须补推送（session 自己用 cur.targetEnvName 建 runner，且同样遵守 confirmedLegacyTargetIds 最后一道防线）！
   const reconciledLegacy = extractLegacyCellsForFallback(rec.results);
-  if (reconciledLegacy.length > 0 && opts?.runLegacyPush && !shouldStop()) {
+  if (reconciledLegacy.length > 0 && !shouldStop()) {
+    const effectiveLegacyPush = opts?.runLegacyPush ?? createLegacyPushRunner(cfg, { targetEnvName: cur.targetEnvName });
     mergedOutcome = await runAndWriteBackLegacyPush(
       mergedOutcome,
       reconciledLegacy,
       cur.targetsById,
-      opts.runLegacyPush,
+      effectiveLegacyPush,
       (completed, total, label) => {
         if (shouldStop()) return;
         const latest = sessions.get(key);
@@ -861,6 +914,7 @@ export async function reconcileBatchGrantSession(
         emit(key, sessions.get(key)!);
       },
       shouldStop,
+      { ttlSeconds: cur.ttlSeconds, confirmedLegacyTargetIds: cur.confirmedLegacyTargetIds },
     );
   }
   if (shouldStop()) return null;

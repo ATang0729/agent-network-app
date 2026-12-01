@@ -27,6 +27,7 @@ import {
   extractSecretGroups,
   formatBatchConfirmSummary,
   formatBatchDisabledSubmitLabel,
+  formatCustomEnvConflictMessage,
   formatTtlLabel,
   groupSecretRows,
   partitionAndSortBatchResults,
@@ -36,7 +37,6 @@ import {
   BatchGrantBusyError,
   batchGrantScopeKeyOf,
   clearBatchGrantSession,
-  createLegacyPushRunner,
   getBatchGrantSession,
   reconcileBatchGrantSession,
   retryBatchGrantSession,
@@ -447,6 +447,8 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
     return out;
   }, [vaultRows]);
   const singleSelectedVaultKey = selectedVaultKeys.length === 1 ? selectedVaultKeys[0] : null;
+  const isCustomSingleAlias = Boolean(singleSelectedVaultKey && vaultAliasInput.trim() && vaultAliasInput.trim() !== singleSelectedVaultKey);
+  const customAliasForPreview = isCustomSingleAlias ? vaultAliasInput.trim() : null;
   const vaultLimitError = useMemo(() => batchLimitErrorText(selectedVaultKeys.length, 1), [selectedVaultKeys.length]);
   const vaultTtlEval = useMemo(
     () => evaluateBatchTtlAndLegacyTargets({
@@ -459,35 +461,20 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
   );
   const vaultPreview = useMemo(
     () => (vaultTtlEval.effectiveTargets.length > 0 && selectedVaultKeys.length > 0
-      ? previewBatchSecretGrants(selectedVaultKeys, vaultTtlEval.effectiveTargets, currentVaultTarget ? [currentVaultTarget] : [], vaultGrants)
+      ? previewBatchSecretGrants(
+        selectedVaultKeys,
+        vaultTtlEval.effectiveTargets,
+        currentVaultTarget ? [currentVaultTarget] : [],
+        vaultGrants,
+        { targetEnvName: customAliasForPreview },
+      )
       : null),
-    [currentVaultTarget, selectedVaultKeys, vaultGrants, vaultTtlEval.effectiveTargets],
+    [currentVaultTarget, customAliasForPreview, selectedVaultKeys, vaultGrants, vaultTtlEval.effectiveTargets],
   );
   const vaultRetryable = useMemo(
     () => (activeVaultOutcome ? extractRetryableBatchCells(activeVaultOutcome.results) : null),
     [activeVaultOutcome],
   );
-
-  const buildScopedLegacyPushRunner = useCallback((targetEnvName?: string | null) => {
-    const canReloadChild = Boolean(daemonId && nodeId && online !== false && (secretsHotCapable || nodeSecretsCapable));
-    return createLegacyPushRunner(cfg, {
-      targetEnvName: targetEnvName ?? null,
-      runScopedSecrets: scopedSecrets,
-      ...(canReloadChild ? {
-        reloadChild: async (childNodeId, secretKey, signal) => {
-          if (!cfg.networkId) return null;
-          const res = await scopedSecrets(
-            cfg,
-            { networkId: cfg.networkId, daemonId: null, nodeId: childNodeId },
-            signal,
-            { action: 'reload', key: secretKey },
-            { timeoutMs: SECRET_LIST_SOFT_TIMEOUT_MS },
-          ).catch(() => null);
-          return res && res.kind === 'ready' ? res.snapshot.activation : null;
-        },
-      } : {}),
-    });
-  }, [cfg, daemonId, nodeId, nodeSecretsCapable, online, secretsHotCapable]);
 
   const toggleVaultKey = useCallback((vk: string) => {
     setVaultBatchError(null);
@@ -546,7 +533,7 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
       return;
     }
 
-    if (!hasCustomAlias && vaultGrantsState === 'ready' && vaultPreview && vaultPreview.toCreate === 0) return;
+    if (vaultGrantsState === 'ready' && vaultPreview && vaultPreview.toCreate === 0) return;
 
     setVaultBatchError(null);
     setShowVaultSuccessRows(false);
@@ -556,11 +543,11 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
         targets: vaultTtlEval.effectiveTargets,
         ...(hasCustomAlias ? { targetEnvName: customSingleTargetKey } : {}),
         ttlSeconds: vaultTtlSeconds,
+        confirmedLegacyTargetIds,
         preSubmitGrants: vaultGrantsState === 'ready' ? vaultGrants : null,
-        previewSnapshot: !hasCustomAlias && vaultGrantsState === 'ready' && vaultPreview
+        previewSnapshot: vaultGrantsState === 'ready' && vaultPreview
           ? { toCreate: vaultPreview.toCreate, unchanged: vaultPreview.unchanged, conflicts: vaultPreview.conflicts }
           : null,
-        runLegacyPush: buildScopedLegacyPushRunner(hasCustomAlias ? customSingleTargetKey : null),
       }).catch(e => {
         if (mounted.current) {
           setVaultBatchError(e instanceof BatchGrantBusyError ? e.message : friendlyNetworkErrorText(e, '授权未能启动，请重试'));
@@ -570,8 +557,8 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
       setVaultBatchError(e instanceof BatchGrantBusyError ? e.message : friendlyNetworkErrorText(e, '授权未能启动，请重试'));
     }
   }, [
-    buildScopedLegacyPushRunner,
     cfg,
+    confirmedLegacyTargetIds,
     currentVaultTarget,
     selectedVaultKeys,
     t,
@@ -592,11 +579,7 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
     setVaultBatchError(null);
     setShowVaultSuccessRows(false);
     try {
-      void retryBatchGrantSession(
-        cfg,
-        [currentVaultTarget],
-        buildScopedLegacyPushRunner(activeVaultSession?.targetEnvName ?? null),
-      ).catch(e => {
+      void retryBatchGrantSession(cfg, [currentVaultTarget]).catch(e => {
         if (mounted.current) {
           setVaultBatchError(e instanceof BatchGrantBusyError ? e.message : friendlyNetworkErrorText(e, '重试失败，请稍后再试'));
         }
@@ -604,15 +587,13 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
     } catch (e: any) {
       setVaultBatchError(e instanceof BatchGrantBusyError ? e.message : friendlyNetworkErrorText(e, '重试失败，请稍后再试'));
     }
-  }, [activeVaultSession?.hasUncertain, activeVaultSession?.targetEnvName, buildScopedLegacyPushRunner, cfg, currentVaultTarget, vaultBatchBusy]);
+  }, [activeVaultSession?.hasUncertain, cfg, currentVaultTarget, vaultBatchBusy]);
 
   const reconcileVaultBatchOutcome = useCallback(() => {
     if (!currentVaultTarget || vaultBatchBusy) return;
     setVaultBatchError(null);
-    void reconcileBatchGrantSession(cfg, {
-      runLegacyPush: buildScopedLegacyPushRunner(activeVaultSession?.targetEnvName ?? null),
-    });
-  }, [activeVaultSession?.targetEnvName, buildScopedLegacyPushRunner, cfg, currentVaultTarget, vaultBatchBusy]);
+    void reconcileBatchGrantSession(cfg);
+  }, [cfg, currentVaultTarget, vaultBatchBusy]);
 
   const displayedKeys = snapshot ? mergeNodeSecretKeys(snapshot.keys, independentSnap?.keys ?? []) : [];
   const formEditable = secretFormEditable({ writing, hardBlock });
@@ -628,10 +609,10 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
     backgroundColor: colors.bg,
     outlineStyle: 'none',
   }) as any;
-  const isCustomSingleAlias = Boolean(singleSelectedVaultKey && vaultAliasInput.trim() && vaultAliasInput.trim() !== singleSelectedVaultKey);
   const vaultGrantsBlocked = vaultGrantsState === 'error' || vaultGrantsState === 'loading';
   const vaultLegacyUnconfirmed = vaultTtlEval.legacyTargetsWithoutExpiry.length > 0 && vaultTtlEval.effectiveTargets.length === 0;
-  const vaultNothingToCreate = Boolean(vaultGrantsState === 'ready' && vaultPreview && vaultPreview.toCreate === 0 && !isCustomSingleAlias);
+  const vaultHasConflictOnly = Boolean(vaultGrantsState === 'ready' && vaultPreview && vaultPreview.toCreate === 0 && vaultPreview.conflicts > 0);
+  const vaultNothingToCreate = Boolean(vaultGrantsState === 'ready' && vaultPreview && vaultPreview.toCreate === 0);
   const vaultSubmitDisabled = saveDisabled
     || vaultBatchBusy
     || vaultGrantsBlocked
@@ -959,12 +940,21 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
                       {vaultTtlEval.hubTtlReason}
                     </Text>
                   ) : vaultPreview ? (
-                    <View style={{ padding: spacing.sm, borderRadius: radius.sm, backgroundColor: colors.subtleFill }}>
+                    <View style={{ padding: spacing.sm, borderRadius: radius.sm, backgroundColor: colors.subtleFill, gap: 6 }}>
                       <Text testID="scoped-secret-vault-preview" style={{ color: colors.text, fontSize: type.small, fontWeight: '600', lineHeight: 19 }}>
                         {vaultGrantsState === 'unsupported'
                           ? `即将以旧版兼容模式授权 ${selectedVaultKeys.length} 把密钥`
                           : formatBatchConfirmSummary(vaultPreview)}
                       </Text>
+                      {vaultPreview.conflictDetails.length > 0 ? (
+                        <View testID="scoped-secret-vault-conflict" style={{ gap: 4, paddingTop: 4, borderTopWidth: 0.5, borderTopColor: colors.border }}>
+                          {vaultPreview.conflictDetails.map((c, idx) => (
+                            <Text key={`vc-${c.vaultKey}-${idx}`} style={{ color: colors.blocked, fontSize: type.small, lineHeight: 18 }}>
+                              {formatCustomEnvConflictMessage(c.conflictVaultKey)}
+                            </Text>
+                          ))}
+                        </View>
+                      ) : null}
                     </View>
                   ) : null}
 
@@ -990,11 +980,13 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
                               ? '此 Hub 不支持有效期'
                               : vaultLegacyUnconfirmed
                                 ? '请先确认是否继续永久授权'
-                                : vaultNothingToCreate && vaultPreview
-                                  ? formatBatchDisabledSubmitLabel(vaultPreview)
-                                  : singleSelectedVaultKey
-                                    ? `确认授权 ${singleSelectedVaultKey}${isCustomSingleAlias ? ` → ${vaultAliasInput.trim()}` : ''}`
-                                    : `确认授权（新增 ${vaultPreview?.toCreate ?? selectedVaultKeys.length} 项）`}
+                                : vaultHasConflictOnly
+                                  ? '这个名字已被占用，请换个名字'
+                                  : vaultNothingToCreate && vaultPreview
+                                    ? formatBatchDisabledSubmitLabel(vaultPreview)
+                                    : singleSelectedVaultKey
+                                      ? `确认授权 ${singleSelectedVaultKey}${isCustomSingleAlias ? ` → ${vaultAliasInput.trim()}` : ''}`
+                                      : `确认授权（新增 ${vaultPreview?.toCreate ?? selectedVaultKeys.length} 项）`}
                       </Text>
                     </Pressable>
                     <ScopedActionButton

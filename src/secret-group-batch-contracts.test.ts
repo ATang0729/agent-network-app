@@ -895,11 +895,12 @@ await check('14. reconciliation uses preSubmitGrants to separate unchanged vs cr
     const cfg: HubConfig = { serverUrl, token: 'tok_14', networkId: 'net_14', profileId: 'prof_14' };
     const t1 = targetNode('n_1', 'node-1');
 
-    // 14a: 带 preSubmitGrants 快照提交 24h 批量授权 → 超时后核对
+    // 14a: 带 preSubmitGrants 快照提交 24h 批量授权（用户已明确勾选确认旧版目标 t1 允许无到期同步）→ 超时后核对
     const st: any = await sessionMod.startBatchGrantJob(cfg, {
       vaultKeys: ['K_OLD', 'K_NEW_LEGACY', 'K_NEW_UNKNOWN'],
       targets: [t1],
       ttlSeconds: 86400,
+      confirmedLegacyTargetIds: [t1.id],
       timeoutMs: 70,
       preSubmitGrants: [preExisting],
       runLegacyPush: async cells => {

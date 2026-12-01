@@ -124,6 +124,9 @@ function parseAst(filePath: string): ts.SourceFile {
 await check('R5-1. Single key + custom target_env_name + TTL 24h sends POST /api/secrets/grants with ttl_seconds & target_env_name, zero no-TTL channel calls', async () => {
   sessionMod.resetAllBatchGrantSessionsForTest();
   const hub = await startFakeHub((req, res) => {
+    if (req.method === 'GET' && req.pathname === '/api/secrets/grants') {
+      return sendJson(res, 200, { ok: true, grants: [] });
+    }
     if (req.method === 'POST' && req.pathname === '/api/secrets/grants') {
       return sendJson(res, 200, {
         ok: true,

@@ -32,6 +32,11 @@ export const DEFAULT_409_MAX_RETRIES = 3;
 export const RECONCILE_SETTLE_WINDOW_MS = 25_000;
 export const HUB_TTL_UNSUPPORTED_MESSAGE = '这个 Hub 不支持有效期，授权会一直有效';
 export const LEGACY_TARGETS_NO_EXPIRY_HEADING = '这些节点不支持自动到期';
+export const LEGACY_NO_EXPIRY_MESSAGE = '这个节点不支持自动到期，授权没有下发';
+
+export function formatCustomEnvConflictMessage(conflictVaultKey: string): string {
+  return `这个名字已经给了 ${conflictVaultKey}，换个名字或先取消它`;
+}
 
 export function isLegacyVaultTarget(t: Pick<VaultDistributeTarget, 'grantsCapable'>): boolean {
   return t.grantsCapable === false;
@@ -322,6 +327,7 @@ export function formatTtlLabel(ttlSeconds: number | null | undefined): string {
 
 export interface BatchGrantPreviewConflict {
   vaultKey: string;
+  targetEnvName?: string;
   targetAlias: string;
   conflictVaultKey: string;
   fromHost: boolean;
@@ -354,8 +360,10 @@ export function previewBatchSecretGrants(
   selectedTargets: readonly VaultDistributeTarget[],
   allTargets: readonly VaultDistributeTarget[],
   grants: readonly SecretGrantRecord[],
-  now = Date.now(),
+  nowOrOpts?: number | { now?: number; targetEnvName?: string | null },
 ): BatchGrantPreview {
+  const now = typeof nowOrOpts === 'number' ? nowOrOpts : (nowOrOpts?.now ?? Date.now());
+  const customTargetEnv = typeof nowOrOpts === 'object' && nowOrOpts ? (nowOrOpts.targetEnvName?.trim() || null) : null;
   const bySlot = new Map<string, SecretGrantRecord>();
   for (const g of grants) {
     if (isGrantActiveAt(g, now)) {
@@ -369,8 +377,9 @@ export function previewBatchSecretGrants(
   const conflictDetails: BatchGrantPreviewConflict[] = [];
 
   for (const key of vaultKeys) {
+    const slotEnv = vaultKeys.length === 1 && customTargetEnv ? customTargetEnv : key;
     for (const t of selectedTargets) {
-      const direct = bySlot.get(`${t.kind}:${t.nodeId}:${key}`);
+      const direct = bySlot.get(`${t.kind}:${t.nodeId}:${slotEnv}`);
       if (direct) {
         if (direct.vault_key === key) {
           unchanged++;
@@ -378,6 +387,7 @@ export function previewBatchSecretGrants(
           conflicts++;
           conflictDetails.push({
             vaultKey: key,
+            ...(slotEnv !== key ? { targetEnvName: slotEnv } : {}),
             targetAlias: t.alias,
             conflictVaultKey: direct.vault_key,
             fromHost: t.kind === 'daemon',
@@ -386,7 +396,7 @@ export function previewBatchSecretGrants(
         continue;
       }
       if (t.kind === 'node' && t.daemonId) {
-        const inherited = bySlot.get(`daemon:${t.daemonId}:${key}`);
+        const inherited = bySlot.get(`daemon:${t.daemonId}:${slotEnv}`);
         if (inherited) {
           if (inherited.vault_key === key) {
             unchanged++;
@@ -394,6 +404,7 @@ export function previewBatchSecretGrants(
             conflicts++;
             conflictDetails.push({
               vaultKey: key,
+              ...(slotEnv !== key ? { targetEnvName: slotEnv } : {}),
               targetAlias: t.alias,
               conflictVaultKey: inherited.vault_key,
               fromHost: true,
@@ -414,7 +425,8 @@ export function previewBatchSecretGrants(
       if (node.kind !== 'node' || !node.daemonId || !selectedDaemonIds.has(node.daemonId)) continue;
       const ownKeys: string[] = [];
       for (const key of vaultKeys) {
-        if (bySlot.has(`node:${node.nodeId}:${key}`)) ownKeys.push(key);
+        const slotEnv = vaultKeys.length === 1 && customTargetEnv ? customTargetEnv : key;
+        if (bySlot.has(`node:${node.nodeId}:${slotEnv}`)) ownKeys.push(slotEnv);
       }
       if (ownKeys.length > 0) {
         childOverrides.push({ nodeId: node.nodeId, alias: node.alias, keys: ownKeys });
@@ -496,10 +508,14 @@ export function batchCellOutcomeLabel(cell: BatchSecretGrantCellResult): string 
     return '已完成';
   }
   if (cell.error === 'target_env_conflict') {
+    if (cell.message) return cell.message;
     const src = cell.conflict_source === 'daemon' ? '所属机器' : '该目标';
     return cell.conflict_vault_key
       ? `冲突跳过：${src}已将同名变量指向「${cell.conflict_vault_key}」`
       : `冲突跳过：${src}已有同名变量占用`;
+  }
+  if (cell.error === 'legacy_no_expiry') {
+    return cell.message || LEGACY_NO_EXPIRY_MESSAGE;
   }
   if (cell.error === 'not_attempted') {
     return '没来得及做（可一键重试）';
@@ -609,6 +625,7 @@ export function extractRetryableBatchCells(
   const retryCells = results.filter(
     r => !r.ok
       && r.error !== 'target_env_conflict'
+      && r.error !== 'legacy_no_expiry'
       && r.error !== 'reconcile_uncertain'
       && r.reconciled !== 'uncertain',
   );
@@ -1481,8 +1498,11 @@ export async function executeBatchSecretGrantsWithFallback(
       targets: [...(input.targets ?? [])],
     }];
 
-  // 契约 R5-#1：单把密钥且用户修改了目标变量名时，必须走 createSecretGrantsApi（携带 vault_key + target_env_name + ttl_seconds），
-  // 严禁走不带 TTL 的 scoped-secrets 单条写通道；若 Hub 不支持授权接口且选了非「永久」，严格拒绝回退。
+  // 契约 R5-#1 & R6-#1：单把密钥且用户修改了目标变量名时：
+  //  1) 提交前强制重读一次最新现有授权（绝不用几分钟前的缓存），按变量名查槽位，绝不静默覆盖或改写已有有效期；
+  //  2) 别的密钥占着该变量名 → 标为冲突（文案「这个名字已经给了 X，换个名字或先取消它」），不发 POST；
+  //  3) 同一把密钥且有效 → 标为 unchanged（created: false），不发 POST；
+  //  4) 只有真正空出的目标才走 createSecretGrantsApi（携带 vault_key + target_env_name + ttl_seconds），绝不走无 TTL 通道。
   const cleanTargetEnv = input.targetEnvName?.trim() || null;
   if (
     cleanTargetEnv
@@ -1500,15 +1520,127 @@ export async function executeBatchSecretGrantsWithFallback(
       stage: 'submitting',
       completed: 0,
       total: targets.length,
-      label: `正在授权 ${vaultKey} → ${cleanTargetEnv}…`,
+      label: `正在核对现有授权并提交 ${vaultKey} → ${cleanTargetEnv}…`,
     });
+
+    const freshGrantsRes = await fetchSecretGrants(cfg);
+    if (hooks?.shouldStop?.()) {
+      return { ok: false, usedFallback: false, stopped: true, code: 'stopped', error: '会话已切换，已停止授权' };
+    }
+    if (!freshGrantsRes.ok) {
+      if (freshGrantsRes.unsupported) {
+        if (input.ttlSeconds != null && input.ttlSeconds > 0) {
+          return {
+            ok: false,
+            usedFallback: true,
+            code: 'ttl_unsupported_on_legacy_hub',
+            error: `${HUB_TTL_UNSUPPORTED_MESSAGE}，已取消限时授权，请改为「永久」后再提交`,
+          };
+        }
+        const legacyResults: BatchSecretGrantCellResult[] = targets.map(t => ({
+          vault_key: vaultKey,
+          target_type: t.kind,
+          target_id: t.nodeId,
+          ok: true,
+          created: true,
+          legacy: true,
+        }));
+        return {
+          ok: true,
+          usedFallback: true,
+          summary: summarizeBatchResults(legacyResults),
+          results: legacyResults,
+          notified_count: 0,
+        };
+      }
+      return {
+        ok: false,
+        usedFallback: false,
+        code: 'grants_read_failed',
+        error: freshGrantsRes.error || '读不到现有授权，请重试',
+      };
+    }
+
+    const freshBySlot = buildActiveGrantMap(freshGrantsRes.grants, input.nowMs ?? Date.now());
+    const skippedResults: BatchSecretGrantCellResult[] = [];
+    const toCreateTargets: VaultDistributeTarget[] = [];
+
+    for (const t of targets) {
+      const direct = freshBySlot.get(`${t.kind}:${t.nodeId}:${cleanTargetEnv}`);
+      if (direct) {
+        if (direct.vault_key === vaultKey) {
+          skippedResults.push({
+            vault_key: vaultKey,
+            target_type: t.kind,
+            target_id: t.nodeId,
+            ok: true,
+            created: false,
+            unchanged: true,
+            grant_id: direct.grant_id,
+          });
+        } else {
+          skippedResults.push({
+            vault_key: vaultKey,
+            target_type: t.kind,
+            target_id: t.nodeId,
+            ok: false,
+            error: 'target_env_conflict',
+            conflict_vault_key: direct.vault_key,
+            conflict_source: t.kind,
+            message: formatCustomEnvConflictMessage(direct.vault_key),
+          });
+        }
+        continue;
+      }
+      if (t.kind === 'node' && t.daemonId) {
+        const inherited = freshBySlot.get(`daemon:${t.daemonId}:${cleanTargetEnv}`);
+        if (inherited) {
+          if (inherited.vault_key === vaultKey) {
+            skippedResults.push({
+              vault_key: vaultKey,
+              target_type: 'node',
+              target_id: t.nodeId,
+              ok: true,
+              created: false,
+              unchanged: true,
+              inherited: true,
+              grant_id: inherited.grant_id,
+            });
+          } else {
+            skippedResults.push({
+              vault_key: vaultKey,
+              target_type: 'node',
+              target_id: t.nodeId,
+              ok: false,
+              error: 'target_env_conflict',
+              conflict_vault_key: inherited.vault_key,
+              conflict_source: 'daemon',
+              message: formatCustomEnvConflictMessage(inherited.vault_key),
+            });
+          }
+          continue;
+        }
+      }
+      toCreateTargets.push(t);
+    }
+
+    if (toCreateTargets.length === 0) {
+      return {
+        ok: true,
+        usedFallback: false,
+        summary: summarizeBatchResults(skippedResults),
+        results: skippedResults,
+        notified_count: 0,
+      };
+    }
+
     const reqSubmittedAt = input.submittedAtMs ?? Date.now();
     const singleRes = await createSecretGrantsApi(
       cfg,
       {
         vault_key: vaultKey,
         target_env_name: cleanTargetEnv,
-        targets: targets.map(t => ({ target_type: t.kind, target_id: t.nodeId })),
+        targets: toCreateTargets.map(t => ({ target_type: t.kind, target_id: t.nodeId })),
         ...(input.ttlSeconds !== undefined ? { ttl_seconds: input.ttlSeconds } : {}),
       },
       input.timeoutMs,
@@ -1520,7 +1652,7 @@ export async function executeBatchSecretGrantsWithFallback(
       const legacySet = new Set(singleRes.legacy_targets.map(lt => `${lt.target_type}:${lt.target_id}`));
       const grantByTarget = new Map<string, SecretGrantRecord>();
       for (const g of singleRes.grants) grantByTarget.set(`${g.target_type}:${g.target_id}`, g);
-      const results: BatchSecretGrantCellResult[] = targets.map(t => {
+      const createdResults: BatchSecretGrantCellResult[] = toCreateTargets.map(t => {
         const sig = `${t.kind}:${t.nodeId}`;
         const createdGrant = grantByTarget.get(sig);
         return {
@@ -1529,15 +1661,17 @@ export async function executeBatchSecretGrantsWithFallback(
           target_id: t.nodeId,
           ok: true,
           created: true,
+          unchanged: false,
           ...(createdGrant ? { grant_id: createdGrant.grant_id } : {}),
           ...(legacySet.has(sig) ? { legacy: true } : {}),
         };
       });
+      const allResults = [...skippedResults, ...createdResults];
       return {
         ok: true,
         usedFallback: false,
-        summary: summarizeBatchResults(results),
-        results,
+        summary: summarizeBatchResults(allResults),
+        results: allResults,
         notified_count: singleRes.notified_count,
       };
     }
@@ -1550,7 +1684,7 @@ export async function executeBatchSecretGrantsWithFallback(
           error: `${HUB_TTL_UNSUPPORTED_MESSAGE}，已取消限时授权，请改为「永久」后再提交`,
         };
       }
-      const results: BatchSecretGrantCellResult[] = targets.map(t => ({
+      const createdResults: BatchSecretGrantCellResult[] = toCreateTargets.map(t => ({
         vault_key: vaultKey,
         target_type: t.kind,
         target_id: t.nodeId,
@@ -1558,26 +1692,27 @@ export async function executeBatchSecretGrantsWithFallback(
         created: true,
         legacy: true,
       }));
+      const allResults = [...skippedResults, ...createdResults];
       return {
         ok: true,
         usedFallback: true,
-        summary: summarizeBatchResults(results),
-        results,
+        summary: summarizeBatchResults(allResults),
+        results: allResults,
         notified_count: 0,
       };
     }
     if (singleRes.outcomeUnknown) {
       hooks?.onProgress?.({
         stage: 'reconciling',
-        completed: 0,
+        completed: skippedResults.length,
         total: targets.length,
         label: `连接中断，正在向服务端核对 ${vaultKey} → ${cleanTargetEnv} 是否已生效…`,
       });
       const rec = await reconcileUnknownBatchCells(
         cfg,
-        targets.map(t => ({ vaultKey, target: t })),
+        toCreateTargets.map(t => ({ vaultKey, target: t })),
         {
-          preSubmitGrants: input.preSubmitGrants ?? null,
+          preSubmitGrants: freshGrantsRes.grants,
           targetEnvName: cleanTargetEnv,
           submittedAtMs: reqSubmittedAt,
           settleWindowMs: input.settleWindowMs,
@@ -1587,7 +1722,8 @@ export async function executeBatchSecretGrantsWithFallback(
       if (hooks?.shouldStop?.()) {
         return { ok: false, usedFallback: false, stopped: true, code: 'stopped', error: '会话已切换，已停止核对' };
       }
-      const summary = summarizeBatchResults(rec.results);
+      const allResults = [...skippedResults, ...rec.results];
+      const summary = summarizeBatchResults(allResults);
       if (!rec.hasUncertain && summary.failed === 0 && summary.not_attempted === 0) {
         return {
           ok: true,
@@ -1596,7 +1732,7 @@ export async function executeBatchSecretGrantsWithFallback(
           hasUncertain: false,
           reconcileReadyAt: null,
           summary,
-          results: rec.results,
+          results: allResults,
           notified_count: 0,
         };
       }
@@ -1612,17 +1748,20 @@ export async function executeBatchSecretGrantsWithFallback(
             ? '服务端写入可能尚未结束（最长约 20 秒），请稍后点击「重新核对」确认剩余项'
             : '暂时连不上服务端，还不确定刚才的授权是否已生效，请联网后点击「重新核对」')
           : '刚才请求超时，已向服务端核对状态：没生效的可一键重试',
-        partial: { summary, results: rec.results, notified_count: 0 },
+        partial: { summary, results: allResults, notified_count: 0 },
       };
     }
-    const errResults: BatchSecretGrantCellResult[] = targets.map(t => ({
-      vault_key: vaultKey,
-      target_type: t.kind,
-      target_id: t.nodeId,
-      ok: false,
-      error: singleRes.code || 'grant_write_failed',
-      message: singleRes.error,
-    }));
+    const errResults: BatchSecretGrantCellResult[] = [
+      ...skippedResults,
+      ...toCreateTargets.map(t => ({
+        vault_key: vaultKey,
+        target_type: t.kind,
+        target_id: t.nodeId,
+        ok: false,
+        error: singleRes.code || 'grant_write_failed',
+        message: singleRes.error,
+      })),
+    ];
     return {
       ok: false,
       usedFallback: false,

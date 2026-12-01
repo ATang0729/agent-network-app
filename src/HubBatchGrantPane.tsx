@@ -1,4 +1,4 @@
-// #5924 PR C — 从 HubSecretsPane 拆出的独立批量授权组件（纯搬迁，不改变行为）。
+// #5924 PR C — 从 HubSecretsPane 拆出的批量授权子组件（承载批量选密钥、目标筛选、预演确认、进度结果与底部操作条，通过 HubBatchGrantPaneProps 与父级交互）。
 import React, { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -46,7 +46,6 @@ import {
 import {
   BatchGrantBusyError,
   clearBatchGrantSession,
-  createLegacyPushRunner,
   reconcileBatchGrantSession,
   retryBatchGrantSession,
   startBatchGrantJob,
@@ -344,8 +343,6 @@ export default function HubBatchGrantPane({
     ),
     [styles, targetLabelBySig],
   );
-  const runLegacyPushForCells = useMemo(() => createLegacyPushRunner(cfg), [cfg]);
-
   const runBatchGrant = useCallback(() => {
     if (batchRunning) return;
     if (allGrantsState === 'error' || allGrantsState === 'loading') {
@@ -381,11 +378,11 @@ export default function HubBatchGrantPane({
         vaultKeys: keysToRun,
         targets: chosenTargets,
         ttlSeconds: batchTtlSeconds,
+        confirmedLegacyTargetIds: batchConfirmedLegacyIds,
         preSubmitGrants: allGrantsState === 'ready' ? allGrants : null,
         previewSnapshot: allGrantsState === 'ready'
           ? { toCreate: batchPreview.toCreate, unchanged: batchPreview.unchanged, conflicts: batchPreview.conflicts }
           : null,
-        runLegacyPush: runLegacyPushForCells,
       }).then(() => {
         void onReloadTargetsAndContext();
       }).catch(e => {
@@ -394,14 +391,14 @@ export default function HubBatchGrantPane({
     } catch (e: any) {
       onChangeLocalBatchError(e instanceof BatchGrantBusyError ? e.message : friendlyNetworkErrorText(e, '批量授权未能启动，请重试'));
     }
-  }, [allGrants, allGrantsState, batchPreview.conflicts, batchPreview.toCreate, batchPreview.unchanged, batchRunning, batchSelectedKeys, batchTtlEval.effectiveTargets, batchTtlEval.hubTtlBlocked, batchTtlEval.hubTtlReason, batchTtlEval.legacyTargetsWithoutExpiry.length, batchTtlSeconds, cfg, isWide, onChangeBatchStep, onChangeLocalBatchError, onReloadTargetsAndContext, runLegacyPushForCells]);
+  }, [allGrants, allGrantsState, batchConfirmedLegacyIds, batchPreview.conflicts, batchPreview.toCreate, batchPreview.unchanged, batchRunning, batchSelectedKeys, batchTtlEval.effectiveTargets, batchTtlEval.hubTtlBlocked, batchTtlEval.hubTtlReason, batchTtlEval.legacyTargetsWithoutExpiry.length, batchTtlSeconds, cfg, isWide, onChangeBatchStep, onChangeLocalBatchError, onReloadTargetsAndContext]);
 
   const handleRetryBatch = useCallback(() => {
     if (batchRunning || batchSession?.hasUncertain) return;
     onChangeLocalBatchError(null);
     setShowSuccessResults(false);
     try {
-      void retryBatchGrantSession(cfg, targets ?? [], runLegacyPushForCells).then(() => {
+      void retryBatchGrantSession(cfg, targets ?? []).then(() => {
         void onReloadTargetsAndContext();
       }).catch(e => {
         onChangeLocalBatchError(e instanceof BatchGrantBusyError ? e.message : friendlyNetworkErrorText(e, '重试失败，请稍后再试'));
@@ -409,15 +406,15 @@ export default function HubBatchGrantPane({
     } catch (e: any) {
       onChangeLocalBatchError(e instanceof BatchGrantBusyError ? e.message : friendlyNetworkErrorText(e, '重试失败，请稍后再试'));
     }
-  }, [batchRunning, batchSession?.hasUncertain, cfg, onChangeLocalBatchError, onReloadTargetsAndContext, runLegacyPushForCells, targets]);
+  }, [batchRunning, batchSession?.hasUncertain, cfg, onChangeLocalBatchError, onReloadTargetsAndContext, targets]);
 
   const handleReconcileBatch = useCallback(() => {
     if (batchRunning) return;
     onChangeLocalBatchError(null);
-    void reconcileBatchGrantSession(cfg, { runLegacyPush: runLegacyPushForCells }).then(() => {
+    void reconcileBatchGrantSession(cfg).then(() => {
       void onReloadTargetsAndContext();
     });
-  }, [batchRunning, cfg, onChangeLocalBatchError, onReloadTargetsAndContext, runLegacyPushForCells]);
+  }, [batchRunning, cfg, onChangeLocalBatchError, onReloadTargetsAndContext]);
 
   const renderTargetItem = useCallback(({ item }: ListRenderItemInfo<VaultDistributeTarget>) => (
     <MemoTargetRow
@@ -1074,15 +1071,19 @@ export default function HubBatchGrantPane({
       const uncertainBottomCount = batchSession?.outcome?.results.filter(
         r => r.reconciled === 'uncertain' || r.error === 'reconcile_uncertain',
       ).length ?? 0;
+      const legacyNoExpiryCount = batchSession?.outcome?.results.filter(
+        r => r.error === 'legacy_no_expiry',
+      ).length ?? 0;
+      const retryCount = retryableInfo?.count ?? 0;
       return (
         <View testID="hub-batch-bottom-bar" style={styles.bottomBar}>
           <Text testID="hub-batch-bottom-summary" style={styles.bottomSummary}>
             {batchSession?.hasUncertain
               ? `有 ${uncertainBottomCount} 项结果还不确定，请先点「重新核对」`
               : `本次新增 ${batchSession?.outcome?.summary.created ?? 0} 项${
-                (batchSession?.outcome?.summary.failed ?? 0) + (batchSession?.outcome?.summary.not_attempted ?? 0) > 0
-                  ? `，待重试 ${(batchSession?.outcome?.summary.failed ?? 0) + (batchSession?.outcome?.summary.not_attempted ?? 0)} 项`
-                  : ''
+                retryCount > 0 ? `，待重试 ${retryCount} 项` : ''
+              }${
+                legacyNoExpiryCount > 0 ? `，未下发 ${legacyNoExpiryCount} 项（不支持自动到期）` : ''
               }`}
           </Text>
           <View style={styles.bottomActions}>

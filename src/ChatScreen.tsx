@@ -2517,7 +2517,8 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
   const hasActiveTurnTask = useMemo(() => hasActiveInboundTurn(messages, alias), [messages, alias]);
   const stopSuppressed = isStopSuppressed(postStopSuppress, { sessionStatus, activeTaskId: activeInboundTaskId });
   const turnStatus = effectiveTurnStatus({ sessionStatus, hasActiveTurnTask, suppressedAfterStop: stopSuppressed });
-  const [controlSession, setControlSession] = useState<Session | null>(null);
+  const [controlState, setControlState] = useState<{ scope: object; kind: 'loading' | 'ready' | 'error'; session: Session | null } | null>(null);
+  const [controlAttempt, setControlAttempt] = useState(0);
   // Vincent 2026-10-19: the chat header had empty space next to the name —
   // show which model this agent is running (same row the 30s poll already has).
   const [sessionModel, setSessionModel] = useState('');
@@ -2527,6 +2528,8 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
   // rejects old cached text during render, before effect cleanup can run.
   // A-B-A gets a fresh scope as well; no credentials enter a serialized key.
   const composerModelScope = useMemo(() => ({}), [cfg, alias]);
+  const controlSession = controlState?.scope === composerModelScope ? controlState.session : null;
+  const controlLoad = controlState?.scope === composerModelScope ? controlState.kind : 'loading';
   // 聊天信息里「规则文件」「技能」出不出现,口径同节点信息页(visibleNodeSections)。
   // 能力位只在全量 /api/status 里有(chat-info-model.ts chatInfoCaps 顶部):下面 30s 的 light 轮询
   // 只给得出 agent-node 那一半(lightCaps,兜底);全量行在进聊天和每次打开聊天信息时取一次(fullCaps)。
@@ -2587,6 +2590,11 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
     let live = true;
     setResolvedTarget(null);
     setSwitchState({ kind: 'idle' });
+    if (controlLoad === 'loading') return () => { live = false; };
+    if (controlLoad === 'error') {
+      setSwitchState({ kind: 'error', message: t('chat.modelSessionLoadFailed') });
+      return () => { live = false; };
+    }
     const wanted = wantedNodeId;
     if (!wanted) { setSwitchState({ kind: 'unsupported', message: t('chat.forkNoNodeId') }); return () => { live = false; }; }
     (async () => {
@@ -2605,7 +2613,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
       }
     })();
     return () => { live = false; };
-  }, [modelSheetOpen, cfg, scopeToken, wantedNodeId]);
+  }, [modelSheetOpen, cfg, scopeToken, wantedNodeId, controlLoad, controlAttempt]);
 
   // 手机复用页头空间，但来源与桌面一致：只展示当前 scope 内未过期的上报。
   useEffect(() => {
@@ -2811,7 +2819,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
 
   // 全量行:能力位很少变,不跟 30s 轮询(全量投影比 light 大一个量级)。失败就保留上一次 / 退回 light。
   // 换了聊天对象先清掉,别让上一个 agent 的能力位挂在这一个的聊天信息里。
-  useEffect(() => { setFullCaps(null); setControlSession(null); }, [cfg, alias]);
+  useEffect(() => { setFullCaps(null); setControlState(null); }, [cfg, alias]);
   // #4591 真机回访：停止的「未确认」提示是**这个会话**的状态，切到别的节点必须清掉，
   // 否则上一次的提示会挂在另一个节点的聊天框上（用户会以为这个节点也没停）。
   const [nodeDescription, setNodeDescription] = useState<string>('');
@@ -2871,11 +2879,12 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
   }, [cfg, alias, matchedControlNodeId, infoOpen, foreground, hasActiveTurnTask]);
   useEffect(() => {
     let live = true;
+    setControlState({ scope: composerModelScope, kind: 'loading', session: null });
     fetchNodeStatus(cfg, alias)
       .then(data => {
         if (!live) return;
         const s = (data.sessions ?? []).find(x => x.alias === alias);
-        setControlSession(s ?? null);
+        setControlState({ scope: composerModelScope, kind: 'ready', session: s ?? null });
         setTurnReport({ cfg, alias, session: s ?? null });
         if (!s) return;
         const next = chatInfoCaps(s);
@@ -2901,9 +2910,11 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
           }).catch(() => { /* Unknown remains hidden. */ });
         }
       })
-      .catch(() => { /* keep last / light fallback */ });
+      .catch(() => {
+        if (live) setControlState({ scope: composerModelScope, kind: 'error', session: null });
+      });
     return () => { live = false; };
-  }, [cfg, alias, infoOpen]);
+  }, [cfg, alias, infoOpen, composerModelScope, modelSheetOpen, controlAttempt]);
 
   // #4863 —— 打开「聊天信息」时取这台节点的部门归属 + 组织树（用于「所属部门」那一行）。
   // 取不到（旧 Hub / 无部门表）也照样给一行「未归属」——**这一行不能消失**。
@@ -3045,6 +3056,11 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
         currentModel={footerModel || null}
         currentVariant={footerVariant}
         onReadback={receiveEffectiveConfig}
+        onRetryTarget={() => {
+          setSwitchState({ kind: 'idle' });
+          setControlState({ scope: composerModelScope, kind: 'loading', session: null });
+          setControlAttempt(n => n + 1);
+        }}
         onClose={() => setModelSheetOpen(false)}
         onOpenModelSettings={onOpenNodeSettings ? () => {
           setModelSheetOpen(false);

@@ -78,8 +78,8 @@ if (pass !== total) process.exit(1);
   const read = (f: string) => readFileSync(new URL(`./${f}`, import.meta.url), 'utf8');
   const pane = read('HubSecretsPane.tsx');
   const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
-  ck('环境变量页写明「只读」并指向令牌页',
-    pane.includes('这一页只读：') && pane.includes('Hub 令牌 · API 密钥库'));
+  ck('环境变量页说明不显示明文并指向令牌页',
+    pane.includes('把密钥授权给节点。密钥的值不会显示。') && pane.includes('Hub 令牌 · API 密钥库'));
   ck('环境变量页有跳到令牌页的入口（testID 固定）',
     pane.includes('testID="hub-secrets-open-tokens"') && pane.includes('onOpenTokens'));
   ck('入口文案说明写入在哪、需要什么权限',

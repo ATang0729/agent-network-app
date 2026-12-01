@@ -1,10 +1,36 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, View } from 'react-native';
 import { Text, TextInput } from './ui-text';
-import { fetchHubSecrets, fetchNodeSecretRequests, runNodeLifecycleAction, type HubConfig } from './api';
+import {
+  fetchHubSecrets,
+  fetchNodeSecretRequests,
+  fetchSecretGrants,
+  runNodeLifecycleAction,
+  type BatchSecretGrantCellResult,
+  type BatchSecretGrantSummary,
+  type HubConfig,
+  type HubSecretKey,
+  type SecretGrantRecord,
+} from './api';
 import { scopedSecrets } from './scoped-secrets-api';
 import { mergeNodeSecretKeys, nodeSecretsNeedsUpgrade, validSecretInput, validSecretKey, type SecretActivation, type SecretScope, type SecretSnapshot } from './scoped-secrets';
-import { vaultDistributionErrorText } from './vault-distribution';
+import { GRANT_TTL_PRESETS, vaultDistributionErrorText, type VaultDistributeTarget } from './vault-distribution';
+import {
+  ALL_GROUPS_FILTER,
+  UNGROUPED_FILTER,
+  batchCellOutcomeLabel,
+  batchLimitErrorText,
+  detectBatchResultDrift,
+  executeBatchSecretGrantsWithFallback,
+  expandGroupToKeys,
+  extractLegacyCellsForFallback,
+  extractRetryableBatchCells,
+  extractSecretGroups,
+  formatBatchConfirmSummary,
+  formatBatchDisabledSubmitLabel,
+  groupSecretRows,
+  previewBatchSecretGrants,
+} from './secret-group-batch';
 import {
   SECRET_LIST_SOFT_TIMEOUT_MS,
   secretFormEditable,
@@ -47,12 +73,26 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
   const [noticeTone, setNoticeTone] = useState<'muted' | 'running' | 'blocked'>('muted');
   const [activationKind, setActivationKind] = useState<SecretActivation | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
-  // ANet Hub 保险库已有键名（仅名称与用途备注，永不含值）：供本节点/Daemon 一键免明文授权导入。
-  const [vaultKeys, setVaultKeys] = useState<string[]>([]);
-  const [vaultDescriptions, setVaultDescriptions] = useState<Record<string, string>>({});
+  // ANet Hub 密钥库已有键名（仅名称、用途备注与分组，永不含值）：供本节点/宿主机多选免明文授权（跳过选目标步）。
+  const [vaultRows, setVaultRows] = useState<HubSecretKey[]>([]);
+  const [vaultGroupSupported, setVaultGroupSupported] = useState(false);
+  const [vaultGroupFilter, setVaultGroupFilter] = useState<string>(ALL_GROUPS_FILTER);
+  const [vaultGrants, setVaultGrants] = useState<SecretGrantRecord[]>([]);
   const [vaultPickerOpen, setVaultPickerOpen] = useState(false);
+  const [selectedVaultKeys, setSelectedVaultKeys] = useState<string[]>([]);
+  const [showAllVaultConfirmKeys, setShowAllVaultConfirmKeys] = useState(false);
   const [vaultAliasInput, setVaultAliasInput] = useState('');
-  const [selectedVaultKey, setSelectedVaultKey] = useState<string | null>(null);
+  const [vaultTtlSeconds, setVaultTtlSeconds] = useState<number | null>(null);
+  const [vaultBatchBusy, setVaultBatchBusy] = useState(false);
+  const [vaultBatchProgress, setVaultBatchProgress] = useState<string | null>(null);
+  const [vaultBatchError, setVaultBatchError] = useState<string | null>(null);
+  const [vaultBatchOutcome, setVaultBatchOutcome] = useState<{
+    summary: BatchSecretGrantSummary;
+    results: BatchSecretGrantCellResult[];
+    drift: boolean;
+  } | null>(null);
+  const [focusedField, setFocusedField] = useState<string | null>(null);
+  const vaultBusyLock = useRef(false);
   // #4827 —— agent 举手要的 key：卡片级 saving/saved 状态（写完整份刷新后由 pending 消失体现）。
   const [requestSaving, setRequestSaving] = useState<string | null>(null);
   // #4827 —— REST GET /secrets 只回 pending（字段缺省 = 无）；MCP 轮询端点不带它。
@@ -267,20 +307,27 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
     setWriting(false);
   };
 
+  const refreshVaultCatalog = useCallback(() => {
+    if (!cfg.networkId) return;
+    void Promise.all([
+      fetchHubSecrets(cfg, { includeGrants: true }),
+      fetchSecretGrants(cfg).catch(() => ({ ok: false as const, error: 'read_failed' })),
+    ]).then(([secRes, grantRes]) => {
+      if (!mounted.current) return;
+      if (secRes.ok) {
+        setVaultRows(secRes.keys.filter(k => k && validSecretKey(k.key)).sort((a, b) => a.key.localeCompare(b.key)));
+        setVaultGroupSupported(secRes.groupSupported === true);
+      }
+      if (grantRes.ok) {
+        setVaultGrants(grantRes.grants);
+      }
+    }).catch(() => {});
+  }, [cfg]);
+
   useEffect(() => {
     mounted.current = true;
     void loadList();
-    if (cfg.networkId) {
-      void fetchHubSecrets(cfg, { includeGrants: true }).then(res => {
-        if (!mounted.current || !res.ok) return;
-        setVaultKeys(res.keys.map(k => k.key).filter(validSecretKey).sort());
-        const descs: Record<string, string> = {};
-        for (const k of res.keys) {
-          if (typeof k.description === 'string' && k.description.trim()) descs[k.key] = k.description.trim();
-        }
-        setVaultDescriptions(descs);
-      }).catch(() => {});
-    }
+    refreshVaultCatalog();
     return () => {
       mounted.current = false;
       clearRestartTimer();
@@ -289,11 +336,197 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
     };
   }, []);
 
+  const currentVaultTarget = useMemo<VaultDistributeTarget | null>(() => {
+    if (nodeId) {
+      return {
+        id: `node:${nodeId}`,
+        kind: 'node',
+        nodeId,
+        alias: alias || nodeId,
+        daemonId: daemonId ?? null,
+      };
+    }
+    if (daemonId) {
+      return {
+        id: `daemon:${daemonId}`,
+        kind: 'daemon',
+        nodeId: daemonId,
+        alias: alias || daemonId,
+        daemonId: null,
+      };
+    }
+    return null;
+  }, [alias, daemonId, nodeId]);
+
+  const vaultGroupMeta = useMemo(
+    () => (vaultGroupSupported ? extractSecretGroups(vaultRows) : { groups: [], ungroupedCount: 0 }),
+    [vaultGroupSupported, vaultRows],
+  );
+  const vaultSections = useMemo(() => {
+    if (!vaultGroupSupported) return [{ id: '__flat__', label: '', isUngrouped: false, rows: vaultRows }];
+    return groupSecretRows(vaultRows, vaultGroupFilter);
+  }, [vaultGroupFilter, vaultGroupSupported, vaultRows]);
+  const vaultDescriptions = useMemo(() => {
+    const out: Record<string, string> = {};
+    for (const r of vaultRows) {
+      if (typeof r.description === 'string' && r.description.trim()) out[r.key] = r.description.trim();
+    }
+    return out;
+  }, [vaultRows]);
+  const singleSelectedVaultKey = selectedVaultKeys.length === 1 ? selectedVaultKeys[0] : null;
+  const vaultLimitError = useMemo(() => batchLimitErrorText(selectedVaultKeys.length, 1), [selectedVaultKeys.length]);
+  const vaultPreview = useMemo(
+    () => (currentVaultTarget && selectedVaultKeys.length > 0
+      ? previewBatchSecretGrants(selectedVaultKeys, [currentVaultTarget], [currentVaultTarget], vaultGrants)
+      : null),
+    [currentVaultTarget, selectedVaultKeys, vaultGrants],
+  );
+  const vaultRetryable = useMemo(
+    () => (vaultBatchOutcome ? extractRetryableBatchCells(vaultBatchOutcome.results) : null),
+    [vaultBatchOutcome],
+  );
+
+  const toggleVaultKey = useCallback((vk: string) => {
+    setVaultBatchError(null);
+    setVaultBatchOutcome(null);
+    setSelectedVaultKeys(prev => {
+      const next = prev.includes(vk) ? prev.filter(k => k !== vk) : [...prev, vk];
+      if (next.length === 1) setVaultAliasInput(next[0]);
+      else setVaultAliasInput('');
+      return next;
+    });
+  }, []);
+
+  const toggleVaultGroupKeys = useCallback((groupId: string) => {
+    const keys = expandGroupToKeys(vaultRows, groupId);
+    if (keys.length === 0) return;
+    setVaultBatchError(null);
+    setVaultBatchOutcome(null);
+    setSelectedVaultKeys(prev => {
+      const allSelected = keys.every(k => prev.includes(k));
+      const next = allSelected ? prev.filter(k => !keys.includes(k)) : [...new Set([...prev, ...keys])];
+      if (next.length === 1) setVaultAliasInput(next[0]);
+      else setVaultAliasInput('');
+      return next;
+    });
+  }, [vaultRows]);
+
+  const applyVaultBatchGrant = useCallback(async (keysOverride?: string[]) => {
+    if (!currentVaultTarget || vaultBusyLock.current || vaultBatchBusy || writing) return;
+    const keysToRun = keysOverride ?? selectedVaultKeys;
+    if (keysToRun.length === 0) return;
+
+    // 仅选 1 个密钥且用户主动修改了目标环境变量名时，走单条自定义变量名通道。
+    const customSingleTargetKey = !keysOverride && keysToRun.length === 1 ? (vaultAliasInput.trim() || keysToRun[0]) : null;
+    if (customSingleTargetKey && customSingleTargetKey !== keysToRun[0]) {
+      if (!validSecretKey(customSingleTargetKey)) {
+        setNoticeTone('blocked');
+        setNotice(t('scopedSecrets.invalid'));
+        return;
+      }
+      vaultBusyLock.current = true;
+      try {
+        await runWrite({
+          action: 'put',
+          key: customSingleTargetKey,
+          fromVault: true,
+          vaultKey: keysToRun[0],
+        });
+        if (mounted.current) {
+          setSelectedVaultKeys([]);
+          setVaultAliasInput('');
+          refreshVaultCatalog();
+        }
+      } finally {
+        vaultBusyLock.current = false;
+      }
+      return;
+    }
+
+    const limErr = batchLimitErrorText(keysToRun.length, 1);
+    if (limErr) {
+      setVaultBatchError(limErr);
+      return;
+    }
+
+    const previewSnapshot = previewBatchSecretGrants(keysToRun, [currentVaultTarget], [currentVaultTarget], vaultGrants);
+    if (!keysOverride && previewSnapshot.toCreate === 0) return;
+
+    vaultBusyLock.current = true;
+    setVaultBatchBusy(true);
+    setVaultBatchProgress(`正在授权 ${keysToRun.length} 把密钥…`);
+    setVaultBatchError(null);
+    setVaultBatchOutcome(null);
+    try {
+      const execRes = await executeBatchSecretGrantsWithFallback(
+        cfg,
+        {
+          vaultKeys: keysToRun,
+          targets: [currentVaultTarget],
+          ...(vaultTtlSeconds ? { ttlSeconds: vaultTtlSeconds } : {}),
+        },
+        undefined,
+        {
+          onProgress: p => {
+            if (!mounted.current) return;
+            if (p.label) setVaultBatchProgress(p.label);
+          },
+        },
+      );
+      if (!mounted.current) return;
+      if (!execRes.ok) {
+        setVaultBatchError(execRes.error);
+        if (execRes.partial) {
+          setVaultBatchOutcome({
+            summary: execRes.partial.summary,
+            results: execRes.partial.results,
+            drift: detectBatchResultDrift(previewSnapshot, execRes.partial.summary),
+          });
+        }
+        return;
+      }
+
+      const drift = detectBatchResultDrift(previewSnapshot, execRes.summary);
+      setVaultBatchOutcome({ summary: execRes.summary, results: execRes.results, drift });
+      // 仅对本轮新建且为旧版目标的格做兼容推送（已有不变项绝不重复写）。
+      const legacyCells = extractLegacyCellsForFallback(execRes.results);
+      for (const cell of legacyCells) {
+        if (!mounted.current) break;
+        setVaultBatchProgress(`正在同步旧版节点（${cell.vault_key}）…`);
+        await runWrite({ action: 'put', key: cell.vault_key, fromVault: true });
+      }
+      if (mounted.current) {
+        refreshVaultCatalog();
+        void loadList();
+      }
+    } finally {
+      vaultBusyLock.current = false;
+      if (mounted.current) {
+        setVaultBatchBusy(false);
+        setVaultBatchProgress(null);
+      }
+    }
+  }, [cfg, currentVaultTarget, refreshVaultCatalog, selectedVaultKeys, t, vaultAliasInput, vaultBatchBusy, vaultGrants, vaultTtlSeconds, writing]);
+
   const displayedKeys = snapshot ? mergeNodeSecretKeys(snapshot.keys, independentSnap?.keys ?? []) : [];
   const formEditable = secretFormEditable({ writing, hardBlock });
   const saveDisabled = secretSaveDisabled({ writing, hardBlock });
   const listStatus = secretListStatusText(listState);
-  const field = { borderWidth: 1, borderColor: colors.border, borderRadius: radius.sm, padding: spacing.sm, color: colors.text, fontSize: type.body, backgroundColor: colors.bg };
+  const fieldStyle = (id: string) => ({
+    borderWidth: 1,
+    borderColor: focusedField === id ? colors.accent : colors.border,
+    borderRadius: radius.sm,
+    padding: spacing.sm,
+    color: colors.text,
+    fontSize: type.body,
+    backgroundColor: colors.bg,
+    outlineStyle: 'none',
+  }) as any;
+  const isCustomSingleAlias = Boolean(singleSelectedVaultKey && vaultAliasInput.trim() && vaultAliasInput.trim() !== singleSelectedVaultKey);
+  const vaultNothingToCreate = Boolean(vaultPreview && vaultPreview.toCreate === 0 && !isCustomSingleAlias);
+  const vaultSubmitDisabled = saveDisabled || vaultBatchBusy || Boolean(vaultLimitError) || vaultNothingToCreate;
+  const visibleConfirmVaultKeys = showAllVaultConfirmKeys ? selectedVaultKeys : selectedVaultKeys.slice(0, 8);
+  const hiddenConfirmVaultKeyCount = Math.max(0, selectedVaultKeys.length - visibleConfirmVaultKeys.length);
   const Button = ({ title, press, disabled = false, testID }: { title: string; press: () => void; disabled?: boolean; testID?: string }) => (
     <Pressable testID={testID} accessibilityRole="button" accessibilityState={{ disabled }} disabled={disabled} onPress={press} style={[buttonStyle('secondary'), { opacity: disabled ? 0.45 : 1 }]}>
       <Text style={buttonTextStyle('secondary')}>{title}</Text>
@@ -358,7 +591,7 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
           }} /> : null}
         </View>)}
       </View> : null}
-      {vaultKeys.length > 0 && formEditable ? (
+      {vaultRows.length > 0 && formEditable ? (
         <View testID="scoped-secret-vault-import" style={{ borderWidth: 1, borderColor: colors.border, borderRadius: radius.md, padding: spacing.md, gap: spacing.sm }}>
           <Pressable
             testID="scoped-secret-vault-toggle"
@@ -367,7 +600,7 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
             style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}
           >
             <Text style={{ color: colors.text, fontWeight: '600', fontSize: type.body }}>
-              从 ANet Hub 保险库一键授权（{vaultKeys.length} 个可用）
+              从密钥库选择授权（{vaultRows.length} 把可用）
             </Text>
             <Text style={{ color: colors.accent, fontSize: type.small }}>
               {vaultPickerOpen ? '收起' : '展开选择'}
@@ -376,70 +609,266 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
           {vaultPickerOpen ? (
             <View style={{ gap: spacing.sm }}>
               <Text style={{ color: colors.textMuted, fontSize: type.small }}>
-                点选保险库密钥直接单向授权到此{nodeId ? '节点' : '宿主机 Daemon'}，全程免复制明文。
+                勾选一个或多个密钥，直接授权给当前{nodeId ? '节点' : '机器'}，不用复制密钥值。
               </Text>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-                {vaultKeys.map(vk => {
-                  const active = selectedVaultKey === vk;
-                  return (
-                    <Pressable
-                      key={vk}
-                      testID={`scoped-secret-vault-key-${vk}`}
-                      accessibilityRole="button"
-                      disabled={writing}
-                      onPress={() => { setSelectedVaultKey(vk); setVaultAliasInput(vk); }}
-                      style={{
-                        paddingHorizontal: spacing.sm,
-                        paddingVertical: 6,
-                        borderRadius: radius.sm,
-                        borderWidth: 1,
-                        borderColor: active ? colors.accent : colors.border,
-                        backgroundColor: active ? colors.accent : colors.bg,
-                      }}
-                    >
-                      <Text style={{ color: active ? colors.onAccent : colors.text, fontSize: type.small }}>
-                        {vk}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-              {selectedVaultKey ? (
-                <View style={{ gap: spacing.xs }}>
-                  {vaultDescriptions[selectedVaultKey] ? (
-                    <Text testID={`scoped-secret-vault-desc-${selectedVaultKey}`} style={{ color: colors.textSecondary, fontSize: type.small }}>
-                      用途说明：{vaultDescriptions[selectedVaultKey]}
+
+              {vaultGroupSupported ? (
+                <View testID="scoped-secret-vault-group-filters" style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+                  {[
+                    { id: ALL_GROUPS_FILTER, label: `全部 (${vaultRows.length})` },
+                    ...vaultGroupMeta.groups.map(g => ({ id: g.name, label: `${g.name} (${g.count})` })),
+                    ...(vaultGroupMeta.ungroupedCount > 0 ? [{ id: UNGROUPED_FILTER, label: `未分组 (${vaultGroupMeta.ungroupedCount})` }] : []),
+                  ].map(chip => {
+                    const active = vaultGroupFilter === chip.id;
+                    return (
+                      <Pressable
+                        key={chip.id}
+                        accessibilityRole="button"
+                        onPress={() => setVaultGroupFilter(chip.id)}
+                        style={{
+                          minHeight: 28,
+                          paddingHorizontal: 10,
+                          paddingVertical: 4,
+                          borderRadius: radius.pill,
+                          borderWidth: 1,
+                          borderColor: active ? colors.accent : colors.border,
+                          backgroundColor: active ? colors.tonalBg : colors.bg,
+                          justifyContent: 'center',
+                          alignItems: 'center',
+                        }}
+                      >
+                        <Text style={{ color: active ? colors.accent : colors.textSecondary, fontSize: type.small, lineHeight: 17, fontWeight: active ? '600' : '400', includeFontPadding: false }}>
+                          {chip.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : null}
+
+              {vaultSections.map(sec => {
+                const secKeys = sec.rows.map(r => r.key);
+                const allSecSelected = secKeys.length > 0 && secKeys.every(k => selectedVaultKeys.includes(k));
+                return (
+                  <View key={sec.id} style={{ gap: spacing.xs }}>
+                    {sec.label ? (
+                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <Text style={{ color: colors.textSecondary, fontSize: type.small, fontWeight: '600' }}>
+                          {sec.label} · {sec.rows.length} 把
+                        </Text>
+                        <Pressable
+                          testID={`scoped-secret-vault-group-all-${sec.id}`}
+                          accessibilityRole="button"
+                          disabled={writing || vaultBatchBusy}
+                          onPress={() => toggleVaultGroupKeys(sec.id)}
+                        >
+                          <Text style={{ color: colors.accent, fontSize: type.small }}>
+                            {allSecSelected ? '取消整组' : '整组全选'}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    ) : null}
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+                      {sec.rows.map(row => {
+                        const active = selectedVaultKeys.includes(row.key);
+                        return (
+                          <Pressable
+                            key={row.key}
+                            testID={`scoped-secret-vault-key-${row.key}`}
+                            accessibilityRole="checkbox"
+                            accessibilityState={{ checked: active }}
+                            disabled={writing || vaultBatchBusy}
+                            onPress={() => toggleVaultKey(row.key)}
+                            style={{
+                              minHeight: 30,
+                              paddingHorizontal: spacing.sm,
+                              paddingVertical: 5,
+                              borderRadius: radius.sm,
+                              borderWidth: 1,
+                              borderColor: active ? colors.accent : colors.border,
+                              backgroundColor: active ? colors.accent : colors.bg,
+                              justifyContent: 'center',
+                              alignItems: 'center',
+                            }}
+                          >
+                            <Text style={{ color: active ? colors.onAccent : colors.text, fontSize: type.small, lineHeight: 17, includeFontPadding: false }}>
+                              {active ? '✓ ' : ''}{row.key}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                );
+              })}
+
+              {/* 确认区（跳过选目标步，明确列出已选密钥名与快照边界） */}
+              {selectedVaultKeys.length > 0 ? (
+                <View testID="scoped-secret-vault-confirm-box" style={{ gap: spacing.sm, paddingTop: spacing.sm, borderTopWidth: 1, borderTopColor: colors.border }}>
+                  <View style={{ gap: 6 }}>
+                    <Text style={{ color: colors.textSecondary, fontSize: type.small, fontWeight: '600' }}>
+                      即将授权的密钥（{selectedVaultKeys.length} 把）
+                    </Text>
+                    <View testID="scoped-secret-vault-selected-list" style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                      {visibleConfirmVaultKeys.map(k => (
+                        <View key={k} style={{ minHeight: 24, paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.pill, backgroundColor: colors.tonalBg, justifyContent: 'center', alignItems: 'center' }}>
+                          <Text style={{ color: colors.accent, fontSize: 12, lineHeight: 16, fontWeight: '500', includeFontPadding: false }}>{k}</Text>
+                        </View>
+                      ))}
+                      {hiddenConfirmVaultKeyCount > 0 ? (
+                        <Pressable onPress={() => setShowAllVaultConfirmKeys(true)} style={{ justifyContent: 'center' }}>
+                          <Text style={{ color: colors.accent, fontSize: 12 }}>展开其余 {hiddenConfirmVaultKeyCount} 把</Text>
+                        </Pressable>
+                      ) : showAllVaultConfirmKeys && selectedVaultKeys.length > 8 ? (
+                        <Pressable onPress={() => setShowAllVaultConfirmKeys(false)} style={{ justifyContent: 'center' }}>
+                          <Text style={{ color: colors.textMuted, fontSize: 12 }}>收起</Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                    <Text testID="scoped-secret-vault-snapshot-note" style={{ color: colors.textMuted, fontSize: 12 }}>
+                      以后加进组里的密钥不会自动授权。
+                    </Text>
+                  </View>
+
+                  {singleSelectedVaultKey && vaultDescriptions[singleSelectedVaultKey] ? (
+                    <Text testID={`scoped-secret-vault-desc-${singleSelectedVaultKey}`} style={{ color: colors.textSecondary, fontSize: type.small }}>
+                      用途说明：{vaultDescriptions[singleSelectedVaultKey]}
                     </Text>
                   ) : null}
-                  <Text style={{ color: colors.textMuted, fontSize: type.small }}>
-                    写入为目标环境变量名（默认同名，可按需改别名，如 GITHUB_TOKEN）：
+
+                  <View style={{ gap: spacing.xs }}>
+                    <Text style={{ color: colors.textMuted, fontSize: type.small }}>
+                      授权有效期（仅对本次新增项生效）：
+                    </Text>
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+                      {GRANT_TTL_PRESETS.map(p => {
+                        const active = vaultTtlSeconds === p.seconds;
+                        return (
+                          <Pressable
+                            key={p.label}
+                            testID={`scoped-secret-vault-ttl-${p.seconds ?? 'forever'}`}
+                            disabled={writing || vaultBatchBusy}
+                            onPress={() => setVaultTtlSeconds(p.seconds)}
+                            style={{
+                              minHeight: 28,
+                              paddingHorizontal: 11,
+                              paddingVertical: 4,
+                              borderRadius: radius.pill,
+                              borderWidth: 1,
+                              borderColor: active ? colors.accent : colors.border,
+                              backgroundColor: active ? colors.accent : colors.bg,
+                              justifyContent: 'center',
+                              alignItems: 'center',
+                            }}
+                          >
+                            <Text style={{ color: active ? colors.onAccent : colors.text, fontSize: type.small, lineHeight: 17, fontWeight: active ? '600' : '400', includeFontPadding: false }}>
+                              {p.label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+
+                  {singleSelectedVaultKey ? (
+                    <View style={{ gap: 4 }}>
+                      <Text style={{ color: colors.textMuted, fontSize: type.small }}>
+                        写入为目标环境变量名（默认同名，单条可按需修改，如 GITHUB_TOKEN）：
+                      </Text>
+                      <TextInput
+                        testID="scoped-secret-vault-alias"
+                        value={vaultAliasInput}
+                        onChangeText={setVaultAliasInput}
+                        onFocus={() => setFocusedField('vault-alias')}
+                        onBlur={() => setFocusedField(cur => (cur === 'vault-alias' ? null : cur))}
+                        editable={formEditable && !vaultBatchBusy}
+                        autoCapitalize="characters"
+                        autoCorrect={false}
+                        style={fieldStyle('vault-alias')}
+                      />
+                    </View>
+                  ) : null}
+
+                  {vaultPreview ? (
+                    <View style={{ padding: spacing.sm, borderRadius: radius.sm, backgroundColor: colors.subtleFill }}>
+                      <Text testID="scoped-secret-vault-preview" style={{ color: colors.text, fontSize: type.small, fontWeight: '600', lineHeight: 19 }}>
+                        {formatBatchConfirmSummary(vaultPreview)}
+                      </Text>
+                    </View>
+                  ) : null}
+
+                  {vaultBatchProgress ? (
+                    <View testID="scoped-secret-vault-progress" style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                      <ActivityIndicator size="small" color={colors.accent} />
+                      <Text style={{ color: colors.textSecondary, fontSize: type.small }}>{vaultBatchProgress}</Text>
+                    </View>
+                  ) : null}
+
+                  {vaultLimitError ? (
+                    <Text style={{ color: colors.failed, fontSize: type.small }}>{vaultLimitError}</Text>
+                  ) : null}
+                  {vaultBatchError ? (
+                    <Text style={{ color: colors.failed, fontSize: type.small }}>{vaultBatchError}</Text>
+                  ) : null}
+
+                  <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
+                    <Pressable
+                      testID="scoped-secret-vault-apply"
+                      accessibilityRole="button"
+                      accessibilityState={{ disabled: vaultSubmitDisabled }}
+                      disabled={vaultSubmitDisabled}
+                      onPress={() => void applyVaultBatchGrant()}
+                      style={[buttonStyle('primary'), { opacity: vaultSubmitDisabled ? 0.45 : 1 }]}
+                    >
+                      <Text style={buttonTextStyle('primary')}>
+                        {vaultBatchBusy
+                          ? '授权中…'
+                          : vaultNothingToCreate && vaultPreview
+                            ? formatBatchDisabledSubmitLabel(vaultPreview)
+                            : singleSelectedVaultKey
+                              ? `确认授权 ${singleSelectedVaultKey}${isCustomSingleAlias ? ` → ${vaultAliasInput.trim()}` : ''}`
+                              : `确认授权（新增 ${vaultPreview?.toCreate ?? selectedVaultKeys.length} 项）`}
+                      </Text>
+                    </Pressable>
+                    <Button
+                      title="清空选择"
+                      testID="scoped-secret-vault-clear"
+                      disabled={vaultBatchBusy}
+                      press={() => { setSelectedVaultKeys([]); setVaultAliasInput(''); setVaultBatchError(null); setVaultBatchOutcome(null); }}
+                    />
+                  </View>
+                </View>
+              ) : null}
+
+              {vaultBatchOutcome ? (
+                <View testID="scoped-secret-vault-outcome" style={{ gap: 6, paddingTop: spacing.xs, borderTopWidth: 1, borderTopColor: colors.border }}>
+                  {vaultBatchOutcome.drift ? (
+                    <Text testID="scoped-secret-vault-drift" style={{ color: colors.blocked, fontSize: 12 }}>
+                      实际执行结果和刚才算的不一样，请核对以下明细。
+                    </Text>
+                  ) : null}
+                  <Text style={{ color: colors.running, fontSize: type.small, fontWeight: '600' }}>
+                    {[
+                      vaultBatchOutcome.summary.created > 0 ? `新增 ${vaultBatchOutcome.summary.created}` : null,
+                      vaultBatchOutcome.summary.unchanged > 0 ? `已有不变 ${vaultBatchOutcome.summary.unchanged}` : null,
+                      vaultBatchOutcome.summary.conflicts > 0 ? `冲突跳过 ${vaultBatchOutcome.summary.conflicts}` : null,
+                      vaultBatchOutcome.summary.failed > 0 ? `失败 ${vaultBatchOutcome.summary.failed}` : null,
+                      vaultBatchOutcome.summary.not_attempted > 0 ? `没来得及做 ${vaultBatchOutcome.summary.not_attempted}` : null,
+                    ].filter(Boolean).join(' · ') || '本次没有新增授权'}
                   </Text>
-                  <TextInput
-                    testID="scoped-secret-vault-alias"
-                    value={vaultAliasInput}
-                    onChangeText={setVaultAliasInput}
-                    editable={formEditable}
-                    autoCapitalize="characters"
-                    autoCorrect={false}
-                    style={field}
-                  />
-                  <Button
-                    title={`授权 ${selectedVaultKey}${vaultAliasInput.trim() && vaultAliasInput.trim() !== selectedVaultKey ? ` → ${vaultAliasInput.trim()}` : ''}`}
-                    testID="scoped-secret-vault-apply"
-                    disabled={saveDisabled}
-                    press={() => {
-                      const targetKey = vaultAliasInput.trim() || selectedVaultKey;
-                      if (!validSecretKey(targetKey)) { setNoticeTone('blocked'); setNotice(t('scopedSecrets.invalid')); return; }
-                      void runWrite({
-                        action: 'put',
-                        key: targetKey,
-                        fromVault: true,
-                        ...(selectedVaultKey !== targetKey ? { vaultKey: selectedVaultKey } : {}),
-                      }).then(() => {
-                        if (mounted.current) { setSelectedVaultKey(null); setVaultAliasInput(''); }
-                      });
-                    }}
-                  />
+                  {vaultBatchOutcome.results.map((c, idx) => (
+                    <Text key={`${c.vault_key}-${idx}`} style={{ color: c.ok ? colors.textSecondary : (c.error === 'target_env_conflict' ? colors.blocked : colors.failed), fontSize: type.small }}>
+                      · {c.vault_key}：{batchCellOutcomeLabel(c)}
+                    </Text>
+                  ))}
+                  {vaultRetryable && vaultRetryable.count > 0 ? (
+                    <Button
+                      title={`重试失败的 ${vaultRetryable.count} 项`}
+                      testID="scoped-secret-vault-retry"
+                      disabled={vaultBatchBusy}
+                      press={() => void applyVaultBatchGrant(vaultRetryable.vaultKeys)}
+                    />
+                  ) : null}
                 </View>
               ) : null}
             </View>
@@ -447,9 +876,11 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
         </View>
       ) : null}
       <Text>{t('scopedSecrets.name')}</Text>
-      <TextInput testID="scoped-secret-name" accessibilityLabel={t('scopedSecrets.name')} value={key} onChangeText={setKey} editable={formEditable} autoCapitalize="characters" autoCorrect={false} style={field} />
+      <TextInput testID="scoped-secret-name" accessibilityLabel={t('scopedSecrets.name')} value={key} onChangeText={setKey} editable={formEditable} autoCapitalize="characters" autoCorrect={false}
+        onFocus={() => setFocusedField('manual-name')} onBlur={() => setFocusedField(cur => (cur === 'manual-name' ? null : cur))} style={fieldStyle('manual-name')} />
       <Text>{t('scopedSecrets.value')}</Text>
-      <TextInput testID="scoped-secret-value" accessibilityLabel={t('scopedSecrets.value')} value={value} onChangeText={setValue} editable={formEditable} secureTextEntry autoCapitalize="none" autoCorrect={false} style={field} />
+      <TextInput testID="scoped-secret-value" accessibilityLabel={t('scopedSecrets.value')} value={value} onChangeText={setValue} editable={formEditable} secureTextEntry autoCapitalize="none" autoCorrect={false}
+        onFocus={() => setFocusedField('manual-value')} onBlur={() => setFocusedField(cur => (cur === 'manual-value' ? null : cur))} style={fieldStyle('manual-value')} />
       <Button title={t('scopedSecrets.save')} testID="scoped-secret-save" disabled={saveDisabled} press={() => {
         if (!validSecretInput(key.trim(), value)) { setNotice(t('scopedSecrets.invalid')); return; }
         void runWrite({ action: 'put', key: key.trim(), value });

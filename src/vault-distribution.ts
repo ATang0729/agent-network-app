@@ -126,8 +126,12 @@ export interface VaultDistributeTarget {
   kind: 'daemon' | 'node';
   nodeId: string;
   alias: string;
-  /** 若为 Daemon 托管子节点，记录宿主 daemon_node_id；独立节点与 Daemon 本身为 null。 */
+  /** 若为宿主机托管子节点，记录宿主 daemon_node_id；独立节点与宿主机本身为 null。 */
   daemonId: string | null;
+  /** 若为宿主机托管子节点，记录所属宿主机名称（按机器筛选用）。 */
+  daemonAlias?: string | null;
+  /** 若节点归属部门，记录 department_id（按部门筛选用）。 */
+  departmentId?: string | null;
   server?: string | null;
   online?: boolean;
 }
@@ -154,8 +158,14 @@ export function countUnsupportedVaultNodes(nodes: readonly HubNode[]): number {
   return count;
 }
 
-/** 把 /api/nodes 列表整理成可授权分发的目标列表（宿主机 Daemon 置顶，其次普通节点；自动排除不支持授权的节点）。 */
+/** 把 /api/nodes 列表整理成可授权分发的目标列表（宿主机置顶，其次普通节点；自动排除不支持授权的节点）。 */
 export function vaultTargetsFromHubNodes(nodes: readonly HubNode[]): VaultDistributeTarget[] {
+  const daemonAliasById = new Map<string, string>();
+  for (const n of nodes) {
+    if (n?.role === 'host_supervisor' && n.node_id && n.alias) {
+      daemonAliasById.set(n.node_id, n.alias);
+    }
+  }
   const daemons: VaultDistributeTarget[] = [];
   const workers: VaultDistributeTarget[] = [];
   for (const n of nodes) {
@@ -170,16 +180,21 @@ export function vaultTargetsFromHubNodes(nodes: readonly HubNode[]): VaultDistri
         nodeId: n.node_id,
         alias: n.alias,
         daemonId: null,
+        daemonAlias: null,
+        departmentId: n.department_id ?? null,
         server: n.server ?? n.hostname ?? null,
         online,
       });
     } else {
+      const parentDaemonId = n.lifecycle_daemon_node_id ?? null;
       workers.push({
         id: `node:${n.node_id}`,
         kind: 'node',
         nodeId: n.node_id,
         alias: n.alias,
-        daemonId: n.lifecycle_daemon_node_id ?? null,
+        daemonId: parentDaemonId,
+        daemonAlias: parentDaemonId ? (daemonAliasById.get(parentDaemonId) ?? null) : null,
+        departmentId: n.department_id ?? null,
         server: n.server ?? n.hostname ?? null,
         online,
       });

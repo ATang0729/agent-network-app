@@ -24,8 +24,14 @@ import {
   type BatchCellGroup,
   type BatchExecutionProgress,
 } from './secret-group-batch';
-import type { VaultDistributeTarget } from './vault-distribution';
-import { registerClearMemoryCacheHook } from './swr-cache';
+import {
+  distributeVaultKeyBatch,
+  type DistributeDeps,
+  type ScopedSecretsRunner,
+  type VaultDistributeTarget,
+} from './vault-distribution';
+import { scopedSecrets } from './scoped-secrets-api';
+import { registerClearMemoryCacheHook, registerStopScopeHook } from './swr-cache';
 
 export interface LegacyPushCellOutcome {
   ok: boolean;
@@ -69,6 +75,8 @@ export interface BatchGrantSessionState {
   targetsById: Record<string, VaultDistributeTarget>;
   /** 原次授权所选有效期（秒，null 表示永久）；切页回来点重试必须沿用此值。 */
   ttlSeconds: number | null;
+  /** 单把密钥改目标变量名时保留该变量名，供重试、核对和旧版补推使用。 */
+  targetEnvName: string | null;
   deliveryMode: SecretDeliveryMode | null;
   /** 提交前读到的现有授权快照，供核对时准确区分 unchanged 与 created。 */
   preSubmitGrants: readonly SecretGrantRecord[] | null;
@@ -119,14 +127,87 @@ function fnv1a(text: string): string {
   return (h >>> 0).toString(16);
 }
 
-function accountKeyOf(cfg: Pick<HubConfig, 'profileId' | 'username' | 'token'>): string {
+export function accountKeyOf(cfg: Pick<HubConfig, 'profileId' | 'username' | 'token'>): string {
   if (cfg.profileId && cfg.profileId.trim()) return `p:${cfg.profileId.trim()}`;
   if (cfg.username && cfg.username.trim()) return `u:${cfg.username.trim()}`;
   return `t:${fnv1a(cfg.token ?? '')}`;
 }
 
-function scopeKeyOf(cfg: ScopeConfig): string {
+export function batchGrantScopeKeyOf(cfg: ScopeConfig): string {
   return `${accountKeyOf(cfg)}\0${cfg.serverUrl.replace(/\/$/, '')}\0${cfg.networkId ?? ''}`;
+}
+
+/** 仅当账号键（accountKeyOf）、serverUrl 或 networkId 变化时才停旧批量授权；同账号刷新 token 绝不停。 */
+export function shouldStopBatchScopeOnConfigChange(prevCfg: ScopeConfig, nextCfg: ScopeConfig): boolean {
+  return batchGrantScopeKeyOf(prevCfg) !== batchGrantScopeKeyOf(nextCfg);
+}
+
+function scopeKeyOf(cfg: ScopeConfig): string {
+  return batchGrantScopeKeyOf(cfg);
+}
+
+/** 创建独立于组件生命周期（切页不中断）的旧版节点兼容推送器，供 Hub 页与节点详情页共用。 */
+export function createLegacyPushRunner(
+  cfg: HubConfig,
+  opts?: {
+    targetEnvName?: string | null;
+    runScopedSecrets?: ScopedSecretsRunner;
+    reloadChild?: DistributeDeps['reloadChild'];
+  },
+): LegacyPushRunner {
+  const runScopedSecrets = opts?.runScopedSecrets ?? scopedSecrets;
+  const fixedTargetEnv = opts?.targetEnvName?.trim() || null;
+  return async (legacyCells, targetsBySig, onLegacyProgress, shouldStop) => {
+    const byKey = new Map<string, VaultDistributeTarget[]>();
+    const cellOutcomes: Record<string, LegacyPushCellOutcome> = {};
+    for (const c of legacyCells) {
+      const targetObj = targetsBySig.get(`${c.target_type}:${c.target_id}`);
+      if (!targetObj) {
+        cellOutcomes[`${c.vault_key}|${c.target_type}:${c.target_id}`] = {
+          ok: false,
+          error: '未找到目标节点信息，请刷新后重试',
+        };
+        continue;
+      }
+      const list = byKey.get(c.vault_key) ?? [];
+      list.push(targetObj);
+      byKey.set(c.vault_key, list);
+    }
+    let doneCount = 0;
+    let okCount = 0;
+    let failCount = 0;
+    const legacyCtrl = new AbortController();
+    for (const [vk, legacyList] of byKey) {
+      if (shouldStop?.()) break;
+      const targetKey = fixedTargetEnv && byKey.size === 1 ? fixedTargetEnv : vk;
+      for (const targetObj of legacyList) {
+        if (shouldStop?.()) break;
+        onLegacyProgress(doneCount, legacyCells.length, `正在为旧版目标同步 ${vk}（${doneCount}/${legacyCells.length}）…`);
+        const pushed = await distributeVaultKeyBatch(
+          cfg,
+          [targetObj],
+          { vaultKey: vk, targetKey },
+          legacyCtrl.signal,
+          { runScopedSecrets, ...(opts?.reloadChild ? { reloadChild: opts.reloadChild } : {}) },
+        );
+        for (const item of pushed) {
+          doneCount++;
+          const cellSig = `${vk}|${item.targetId}`;
+          if (item.ok) {
+            okCount++;
+            cellOutcomes[cellSig] = { ok: true };
+          } else {
+            failCount++;
+            cellOutcomes[cellSig] = { ok: false, error: item.message || '旧版节点同步未确认，请重试' };
+          }
+        }
+      }
+    }
+    const summaryText = failCount > 0
+      ? `旧版目标兼容同步：${okCount} 项成功，${failCount} 项失败（已移入失败列表可一键重试）。`
+      : `旧版目标兼容同步完成（${okCount} 项已下发）。`;
+    return { summaryText, cellOutcomes };
+  };
 }
 
 function emit(scopeKey: string, state: BatchGrantSessionState | null) {
@@ -142,6 +223,7 @@ function computeRequestSignature(
   legacyOnlyCells: readonly BatchSecretGrantCellResult[],
   ttlSeconds: number | null,
   deliveryMode: SecretDeliveryMode | null,
+  targetEnvName: string | null = null,
 ): string {
   const cells = new Set<string>();
   for (const g of groups) {
@@ -154,7 +236,7 @@ function computeRequestSignature(
   for (const c of legacyOnlyCells) {
     cells.add(`l:${c.vault_key}|${c.target_type}:${c.target_id}`);
   }
-  return `${ttlSeconds ?? 'forever'}|${deliveryMode ?? 'default'}|${[...cells].sort().join(',')}`;
+  return `${ttlSeconds ?? 'forever'}|${deliveryMode ?? 'default'}|${targetEnvName ?? ''}|${[...cells].sort().join(',')}`;
 }
 
 export function getBatchGrantSession(cfg: ScopeConfig): BatchGrantSessionState | null {
@@ -210,6 +292,7 @@ export function clearAllBatchGrantSessions(): void {
 }
 
 registerClearMemoryCacheHook(() => clearAllBatchGrantSessions());
+registerStopScopeHook(cfg => stopBatchGrantScope(cfg));
 
 export function resetAllBatchGrantSessionsForTest(): void {
   clearEpoch++;
@@ -231,6 +314,8 @@ export interface StartBatchGrantJobInput {
   priorResults?: readonly BatchSecretGrantCellResult[] | null;
   /** 提交前读到的现有授权快照，供超时核对区分 unchanged 与 created。 */
   preSubmitGrants?: readonly SecretGrantRecord[] | null;
+  /** 单把密钥修改目标变量名时，改走 POST /api/secrets/grants（带 target_env_name + ttl_seconds）。 */
+  targetEnvName?: string | null;
   ttlSeconds?: number | null;
   deliveryMode?: SecretDeliveryMode | null;
   timeoutMs?: number;
@@ -250,6 +335,7 @@ export function startBatchGrantJob(
   const key = scopeKeyOf(cfg);
   const ttlSeconds = input.ttlSeconds ?? null;
   const deliveryMode = input.deliveryMode ?? null;
+  const targetEnvName = input.targetEnvName?.trim() || null;
   const legacyOnlyCells = [...(input.legacyOnlyCells ?? [])];
 
   const baseGroups: BatchCellGroup[] = input.cellGroups
@@ -262,7 +348,7 @@ export function startBatchGrantJob(
       targets: [...(input.targets ?? [])],
     }].filter(g => g.vaultKeys.length > 0 && g.targets.length > 0);
 
-  const signature = computeRequestSignature(baseGroups, legacyOnlyCells, ttlSeconds, deliveryMode);
+  const signature = computeRequestSignature(baseGroups, legacyOnlyCells, ttlSeconds, deliveryMode, targetEnvName);
   const existing = inFlight.get(key);
   if (existing) {
     if (existing.signature === signature) return existing.promise;
@@ -311,6 +397,7 @@ export function startBatchGrantJob(
     targetLabels,
     targetsById,
     ttlSeconds,
+    targetEnvName,
     deliveryMode,
     preSubmitGrants: input.preSubmitGrants ?? null,
     progress: {
@@ -407,6 +494,7 @@ export function startBatchGrantJob(
         cfg,
         {
           cellGroups: baseGroups,
+          ...(targetEnvName ? { targetEnvName } : {}),
           ttlSeconds,
           ...(deliveryMode !== null ? { deliveryMode } : {}),
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
@@ -527,7 +615,7 @@ export function startBatchGrantJob(
             stage: 'legacy_push',
             completed: 0,
             total: legacyCells.length,
-            label: `已完成持久授权，正在为 ${legacyCells.length} 项旧版目标兼容推送…`,
+            label: `已完成服务端授权，正在为 ${legacyCells.length} 项旧版目标兼容同步…`,
           },
           outcome,
         });
@@ -690,6 +778,7 @@ export function retryBatchGrantSession(
     legacyOnlyCells: retryInfo.legacyPushRetryCells,
     priorResults: cur.outcome.results,
     preSubmitGrants: cur.preSubmitGrants,
+    targetEnvName: cur.targetEnvName,
     ttlSeconds: cur.ttlSeconds,
     deliveryMode: cur.deliveryMode,
     runLegacyPush,
@@ -743,6 +832,7 @@ export async function reconcileBatchGrantSession(
 
   const rec = await reconcileUnknownBatchCells(cfg, uncertainCells, {
     preSubmitGrants: cur.preSubmitGrants,
+    targetEnvName: cur.targetEnvName,
     submittedAtMs: cur.submittedAt,
     nowMs: opts?.nowMs,
     settleWindowMs: opts?.settleWindowMs,

@@ -14,6 +14,7 @@ import { INTERRUPT_MESSAGE } from './turn-interrupt';
 import { clockOffsetFrom, dreqCreatedAt, recordSendTiming, type SendTiming } from './send-timing';
 import { pollUntilTerminal } from './node-rules';
 import { interpretCloneReply, isCloneToolMissing, type CloneNodeArgs } from './node-clone';
+import { stopScopeWork } from './swr-cache';
 
 // Thin CommHub API client. The app talks to the same hub the dashboard
 // proxies (status / tasks / messages); auth is the network token sent
@@ -1357,6 +1358,10 @@ export const sendTask = async (
     for (const networkId of candidates.slice(0, 2)) {
       try {
         const response = await sendTaskOnce(cfg, to, content, attachments, priority, clientRequestId, networkId);
+        const prevNetworkId = cfg.networkId;
+        if (prevNetworkId && prevNetworkId !== networkId) {
+          stopScopeWork({ ...cfg, networkId: prevNetworkId });
+        }
         cfg.networkId = networkId;
         try { void Promise.resolve(networkIdPersister?.(cfg, networkId)).catch(() => {}); } catch { /* persistence is best-effort */ }
         return response;
@@ -2693,7 +2698,7 @@ export const fetchSecretGrants = async (
     const res = await withTimeout(signal =>
       appFetch(`${cfg.serverUrl}/api/secrets/grants${suffix}`, { headers: headers(cfg), signal }),
     );
-    if (res.status === 404 || res.status === 501) return { ok: false, unsupported: true, error: '当前 Hub 尚未升级持久授权接口' };
+    if (res.status === 404 || res.status === 501) return { ok: false, unsupported: true, error: '当前 Hub 版本较旧，暂不支持密钥授权接口' };
     if (res.status === 403) return { ok: false, forbidden: true, error: '需要网络管理员权限' };
     if (!res.ok) return { ok: false, error: `服务端返回异常（${res.status}）` };
     const body = await readJsonOrNull(res);
@@ -2738,9 +2743,9 @@ export const createSecretGrantsApi = async (
           error: body.error === 'vault_key_missing' ? '该密钥已不存在' : '目标节点已不存在',
         };
       }
-      return { ok: false, status: 404, code: 'not_found', unsupported: true, error: '当前 Hub 尚未升级持久授权接口' };
+      return { ok: false, status: 404, code: 'not_found', unsupported: true, error: '当前 Hub 版本较旧，暂不支持密钥授权接口' };
     }
-    if (res.status === 501) return { ok: false, status: 501, unsupported: true, error: '当前 Hub 尚未升级持久授权接口' };
+    if (res.status === 501) return { ok: false, status: 501, unsupported: true, error: '当前 Hub 版本较旧，暂不支持密钥授权接口' };
     if (res.status === 403) return { ok: false, status: 403, forbidden: true, error: '需要网络管理员权限' };
     const body = await readJsonOrNull(res);
     if (!res.ok || !body || body.ok !== true) {

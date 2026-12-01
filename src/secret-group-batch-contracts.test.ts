@@ -826,8 +826,8 @@ await check('13. retrying legacy_push_failed ONLY re-runs legacy push (no batch 
 
   const scopedSrc = readFileSync(new URL('./ScopedSecretsSection.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   assert(
-    scopedSrc.includes('legacyPushRetryCells') && scopedSrc.includes('mergeBatchRetryResults'),
-    'ScopedSecretsSection must route legacy_push_failed through legacyPushRetryCells push-only retry and mergeBatchRetryResults',
+    scopedSrc.includes('retryBatchGrantSession') && scopedSrc.includes('startBatchGrantJob'),
+    'ScopedSecretsSection must delegate vault grant execution and legacy_push_failed retries through secret-batch-session',
   );
   sessionMod.resetAllBatchGrantSessionsForTest();
 });

@@ -134,6 +134,8 @@ export interface VaultDistributeTarget {
   departmentId?: string | null;
   server?: string | null;
   online?: boolean;
+  /** 节点或机器是否支持带有效期的新版自动授权（false 表示旧版目标，不支持自动到期）。 */
+  grantsCapable?: boolean;
 }
 
 /** #5867 P1-①: 按节点实际能力判断是否支持自动下发密钥（不靠写死 runtime 名单）：
@@ -173,6 +175,7 @@ export function vaultTargetsFromHubNodes(nodes: readonly HubNode[]): VaultDistri
     if (isVaultGrantUnsupportedNode(n)) continue;
     const isDaemon = n.role === 'host_supervisor';
     const online = n.lifecycle_state ? n.lifecycle_state !== 'stopped' && n.lifecycle_state !== 'offline' : undefined;
+    const grantsCapable = typeof n.secret_grants_capable === 'boolean' ? n.secret_grants_capable : undefined;
     if (isDaemon) {
       daemons.push({
         id: `daemon:${n.node_id}`,
@@ -184,6 +187,7 @@ export function vaultTargetsFromHubNodes(nodes: readonly HubNode[]): VaultDistri
         departmentId: n.department_id ?? null,
         server: n.server ?? n.hostname ?? null,
         online,
+        ...(grantsCapable !== undefined ? { grantsCapable } : {}),
       });
     } else {
       const parentDaemonId = n.lifecycle_daemon_node_id ?? null;
@@ -197,6 +201,7 @@ export function vaultTargetsFromHubNodes(nodes: readonly HubNode[]): VaultDistri
         departmentId: n.department_id ?? null,
         server: n.server ?? n.hostname ?? null,
         online,
+        ...(grantsCapable !== undefined ? { grantsCapable } : {}),
       });
     }
   }

@@ -30,6 +30,71 @@ export const DEFAULT_409_RETRY_DELAY_MS = 2000;
 export const DEFAULT_409_MAX_RETRIES = 3;
 /** Hub 批量写入最长约 20 秒；断网/超时后距提交不足 25 秒时，未查到生效的格子先标「还不确定」。 */
 export const RECONCILE_SETTLE_WINDOW_MS = 25_000;
+export const HUB_TTL_UNSUPPORTED_MESSAGE = '这个 Hub 不支持有效期，授权会一直有效';
+export const LEGACY_TARGETS_NO_EXPIRY_HEADING = '这些节点不支持自动到期';
+
+export function isLegacyVaultTarget(t: Pick<VaultDistributeTarget, 'grantsCapable'>): boolean {
+  return t.grantsCapable === false;
+}
+
+export interface BatchTtlLegacyEvaluation {
+  /** Hub 不支持授权接口且选了非「永久」时，禁止提交并说明原因。 */
+  hubTtlBlocked: boolean;
+  hubTtlReason: string | null;
+  /** 选中目标中不支持自动到期的旧版节点/机器（仅在选了非「永久」时才列出，默认不勾）。 */
+  legacyTargetsWithoutExpiry: VaultDistributeTarget[];
+  /** 实际会提交的目标：选非「永久」时排除未勾选确认的旧版目标；选「永久」时全部包含。 */
+  effectiveTargets: VaultDistributeTarget[];
+  /** 因默认未勾选而被排除的旧版目标。 */
+  excludedLegacyTargets: VaultDistributeTarget[];
+}
+
+export function evaluateBatchTtlAndLegacyTargets(params: {
+  selectedTargets: readonly VaultDistributeTarget[];
+  ttlSeconds: number | null;
+  grantsUnsupported: boolean;
+  confirmedLegacyTargetIds: readonly string[];
+}): BatchTtlLegacyEvaluation {
+  const hasFiniteTtl = params.ttlSeconds !== null && params.ttlSeconds > 0;
+  if (params.grantsUnsupported && hasFiniteTtl) {
+    return {
+      hubTtlBlocked: true,
+      hubTtlReason: `${HUB_TTL_UNSUPPORTED_MESSAGE}，请改为「永久」后再提交`,
+      legacyTargetsWithoutExpiry: [],
+      effectiveTargets: [],
+      excludedLegacyTargets: [],
+    };
+  }
+  if (!hasFiniteTtl) {
+    return {
+      hubTtlBlocked: false,
+      hubTtlReason: null,
+      legacyTargetsWithoutExpiry: [],
+      effectiveTargets: [...params.selectedTargets],
+      excludedLegacyTargets: [],
+    };
+  }
+  const confirmed = new Set(params.confirmedLegacyTargetIds);
+  const legacyTargetsWithoutExpiry: VaultDistributeTarget[] = [];
+  const effectiveTargets: VaultDistributeTarget[] = [];
+  const excludedLegacyTargets: VaultDistributeTarget[] = [];
+  for (const t of params.selectedTargets) {
+    if (isLegacyVaultTarget(t)) {
+      legacyTargetsWithoutExpiry.push(t);
+      if (confirmed.has(t.id)) effectiveTargets.push(t);
+      else excludedLegacyTargets.push(t);
+    } else {
+      effectiveTargets.push(t);
+    }
+  }
+  return {
+    hubTtlBlocked: false,
+    hubTtlReason: null,
+    legacyTargetsWithoutExpiry,
+    effectiveTargets,
+    excludedLegacyTargets,
+  };
+}
 
 export const ALL_GROUPS_FILTER = '__all__';
 export const UNGROUPED_FILTER = '__ungrouped__';
@@ -677,6 +742,8 @@ export function extractLegacyCellsForFallback(
 export interface ReconcileBatchCellsOptions {
   /** 提交前读到的现有授权快照；传入时可精确区分「之前就有（unchanged）」与「本次新增（created）」，缺省则标「已生效」且不计入 created。 */
   preSubmitGrants?: readonly SecretGrantRecord[] | null;
+  /** 单条改变量名时的目标变量名；缺省与 vaultKey 同名。 */
+  targetEnvName?: string | null;
   /** 本次提交发起时间戳（ms）；距提交不足 settleWindowMs（默认 25s）时，未查到的格子先标「还不确定」。 */
   submittedAtMs?: number;
   /** 可选当前时间戳覆盖（仅用于确定性单测）。 */
@@ -697,13 +764,14 @@ function classifyGrantLegacyForTarget(
 
 function wasActiveInSnapshot(
   vaultKey: string,
+  slotEnvName: string,
   target: VaultDistributeTarget,
   beforeMap: ReadonlyMap<string, SecretGrantRecord>,
 ): boolean {
-  const preDirect = beforeMap.get(`${target.kind}:${target.nodeId}:${vaultKey}`);
+  const preDirect = beforeMap.get(`${target.kind}:${target.nodeId}:${slotEnvName}`);
   if (preDirect && preDirect.vault_key === vaultKey) return true;
   if (target.kind === 'node' && target.daemonId) {
-    const preInherited = beforeMap.get(`daemon:${target.daemonId}:${vaultKey}`);
+    const preInherited = beforeMap.get(`daemon:${target.daemonId}:${slotEnvName}`);
     if (preInherited && preInherited.vault_key === vaultKey) return true;
   }
   return false;
@@ -749,10 +817,11 @@ export async function reconcileUnknownBatchCells(
   let hasUncertain = false;
 
   for (const { vaultKey, target } of cells) {
-    const direct = bySlot.get(`${target.kind}:${target.nodeId}:${vaultKey}`);
+    const slotEnv = opts?.targetEnvName?.trim() || vaultKey;
+    const direct = bySlot.get(`${target.kind}:${target.nodeId}:${slotEnv}`);
     if (direct) {
       if (direct.vault_key === vaultKey) {
-        if (beforeMap && wasActiveInSnapshot(vaultKey, target, beforeMap)) {
+        if (beforeMap && wasActiveInSnapshot(vaultKey, slotEnv, target, beforeMap)) {
           results.push({
             vault_key: vaultKey,
             target_type: target.kind,
@@ -808,10 +877,10 @@ export async function reconcileUnknownBatchCells(
       continue;
     }
     if (target.kind === 'node' && target.daemonId) {
-      const inherited = bySlot.get(`daemon:${target.daemonId}:${vaultKey}`);
+      const inherited = bySlot.get(`daemon:${target.daemonId}:${slotEnv}`);
       if (inherited) {
         if (inherited.vault_key === vaultKey) {
-          if (beforeMap && wasActiveInSnapshot(vaultKey, target, beforeMap)) {
+          if (beforeMap && wasActiveInSnapshot(vaultKey, slotEnv, target, beforeMap)) {
             results.push({
               vault_key: vaultKey,
               target_type: 'node',
@@ -1098,6 +1167,14 @@ async function executeOldHubSequentialFallback(
     }
     if (!grantsRes.ok) {
       if (grantsRes.unsupported) {
+        if (opts.ttlSeconds != null && opts.ttlSeconds > 0) {
+          return {
+            ok: false,
+            usedFallback: true,
+            code: 'ttl_unsupported_on_legacy_hub',
+            error: `${HUB_TTL_UNSUPPORTED_MESSAGE}，已取消限时授权，请改为「永久」后再提交`,
+          };
+        }
         for (const t of targets) {
           results.push({ vault_key: vaultKey, target_type: t.kind, target_id: t.nodeId, ok: true, created: true, legacy: true });
         }
@@ -1170,6 +1247,14 @@ async function executeOldHubSequentialFallback(
     }
 
     if (singleRes.unsupported) {
+      if (opts.ttlSeconds != null && opts.ttlSeconds > 0) {
+        return {
+          ok: false,
+          usedFallback: true,
+          code: 'ttl_unsupported_on_legacy_hub',
+          error: `${HUB_TTL_UNSUPPORTED_MESSAGE}，已取消限时授权，请改为「永久」后再提交`,
+        };
+      }
       for (const t of toCreateTargets) {
         results.push({ vault_key: vaultKey, target_type: t.kind, target_id: t.nodeId, ok: true, created: true, legacy: true });
       }
@@ -1223,6 +1308,14 @@ async function executeOldHubSequentialFallback(
         }
         if (!freshGrantsRes.ok) {
           if (freshGrantsRes.unsupported) {
+            if (opts.ttlSeconds != null && opts.ttlSeconds > 0) {
+              return {
+                ok: false,
+                usedFallback: true,
+                code: 'ttl_unsupported_on_legacy_hub',
+                error: `${HUB_TTL_UNSUPPORTED_MESSAGE}，已取消限时授权，请改为「永久」后再提交`,
+              };
+            }
             results.push({ vault_key: vaultKey, target_type: t.kind, target_id: t.nodeId, ok: true, created: true, legacy: true });
           } else {
             results.push({
@@ -1270,6 +1363,14 @@ async function executeOldHubSequentialFallback(
             ...(legacySet.has(sig) ? { legacy: true } : {}),
           });
         } else if (oneRes.unsupported) {
+          if (opts.ttlSeconds != null && opts.ttlSeconds > 0) {
+            return {
+              ok: false,
+              usedFallback: true,
+              code: 'ttl_unsupported_on_legacy_hub',
+              error: `${HUB_TTL_UNSUPPORTED_MESSAGE}，已取消限时授权，请改为「永久」后再提交`,
+            };
+          }
           results.push({ vault_key: vaultKey, target_type: t.kind, target_id: t.nodeId, ok: true, created: true, legacy: true });
         } else if (oneRes.outcomeUnknown) {
           if (hooks?.shouldStop?.()) {
@@ -1354,6 +1455,8 @@ export async function executeBatchSecretGrantsWithFallback(
     vaultKeys?: readonly string[];
     targets?: readonly VaultDistributeTarget[];
     cellGroups?: readonly BatchCellGroup[];
+    /** 单把密钥且自定义目标变量名时，改走 POST /api/secrets/grants（带 target_env_name + ttl_seconds），绝不走无 TTL 的旧通道。 */
+    targetEnvName?: string | null;
     ttlSeconds?: number | null;
     deliveryMode?: SecretDeliveryMode | null;
     timeoutMs?: number;
@@ -1377,6 +1480,157 @@ export async function executeBatchSecretGrantsWithFallback(
       vaultKeys: [...new Set((input.vaultKeys ?? []).map(k => k.trim()).filter(Boolean))],
       targets: [...(input.targets ?? [])],
     }];
+
+  // 契约 R5-#1：单把密钥且用户修改了目标变量名时，必须走 createSecretGrantsApi（携带 vault_key + target_env_name + ttl_seconds），
+  // 严禁走不带 TTL 的 scoped-secrets 单条写通道；若 Hub 不支持授权接口且选了非「永久」，严格拒绝回退。
+  const cleanTargetEnv = input.targetEnvName?.trim() || null;
+  if (
+    cleanTargetEnv
+    && baseGroups.length === 1
+    && baseGroups[0].vaultKeys.length === 1
+    && baseGroups[0].targets.length > 0
+    && cleanTargetEnv !== baseGroups[0].vaultKeys[0]
+  ) {
+    const vaultKey = baseGroups[0].vaultKeys[0];
+    const targets = baseGroups[0].targets;
+    if (hooks?.shouldStop?.()) {
+      return { ok: false, usedFallback: false, stopped: true, code: 'stopped', error: '会话已切换，已停止授权' };
+    }
+    hooks?.onProgress?.({
+      stage: 'submitting',
+      completed: 0,
+      total: targets.length,
+      label: `正在授权 ${vaultKey} → ${cleanTargetEnv}…`,
+    });
+    const reqSubmittedAt = input.submittedAtMs ?? Date.now();
+    const singleRes = await createSecretGrantsApi(
+      cfg,
+      {
+        vault_key: vaultKey,
+        target_env_name: cleanTargetEnv,
+        targets: targets.map(t => ({ target_type: t.kind, target_id: t.nodeId })),
+        ...(input.ttlSeconds !== undefined ? { ttl_seconds: input.ttlSeconds } : {}),
+      },
+      input.timeoutMs,
+    );
+    if (hooks?.shouldStop?.()) {
+      return { ok: false, usedFallback: false, stopped: true, code: 'stopped', error: '会话已切换，已停止授权' };
+    }
+    if (singleRes.ok) {
+      const legacySet = new Set(singleRes.legacy_targets.map(lt => `${lt.target_type}:${lt.target_id}`));
+      const grantByTarget = new Map<string, SecretGrantRecord>();
+      for (const g of singleRes.grants) grantByTarget.set(`${g.target_type}:${g.target_id}`, g);
+      const results: BatchSecretGrantCellResult[] = targets.map(t => {
+        const sig = `${t.kind}:${t.nodeId}`;
+        const createdGrant = grantByTarget.get(sig);
+        return {
+          vault_key: vaultKey,
+          target_type: t.kind,
+          target_id: t.nodeId,
+          ok: true,
+          created: true,
+          ...(createdGrant ? { grant_id: createdGrant.grant_id } : {}),
+          ...(legacySet.has(sig) ? { legacy: true } : {}),
+        };
+      });
+      return {
+        ok: true,
+        usedFallback: false,
+        summary: summarizeBatchResults(results),
+        results,
+        notified_count: singleRes.notified_count,
+      };
+    }
+    if (singleRes.unsupported) {
+      if (input.ttlSeconds != null && input.ttlSeconds > 0) {
+        return {
+          ok: false,
+          usedFallback: true,
+          code: 'ttl_unsupported_on_legacy_hub',
+          error: `${HUB_TTL_UNSUPPORTED_MESSAGE}，已取消限时授权，请改为「永久」后再提交`,
+        };
+      }
+      const results: BatchSecretGrantCellResult[] = targets.map(t => ({
+        vault_key: vaultKey,
+        target_type: t.kind,
+        target_id: t.nodeId,
+        ok: true,
+        created: true,
+        legacy: true,
+      }));
+      return {
+        ok: true,
+        usedFallback: true,
+        summary: summarizeBatchResults(results),
+        results,
+        notified_count: 0,
+      };
+    }
+    if (singleRes.outcomeUnknown) {
+      hooks?.onProgress?.({
+        stage: 'reconciling',
+        completed: 0,
+        total: targets.length,
+        label: `连接中断，正在向服务端核对 ${vaultKey} → ${cleanTargetEnv} 是否已生效…`,
+      });
+      const rec = await reconcileUnknownBatchCells(
+        cfg,
+        targets.map(t => ({ vaultKey, target: t })),
+        {
+          preSubmitGrants: input.preSubmitGrants ?? null,
+          targetEnvName: cleanTargetEnv,
+          submittedAtMs: reqSubmittedAt,
+          settleWindowMs: input.settleWindowMs,
+          nowMs: input.nowMs,
+        },
+      );
+      if (hooks?.shouldStop?.()) {
+        return { ok: false, usedFallback: false, stopped: true, code: 'stopped', error: '会话已切换，已停止核对' };
+      }
+      const summary = summarizeBatchResults(rec.results);
+      if (!rec.hasUncertain && summary.failed === 0 && summary.not_attempted === 0) {
+        return {
+          ok: true,
+          usedFallback: false,
+          reconciled: true,
+          hasUncertain: false,
+          reconcileReadyAt: null,
+          summary,
+          results: rec.results,
+          notified_count: 0,
+        };
+      }
+      return {
+        ok: false,
+        usedFallback: false,
+        reconciled: true,
+        hasUncertain: rec.hasUncertain,
+        reconcileReadyAt: rec.reconcileReadyAt,
+        code: rec.hasUncertain ? 'outcome_uncertain' : 'reconciled_partial',
+        error: rec.hasUncertain
+          ? (rec.reconcileReadyAt
+            ? '服务端写入可能尚未结束（最长约 20 秒），请稍后点击「重新核对」确认剩余项'
+            : '暂时连不上服务端，还不确定刚才的授权是否已生效，请联网后点击「重新核对」')
+          : '刚才请求超时，已向服务端核对状态：没生效的可一键重试',
+        partial: { summary, results: rec.results, notified_count: 0 },
+      };
+    }
+    const errResults: BatchSecretGrantCellResult[] = targets.map(t => ({
+      vault_key: vaultKey,
+      target_type: t.kind,
+      target_id: t.nodeId,
+      ok: false,
+      error: singleRes.code || 'grant_write_failed',
+      message: singleRes.error,
+    }));
+    return {
+      ok: false,
+      usedFallback: false,
+      code: singleRes.code || 'grant_write_failed',
+      error: singleRes.error,
+      partial: { summary: summarizeBatchResults(errResults), results: errResults, notified_count: 0 },
+    };
+  }
 
   const chunks = chunkBatchCellGroups(baseGroups);
   const totalCells = chunks.reduce((acc, c) => acc + c.vaultKeys.length * c.targets.length, 0);

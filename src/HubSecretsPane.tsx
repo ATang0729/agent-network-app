@@ -62,10 +62,13 @@ import {
 } from './vault-distribution';
 import {
   ALL_GROUPS_FILTER,
+  HUB_TTL_UNSUPPORTED_MESSAGE,
+  LEGACY_TARGETS_NO_EXPIRY_HEADING,
   UNGROUPED_FILTER,
   batchCellOutcomeLabel,
   batchLimitErrorText,
   countOffFilterSelectedTargets,
+  evaluateBatchTtlAndLegacyTargets,
   expandGroupToKeys,
   extractRetryableBatchCells,
   extractSecretGroups,
@@ -80,16 +83,17 @@ import {
 } from './secret-group-batch';
 import {
   BatchGrantBusyError,
+  batchGrantScopeKeyOf,
   clearBatchGrantSession,
+  createLegacyPushRunner,
   getBatchGrantSession,
   reconcileBatchGrantSession,
   retryBatchGrantSession,
+  shouldStopBatchScopeOnConfigChange,
   startBatchGrantJob,
   stopBatchGrantScope,
   subscribeBatchGrantSession,
   type BatchGrantSessionState,
-  type LegacyPushCellOutcome,
-  type LegacyPushResult,
 } from './secret-batch-session';
 import { colors, onThemeChange, radius, spacing, type, weight } from './theme';
 
@@ -591,6 +595,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
   const [batchSelectedKeys, setBatchSelectedKeys] = useState<string[]>([]);
   const [batchSelectedTargetIds, setBatchSelectedTargetIds] = useState<string[]>([]);
   const [batchTtlSeconds, setBatchTtlSeconds] = useState<number | null>(null);
+  const [batchConfirmedLegacyIds, setBatchConfirmedLegacyIds] = useState<string[]>([]);
   const [filterHostId, setFilterHostId] = useState('');
   const [filterDeptId, setFilterDeptId] = useState('');
   const [targetQuery, setTargetQuery] = useState('');
@@ -611,6 +616,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
   const [hiddenUnsupportedCount, setHiddenUnsupportedCount] = useState(0);
   const [targetsError, setTargetsError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [singleConfirmedLegacyIds, setSingleConfirmedLegacyIds] = useState<string[]>([]);
   const [targetEnvName, setTargetEnvName] = useState('');
   const [ttlSeconds, setTtlSeconds] = useState<number | null>(null);
   const [distributing, setDistributing] = useState(false);
@@ -633,7 +639,9 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
   useEffect(() => () => { distCtrl.current?.abort(); }, []);
   const styles = useMemo(() => makeStyles(), [themeTick]);
 
-  // 订阅本账号+本网络的批量授权持久化会话（切页/返回后再进来立即可见进行中进度或已完成结果；换号/切网严格隔离并停发旧上下文后续分段）
+  // 订阅本账号+本网络的批量授权持久化会话（切页/返回后再进来立即可见进行中进度或已完成结果；
+  // 仅当账号键 accountKeyOf / serverUrl / networkId 变化时停发旧上下文，同账号刷新 token 绝不中断或删结果）。
+  const batchScopeKey = batchGrantScopeKeyOf(cfg);
   useEffect(() => {
     const prevCfg = prevScopeCfgRef.current;
     const nextCfgSnap = {
@@ -643,14 +651,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
       username: cfg.username,
       token: cfg.token,
     };
-    if (
-      prevCfg
-      && (prevCfg.serverUrl !== nextCfgSnap.serverUrl
-        || prevCfg.networkId !== nextCfgSnap.networkId
-        || prevCfg.profileId !== nextCfgSnap.profileId
-        || prevCfg.username !== nextCfgSnap.username
-        || prevCfg.token !== nextCfgSnap.token)
-    ) {
+    if (prevCfg && shouldStopBatchScopeOnConfigChange(prevCfg, nextCfgSnap)) {
       stopBatchGrantScope(prevCfg);
     }
     prevScopeCfgRef.current = nextCfgSnap;
@@ -664,6 +665,8 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     setLocalBatchError(null);
     setBatchSelectedKeys([]);
     setBatchSelectedTargetIds([]);
+    setBatchConfirmedLegacyIds([]);
+    setSingleConfirmedLegacyIds([]);
     setExpandedKey(null);
     if (cur) {
       setBatchMode(true);
@@ -683,7 +686,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
         setAllGrantsState('loading');
       }
     });
-  }, [cfg.serverUrl, cfg.networkId, cfg.profileId, cfg.username, cfg.token]);
+  }, [batchScopeKey]);
 
   useEffect(() => {
     let cancel = false;
@@ -793,6 +796,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     setBatchStep(1);
     setBatchSelectedKeys([]);
     setBatchSelectedTargetIds([]);
+    setBatchConfirmedLegacyIds([]);
     setLocalBatchError(null);
     setShowPreviewConflicts(false);
     setShowChildOverrides(false);
@@ -806,6 +810,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     }
     setExpandedKey(key);
     setSelectedIds([]);
+    setSingleConfirmedLegacyIds([]);
     setTargetEnvName(key);
     setTtlSeconds(null);
     setDistResults([]);
@@ -855,17 +860,39 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     if (batchSession && batchSession.phase !== 'running') clearBatchGrantSession(cfg);
     setLocalBatchError(null);
     setBatchSelectedTargetIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
+    setBatchConfirmedLegacyIds(prev => prev.filter(x => x !== id));
   }, [batchRunning, batchSession, cfg]);
+
+  const chosenSingleTargets = useMemo(
+    () => (targets ?? []).filter(t => selectedIds.includes(t.id)),
+    [selectedIds, targets],
+  );
+  const singleTtlEval = useMemo(
+    () => evaluateBatchTtlAndLegacyTargets({
+      selectedTargets: chosenSingleTargets,
+      ttlSeconds,
+      grantsUnsupported: !grantsSupported,
+      confirmedLegacyTargetIds: singleConfirmedLegacyIds,
+    }),
+    [chosenSingleTargets, grantsSupported, singleConfirmedLegacyIds, ttlSeconds],
+  );
 
   const runDistribute = useCallback(async (vaultKey: string) => {
     if (distributing || !targets || selectedIds.length === 0) return;
     const cleanTargetKey = targetEnvName.trim() || vaultKey;
     if (!validSecretKey(cleanTargetKey)) {
-      setDistError('目标环境变量名不合法（需为大写字母、数字和下划线，如 GITHUB_TOKEN）。');
+      setDistError('变量名格式不对（请用大写字母、数字和下划线，例如 GITHUB_TOKEN）。');
       return;
     }
-    const chosen = targets.filter(t => selectedIds.includes(t.id));
-    if (chosen.length === 0) return;
+    if (singleTtlEval.hubTtlBlocked) {
+      setDistError(singleTtlEval.hubTtlReason ?? HUB_TTL_UNSUPPORTED_MESSAGE);
+      return;
+    }
+    const chosen = singleTtlEval.effectiveTargets;
+    if (chosen.length === 0) {
+      setDistError('请先勾选确认不支持自动到期的节点，或改选「永久」。');
+      return;
+    }
 
     distCtrl.current?.abort();
     const ctrl = new AbortController();
@@ -892,8 +919,8 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
           if (modernCount > 0) {
             setDistNotice(
               legacyFallbackTargets.length > 0
-                ? `已为 ${modernCount} 个新版目标建立持久授权（离线上线自动补发）；正为 ${legacyFallbackTargets.length} 个旧版目标兼容推送…`
-                : `已建立 ${modernCount} 条持久授权（在线节点秒级同步，离线节点上线自动补发）。`,
+                ? `已授权给 ${modernCount} 个目标（离线节点上线后会自动同步）；正在为 ${legacyFallbackTargets.length} 个旧版目标同步…`
+                : `已授权给 ${modernCount} 个目标（在线节点立即生效，离线节点上线后会自动同步）。`,
             );
           }
           void loadGrantsForKey(vaultKey);
@@ -903,7 +930,14 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
           return;
         } else {
           setGrantsSupported(false);
+          if (ttlSeconds !== null && ttlSeconds > 0) {
+            setDistError(`${HUB_TTL_UNSUPPORTED_MESSAGE}，已取消限时授权，请改为「永久」后再提交。`);
+            return;
+          }
         }
+      } else if (ttlSeconds !== null && ttlSeconds > 0) {
+        setDistError(`${HUB_TTL_UNSUPPORTED_MESSAGE}，请改为「永久」后再提交。`);
+        return;
       }
 
       if (legacyFallbackTargets.length > 0) {
@@ -940,7 +974,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
         setDistributing(false);
       }
     }
-  }, [cfg, distributing, grantsSupported, loadGrantsForKey, selectedIds, targetEnvName, targets, ttlSeconds]);
+  }, [cfg, distributing, grantsSupported, loadGrantsForKey, selectedIds, singleTtlEval.effectiveTargets, singleTtlEval.hubTtlBlocked, singleTtlEval.hubTtlReason, targetEnvName, targets, ttlSeconds]);
 
   const handleRevoke = useCallback(async (grant: SecretGrantRecord) => {
     if (revokingId) return;
@@ -970,8 +1004,8 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
       if (res.ok) {
         setDistNotice(
           nextMode === 'memory_only'
-            ? `已切换为只放内存（v${res.version}）：已向 ${res.notified_count} 个关联目标推送擦除磁盘缓存通知。`
-            : `已切换为 0600 本地缓存（v${res.version}）：已向 ${res.notified_count} 个关联目标推送更新通知。`,
+            ? `已切换为只放内存（v${res.version}）：已通知 ${res.notified_count} 个关联目标擦除本地缓存。`
+            : `已切换为本地文件保存（v${res.version}）：已通知 ${res.notified_count} 个关联目标更新。`,
         );
         void loadGrantsForKey(vaultKey);
         setReloadKey(k => k + 1);
@@ -1027,13 +1061,22 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     () => (targets ?? []).filter(t => selectedTargetSet.has(t.id)),
     [selectedTargetSet, targets],
   );
+  const batchTtlEval = useMemo(
+    () => evaluateBatchTtlAndLegacyTargets({
+      selectedTargets: chosenBatchTargets,
+      ttlSeconds: batchTtlSeconds,
+      grantsUnsupported: allGrantsState === 'unsupported',
+      confirmedLegacyTargetIds: batchConfirmedLegacyIds,
+    }),
+    [allGrantsState, batchConfirmedLegacyIds, batchTtlSeconds, chosenBatchTargets],
+  );
   const batchLimitError = useMemo(
-    () => batchLimitErrorText(batchSelectedKeys.length, chosenBatchTargets.length),
-    [batchSelectedKeys.length, chosenBatchTargets.length],
+    () => batchLimitErrorText(batchSelectedKeys.length, batchTtlEval.effectiveTargets.length),
+    [batchSelectedKeys.length, batchTtlEval.effectiveTargets.length],
   );
   const batchPreview = useMemo(
-    () => previewBatchSecretGrants(batchSelectedKeys, chosenBatchTargets, targets ?? [], allGrants ?? []),
-    [allGrants, batchSelectedKeys, chosenBatchTargets, targets],
+    () => previewBatchSecretGrants(batchSelectedKeys, batchTtlEval.effectiveTargets, targets ?? [], allGrants ?? []),
+    [allGrants, batchSelectedKeys, batchTtlEval.effectiveTargets, targets],
   );
   const targetLabelBySig = useMemo(() => {
     const map: Record<string, string> = { ...(batchSession?.targetLabels ?? {}) };
@@ -1066,61 +1109,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     ),
     [styles, targetLabelBySig],
   );
-  const runLegacyPushForCells = useCallback(async (
-    legacyCells: readonly BatchSecretGrantCellResult[],
-    targetsBySig: ReadonlyMap<string, VaultDistributeTarget>,
-    onLegacyProgress: (completed: number, total: number, label: string) => void,
-    shouldStop?: () => boolean,
-  ): Promise<LegacyPushResult> => {
-    const byKey = new Map<string, VaultDistributeTarget[]>();
-    const cellOutcomes: Record<string, LegacyPushCellOutcome> = {};
-    for (const c of legacyCells) {
-      const targetObj = targetsBySig.get(`${c.target_type}:${c.target_id}`);
-      if (!targetObj) {
-        cellOutcomes[`${c.vault_key}|${c.target_type}:${c.target_id}`] = {
-          ok: false,
-          error: '未找到目标节点信息，请刷新后重试',
-        };
-        continue;
-      }
-      const list = byKey.get(c.vault_key) ?? [];
-      list.push(targetObj);
-      byKey.set(c.vault_key, list);
-    }
-    let doneCount = 0;
-    let okCount = 0;
-    let failCount = 0;
-    const legacyCtrl = new AbortController();
-    for (const [vk, legacyList] of byKey) {
-      if (shouldStop?.()) break;
-      for (const targetObj of legacyList) {
-        if (shouldStop?.()) break;
-        onLegacyProgress(doneCount, legacyCells.length, `正在为旧版目标推送 ${vk}（${doneCount}/${legacyCells.length}）…`);
-        const pushed = await distributeVaultKeyBatch(
-          cfg,
-          [targetObj],
-          { vaultKey: vk, targetKey: vk },
-          legacyCtrl.signal,
-          { runScopedSecrets: scopedSecrets },
-        );
-        for (const item of pushed) {
-          doneCount++;
-          const cellSig = `${vk}|${item.targetId}`;
-          if (item.ok) {
-            okCount++;
-            cellOutcomes[cellSig] = { ok: true };
-          } else {
-            failCount++;
-            cellOutcomes[cellSig] = { ok: false, error: item.message || '旧版节点推送未确认，请重试' };
-          }
-        }
-      }
-    }
-    const summaryText = failCount > 0
-      ? `旧版目标兼容推送：${okCount} 项成功，${failCount} 项失败（已移入失败列表可一键重试）。`
-      : `旧版目标兼容推送完成（${okCount} 项已下发）。`;
-    return { summaryText, cellOutcomes };
-  }, [cfg]);
+  const runLegacyPushForCells = useMemo(() => createLegacyPushRunner(cfg), [cfg]);
 
   const runBatchGrant = useCallback(() => {
     if (batchRunning) return;
@@ -1128,10 +1117,18 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
       setLocalBatchError('读不到现有授权，请先点击重新读取后再授权');
       return;
     }
+    if (batchTtlEval.hubTtlBlocked) {
+      setLocalBatchError(batchTtlEval.hubTtlReason ?? HUB_TTL_UNSUPPORTED_MESSAGE);
+      return;
+    }
     const keysToRun = batchSelectedKeys;
-    const idSet = new Set(batchSelectedTargetIds);
-    const chosenTargets = (targets ?? []).filter(t => idSet.has(t.id));
-    if (keysToRun.length === 0 || chosenTargets.length === 0) return;
+    const chosenTargets = batchTtlEval.effectiveTargets;
+    if (keysToRun.length === 0 || chosenTargets.length === 0) {
+      if (batchTtlEval.legacyTargetsWithoutExpiry.length > 0 && chosenTargets.length === 0) {
+        setLocalBatchError('请先勾选确认不支持自动到期的节点，或改选「永久」');
+      }
+      return;
+    }
 
     const limitErr = batchLimitErrorText(keysToRun.length, chosenTargets.length);
     if (limitErr) {
@@ -1162,7 +1159,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     } catch (e: any) {
       setLocalBatchError(e instanceof BatchGrantBusyError ? e.message : friendlyNetworkErrorText(e, '批量授权未能启动，请重试'));
     }
-  }, [allGrants, allGrantsState, batchPreview.conflicts, batchPreview.toCreate, batchPreview.unchanged, batchRunning, batchSelectedKeys, batchSelectedTargetIds, batchTtlSeconds, cfg, isWide, loadTargetsAndContext, runLegacyPushForCells, targets]);
+  }, [allGrants, allGrantsState, batchPreview.conflicts, batchPreview.toCreate, batchPreview.unchanged, batchRunning, batchSelectedKeys, batchTtlEval.effectiveTargets, batchTtlEval.hubTtlBlocked, batchTtlEval.hubTtlReason, batchTtlEval.legacyTargetsWithoutExpiry.length, batchTtlSeconds, cfg, isWide, loadTargetsAndContext, runLegacyPushForCells]);
 
   const handleRetryBatch = useCallback(() => {
     if (batchRunning || batchSession?.hasUncertain) return;
@@ -1235,8 +1232,8 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
                     <Text style={styles.keyName}>节点存储策略：{row.delivery_mode === 'memory_only' ? '只放内存（绝不落盘）' : deliveryModeLabel(row.delivery_mode)}</Text>
                     <Text style={styles.meta}>
                       {row.delivery_mode === 'memory_only'
-                        ? '高敏模式：节点仅放内存、绝不写盘，重启时自动向 ANet Hub 加密重拉（切回本地缓存需网络所有者权限）。'
-                        : '标准模式：写入节点 0600 隔离缓存，断网重启仍可用；可一键升级为只放内存。'}
+                        ? '高敏模式：节点仅放内存、绝不写盘，重启时自动向 ANet Hub 加密重拉（切回本地文件需网络所有者权限）。'
+                        : '标准模式：会保存在节点本地受保护文件里，断网重启仍可用；可一键切为只放内存。'}
                     </Text>
                   </View>
                   <Pressable
@@ -1267,7 +1264,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
                 {grants === null ? (
                   <ActivityIndicator size="small" />
                 ) : grants.length === 0 ? (
-                  <Text style={styles.meta}>暂未持久化授权给任何节点或机器。</Text>
+                  <Text style={styles.meta}>暂未授权给任何节点或机器。</Text>
                 ) : (
                   grants.map(g => {
                     const childSummary = g.target_type === 'daemon' && Array.isArray(g.child_states) && g.child_states.length > 0
@@ -1321,7 +1318,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
               勾选目标节点或整台机器，ANet Hub 将直接单向授权下发（全程不传明文，旧版节点自动兼容）。
             </Text>
             <View style={{ gap: 4 }}>
-              <Text style={styles.meta}>目标环境变量名（默认同名，可按需修改）：</Text>
+              <Text style={styles.meta}>在节点中使用的变量名（默认同名，可按需修改）：</Text>
               <TextInput
                 testID={`hub-secret-alias-${row.key}`}
                 value={targetEnvName}
@@ -1335,29 +1332,66 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
               />
             </View>
 
-            {grantsSupported ? (
-              <View style={{ gap: 4 }}>
-                <Text style={styles.meta}>授权有效期（到期后自动收回并清理）：</Text>
-                <View style={styles.ttlRow}>
-                  {GRANT_TTL_PRESETS.map(p => {
-                    const active = ttlSeconds === p.seconds;
+            <View style={{ gap: 4 }}>
+              <Text style={styles.meta}>授权有效期（到期后自动收回并清理）：</Text>
+              <View style={styles.ttlRow}>
+                {GRANT_TTL_PRESETS.map(p => {
+                  const active = ttlSeconds === p.seconds;
+                  const chipDisabled = distributing || (!grantsSupported && p.seconds !== null);
+                  return (
+                    <Pressable
+                      key={p.label}
+                      testID={`hub-secret-ttl-${p.seconds ?? 'forever'}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ disabled: chipDisabled, selected: active }}
+                      disabled={chipDisabled}
+                      onPress={() => {
+                        setTtlSeconds(p.seconds);
+                        setSingleConfirmedLegacyIds([]);
+                      }}
+                      style={[styles.ttlChip, active ? styles.ttlChipActive : null, chipDisabled ? { opacity: 0.45 } : null]}
+                    >
+                      <Text style={{ fontSize: type.small, lineHeight: 18, includeFontPadding: false, color: active ? colors.onAccent : colors.text }}>
+                        {p.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {!grantsSupported ? (
+                <Text testID={`hub-secret-ttl-unsupported-${row.key}`} style={{ color: colors.blocked, fontSize: 12 }}>
+                  {HUB_TTL_UNSUPPORTED_MESSAGE}
+                </Text>
+              ) : null}
+              {singleTtlEval.legacyTargetsWithoutExpiry.length > 0 ? (
+                <View testID={`hub-secret-legacy-no-expiry-${row.key}`} style={styles.driftBox}>
+                  <Text style={{ color: colors.blocked, fontSize: type.small, fontWeight: weight.strong }}>
+                    {LEGACY_TARGETS_NO_EXPIRY_HEADING}
+                  </Text>
+                  <Text style={styles.meta}>
+                    以下目标不支持按所选有效期自动收回，授权后会一直有效，请决定是否仍要授权（默认不勾）：
+                  </Text>
+                  {singleTtlEval.legacyTargetsWithoutExpiry.map(lt => {
+                    const checked = singleConfirmedLegacyIds.includes(lt.id);
                     return (
                       <Pressable
-                        key={p.label}
-                        testID={`hub-secret-ttl-${p.seconds ?? 'forever'}`}
+                        key={lt.id}
+                        testID={`hub-secret-legacy-confirm-${lt.id}`}
+                        accessibilityRole="checkbox"
+                        accessibilityState={{ checked }}
                         disabled={distributing}
-                        onPress={() => setTtlSeconds(p.seconds)}
-                        style={[styles.ttlChip, active ? styles.ttlChipActive : null]}
+                        onPress={() => setSingleConfirmedLegacyIds(prev => prev.includes(lt.id) ? prev.filter(x => x !== lt.id) : [...prev, lt.id])}
+                        style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 2 }}
                       >
-                        <Text style={{ fontSize: type.small, lineHeight: 18, includeFontPadding: false, color: active ? colors.onAccent : colors.text }}>
-                          {p.label}
+                        <Text style={{ color: colors.text, fontSize: type.small }}>
+                          {checked ? '☑' : '☐'} {lt.alias}{lt.kind === 'daemon' ? '（整台机器）' : ''}（将永久生效）
                         </Text>
                       </Pressable>
                     );
                   })}
                 </View>
-              </View>
-            ) : null}
+              ) : null}
+            </View>
 
             {targetsError ? (
               <View style={{ gap: 4 }}>
@@ -1438,15 +1472,21 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
             <Pressable
               testID={`hub-secret-confirm-${row.key}`}
               accessibilityRole="button"
-              disabled={distributing || selectedIds.length === 0}
+              disabled={distributing || singleTtlEval.hubTtlBlocked || singleTtlEval.effectiveTargets.length === 0}
               onPress={() => void runDistribute(row.key)}
-              style={[styles.primaryBtn, { opacity: distributing || selectedIds.length === 0 ? 0.5 : 1 }]}
+              style={[styles.primaryBtn, { opacity: distributing || singleTtlEval.hubTtlBlocked || singleTtlEval.effectiveTargets.length === 0 ? 0.5 : 1 }]}
             >
               {distributing ? (
                 <ActivityIndicator size="small" color={colors.onAccent} />
               ) : (
                 <Text style={styles.primaryBtnText}>
-                  {selectedIds.length > 0 ? `一键授权到已选目标（${selectedIds.length}）` : '请先勾选目标节点或机器'}
+                  {singleTtlEval.hubTtlBlocked
+                    ? '此 Hub 不支持有效期'
+                    : singleTtlEval.effectiveTargets.length > 0
+                      ? `一键授权到已选目标（${singleTtlEval.effectiveTargets.length}）`
+                      : selectedIds.length > 0
+                        ? '请先确认不支持自动到期的节点'
+                        : '请先勾选目标节点或机器'}
                 </Text>
               )}
             </Pressable>
@@ -1672,7 +1712,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
             testID="hub-batch-clear-targets"
             accessibilityRole="button"
             disabled={batchRunning || batchSelectedTargetIds.length === 0}
-            onPress={() => setBatchSelectedTargetIds([])}
+            onPress={() => { setBatchSelectedTargetIds([]); setBatchConfirmedLegacyIds([]); }}
           >
             <Text style={[styles.muted, batchSelectedTargetIds.length === 0 ? { opacity: 0.4 } : null]}>清空</Text>
           </Pressable>
@@ -1853,12 +1893,19 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
               <View style={styles.ttlRow}>
                 {GRANT_TTL_PRESETS.map(p => {
                   const active = batchTtlSeconds === p.seconds;
+                  const chipDisabled = allGrantsState === 'unsupported' && p.seconds !== null;
                   return (
                     <Pressable
                       key={p.label}
                       testID={`hub-batch-ttl-${p.seconds ?? 'forever'}`}
-                      onPress={() => setBatchTtlSeconds(p.seconds)}
-                      style={[styles.ttlChip, active ? styles.ttlChipActive : null]}
+                      accessibilityRole="button"
+                      accessibilityState={{ disabled: chipDisabled, selected: active }}
+                      disabled={chipDisabled}
+                      onPress={() => {
+                        setBatchTtlSeconds(p.seconds);
+                        setBatchConfirmedLegacyIds([]);
+                      }}
+                      style={[styles.ttlChip, active ? styles.ttlChipActive : null, chipDisabled ? { opacity: 0.45 } : null]}
                     >
                       <Text style={{ fontSize: type.small, lineHeight: 18, includeFontPadding: false, color: active ? colors.onAccent : colors.text, fontWeight: active ? weight.strong : weight.regular }}>
                         {p.label}
@@ -1867,13 +1914,51 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
                   );
                 })}
               </View>
+              {allGrantsState === 'unsupported' ? (
+                <Text testID="hub-batch-ttl-unsupported" style={{ color: colors.blocked, fontSize: 12 }}>
+                  {HUB_TTL_UNSUPPORTED_MESSAGE}
+                </Text>
+              ) : null}
+              {batchTtlEval.legacyTargetsWithoutExpiry.length > 0 ? (
+                <View testID="hub-batch-legacy-no-expiry" style={styles.driftBox}>
+                  <Text style={{ color: colors.blocked, fontSize: type.small, fontWeight: weight.strong }}>
+                    {LEGACY_TARGETS_NO_EXPIRY_HEADING}
+                  </Text>
+                  <Text style={styles.meta}>
+                    以下目标不支持按所选有效期自动收回，授权后会一直有效，请决定是否仍要授权（默认不勾）：
+                  </Text>
+                  {batchTtlEval.legacyTargetsWithoutExpiry.map(lt => {
+                    const checked = batchConfirmedLegacyIds.includes(lt.id);
+                    return (
+                      <Pressable
+                        key={lt.id}
+                        testID={`hub-batch-legacy-confirm-${lt.id}`}
+                        accessibilityRole="checkbox"
+                        accessibilityState={{ checked }}
+                        onPress={() => setBatchConfirmedLegacyIds(prev => prev.includes(lt.id) ? prev.filter(x => x !== lt.id) : [...prev, lt.id])}
+                        style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 2 }}
+                      >
+                        <Text style={{ color: colors.text, fontSize: type.small }}>
+                          {checked ? '☑' : '☐'} {lt.alias}{lt.kind === 'daemon' ? '（整台机器）' : ''}（将永久生效）
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : null}
             </View>
 
-            {allGrantsState === 'error' || allGrantsState === 'loading' ? null : batchPreview.total > 0 ? (
+            {allGrantsState === 'error' || allGrantsState === 'loading' ? null : batchTtlEval.hubTtlBlocked ? (
+              <View testID="hub-batch-ttl-blocked" style={styles.driftBox}>
+                <Text style={{ color: colors.failed, fontSize: type.small, fontWeight: weight.strong }}>
+                  {batchTtlEval.hubTtlReason}
+                </Text>
+              </View>
+            ) : batchPreview.total > 0 ? (
               <View style={styles.summaryBox}>
                 <Text testID="hub-batch-preview-summary" style={{ color: colors.text, fontSize: type.body, fontWeight: weight.strong, lineHeight: 22 }}>
                   {allGrantsState === 'unsupported'
-                    ? `即将以旧版兼容模式向 ${chosenBatchTargets.length} 个目标下发 ${batchSelectedKeys.length} 把密钥（共 ${batchPreview.total} 项）`
+                    ? `即将以旧版兼容模式向 ${batchTtlEval.effectiveTargets.length} 个目标下发 ${batchSelectedKeys.length} 把密钥（共 ${batchPreview.total} 项）`
                     : formatBatchConfirmSummary(batchPreview)}
                 </Text>
 
@@ -2172,32 +2257,41 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
 
     // 宽屏或手机第 3 步：底部固定确认提交条
     const grantsBlocked = allGrantsState === 'error' || allGrantsState === 'loading';
+    const legacyUnconfirmedOnly = chosenBatchTargets.length > 0 && batchTtlEval.effectiveTargets.length === 0 && !batchTtlEval.hubTtlBlocked;
     const nothingToCreate = allGrantsState === 'ready' && batchPreview.total > 0 && batchPreview.toCreate === 0;
-    const submitDisabled = batchRunning || grantsBlocked || batchPreview.total === 0 || nothingToCreate || Boolean(batchLimitError);
+    const submitDisabled = batchRunning || grantsBlocked || batchTtlEval.hubTtlBlocked || legacyUnconfirmedOnly || batchPreview.total === 0 || nothingToCreate || Boolean(batchLimitError);
     const leftText = batchRunning
       ? (batchSession?.progress?.stage === 'reconciling' ? '正在核对结果…' : '授权进行中…')
       : allGrantsState === 'error'
         ? '读不到现有授权，请重试'
         : allGrantsState === 'loading'
           ? '正在读取现有授权…'
-          : batchPreview.total === 0
-            ? `已选 ${batchSelectedKeys.length} 把 × ${chosenBatchTargets.length} 个`
-            : nothingToCreate
-              ? formatBatchDisabledSubmitLabel(batchPreview)
-              : allGrantsState === 'unsupported'
-                ? `已选 ${batchSelectedKeys.length} 把 × ${chosenBatchTargets.length} 个（兼容模式）`
-                : `已选 ${batchSelectedKeys.length} 把 × ${chosenBatchTargets.length} 个，新增 ${batchPreview.toCreate} 项`;
+          : batchTtlEval.hubTtlBlocked
+            ? HUB_TTL_UNSUPPORTED_MESSAGE
+            : legacyUnconfirmedOnly
+              ? '所选目标均不支持自动到期，请先勾选确认或改选「永久」'
+              : batchPreview.total === 0
+                ? `已选 ${batchSelectedKeys.length} 把 × ${batchTtlEval.effectiveTargets.length} 个`
+                : nothingToCreate
+                  ? formatBatchDisabledSubmitLabel(batchPreview)
+                  : allGrantsState === 'unsupported'
+                    ? `已选 ${batchSelectedKeys.length} 把 × ${batchTtlEval.effectiveTargets.length} 个（兼容模式）`
+                    : `已选 ${batchSelectedKeys.length} 把 × ${batchTtlEval.effectiveTargets.length} 个，新增 ${batchPreview.toCreate} 项`;
     const btnText = batchRunning
       ? '授权中…'
       : allGrantsState === 'error'
         ? '读不到现有授权'
         : allGrantsState === 'loading'
           ? '读取中…'
-          : allGrantsState === 'unsupported' && batchPreview.total > 0
-            ? `确认授权（${batchPreview.total} 项）`
-            : batchPreview.toCreate > 0
-              ? `确认授权（新增 ${batchPreview.toCreate} 项）`
-              : formatBatchDisabledSubmitLabel(batchPreview);
+          : batchTtlEval.hubTtlBlocked
+            ? '此 Hub 不支持有效期'
+            : legacyUnconfirmedOnly
+              ? '请先确认是否继续永久授权'
+              : allGrantsState === 'unsupported' && batchPreview.total > 0
+                ? `确认授权（${batchPreview.total} 项）`
+                : batchPreview.toCreate > 0
+                  ? `确认授权（新增 ${batchPreview.toCreate} 项）`
+                  : formatBatchDisabledSubmitLabel(batchPreview);
 
     return (
       <View testID="hub-batch-bottom-bar" style={styles.bottomBar}>

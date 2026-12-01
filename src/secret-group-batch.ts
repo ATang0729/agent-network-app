@@ -11,6 +11,7 @@ import {
   createSecretGrantsApi,
   createSecretGrantsBatchApi,
   fetchSecretGrants,
+  revokeSecretGrantApi,
   type BatchSecretGrantCellResult,
   type BatchSecretGrantSummary,
   type HubConfig,
@@ -19,7 +20,7 @@ import {
   type SecretGrantRecord,
 } from './api';
 import { descriptionLooksLikeSecret } from './hub-token-management';
-import type { VaultDistributeTarget } from './vault-distribution';
+import type { VaultDistributeItemResult, VaultDistributeTarget } from './vault-distribution';
 
 export const MAX_SECRET_GROUP_CODEPOINTS = 40;
 export const MAX_BATCH_KEYS = 50;
@@ -33,6 +34,7 @@ export const RECONCILE_SETTLE_WINDOW_MS = 25_000;
 export const HUB_TTL_UNSUPPORTED_MESSAGE = '这个 Hub 不支持有效期，授权会一直有效';
 export const LEGACY_TARGETS_NO_EXPIRY_HEADING = '这些节点不支持自动到期';
 export const LEGACY_NO_EXPIRY_MESSAGE = '这个节点不支持自动到期，授权没有下发';
+export const LEGACY_NO_EXPIRY_EXISTING_UNTOUCHED_MESSAGE = '这个节点不支持自动到期，原来的授权没有动';
 export const LEGACY_NO_EXPIRY_CLEANUP_FAILED_MESSAGE = '这个节点不支持自动到期。授权记录没撤掉，请在授权列表里取消后再试';
 
 export function formatCustomEnvConflictMessage(conflictVaultKey: string): string {
@@ -1654,19 +1656,22 @@ export async function executeBatchSecretGrantsWithFallback(
       return { ok: false, usedFallback: false, stopped: true, code: 'stopped', error: '会话已切换，已停止授权' };
     }
     if (singleRes.ok) {
+      const freshGrantIds = new Set(freshGrantsRes.grants.map(g => g.grant_id).filter(Boolean));
       const legacySet = new Set(singleRes.legacy_targets.map(lt => `${lt.target_type}:${lt.target_id}`));
       const grantByTarget = new Map<string, SecretGrantRecord>();
       for (const g of singleRes.grants) grantByTarget.set(`${g.target_type}:${g.target_id}`, g);
       const createdResults: BatchSecretGrantCellResult[] = toCreateTargets.map(t => {
         const sig = `${t.kind}:${t.nodeId}`;
         const createdGrant = grantByTarget.get(sig);
+        // 若返回的 grant_id 已在提交前实时快照 freshGrantsRes 中出现过，说明并非本轮新建（避免误判 created 或误撤）
+        const existedInFreshSnapshot = Boolean(createdGrant?.grant_id && freshGrantIds.has(createdGrant.grant_id));
         return {
           vault_key: vaultKey,
           target_type: t.kind,
           target_id: t.nodeId,
           ok: true,
-          created: true,
-          unchanged: false,
+          created: !existedInFreshSnapshot,
+          unchanged: existedInFreshSnapshot,
           ...(createdGrant ? { grant_id: createdGrant.grant_id } : {}),
           ...(legacySet.has(sig) ? { legacy: true } : {}),
         };
@@ -2044,5 +2049,222 @@ export async function executeBatchSecretGrantsWithFallback(
     summary: summarizeBatchResults(aggregatedResults),
     results: aggregatedResults,
     notified_count: aggregatedNotified,
+  };
+}
+
+export interface SingleKeyDrawerDistributeInput {
+  vaultKey: string;
+  targetEnvName: string;
+  targets: readonly VaultDistributeTarget[];
+  ttlSeconds: number | null;
+  grantsSupported: boolean;
+  confirmedLegacyTargetIds: readonly string[];
+  signal: AbortSignal;
+  nowMs?: number;
+  onModernNotice?: (notice: string) => void;
+  onGrantsUnsupported?: () => void;
+  onRefreshGrants?: () => void;
+  onLegacyItemResult?: (item: VaultDistributeItemResult) => void;
+  runLegacyPush?: (
+    targets: readonly VaultDistributeTarget[],
+    opts: { vaultKey: string; targetKey: string },
+    signal: AbortSignal,
+    onItem: (item: VaultDistributeItemResult) => void,
+  ) => Promise<VaultDistributeItemResult[]>;
+}
+
+export type SingleKeyDrawerDistributeResult =
+  | { ok: true; results: VaultDistributeItemResult[]; modernCount: number; aborted?: boolean }
+  | { ok: false; error: string; results: VaultDistributeItemResult[]; aborted?: boolean };
+
+/**
+ * HubSecretsPane 单把抽屉分发执行器：
+ *  1) 提交前强制 fetchSecretGrants(cfg) 实时重读快照（绝不依赖页面缓存）；
+ *  2) 选了限时、槽位上已有有效授权、且目标不是 grantsCapable === true 且未确认的，提交前即排除（0 POST、0 DELETE，原授权不动）；
+ *  3) 若 POST 返回未确认旧版目标且带限时有效期，仅撤销「严格不在提交前快照里的 grant_id」；
+ *     快照读失败或 grant_id 出现在提交前快照中时一条都不撤，按 legacy_no_expiry_cleanup_failed 提示。
+ */
+export async function executeSingleKeyDrawerDistribute(
+  cfg: HubConfig,
+  input: SingleKeyDrawerDistributeInput,
+): Promise<SingleKeyDrawerDistributeResult> {
+  const hasFiniteTtl = input.ttlSeconds !== null && input.ttlSeconds > 0;
+  const confirmedSet = new Set(input.confirmedLegacyTargetIds);
+  const preExcludedResults: VaultDistributeItemResult[] = [];
+  let legacyFallbackTargets: VaultDistributeTarget[] = [...input.targets];
+  const createdGrantByTargetId = new Map<string, SecretGrantRecord>();
+  let preSnapshotGrantIds: Set<string> | null = null;
+  let modernCount = 0;
+
+  if (input.grantsSupported) {
+    const preSnapRes = await fetchSecretGrants(cfg);
+    if (input.signal.aborted) return { ok: true, results: [], modernCount: 0, aborted: true };
+
+    let targetsToPost: VaultDistributeTarget[] = [...input.targets];
+    let skipGrantsPostForLegacyHub = false;
+
+    if (!preSnapRes.ok) {
+      if (preSnapRes.unsupported) {
+        input.onGrantsUnsupported?.();
+        if (hasFiniteTtl) {
+          return {
+            ok: false,
+            error: `${HUB_TTL_UNSUPPORTED_MESSAGE}，已取消限时授权，请改为「永久」后再提交。`,
+            results: [],
+          };
+        }
+        skipGrantsPostForLegacyHub = true;
+      } else {
+        // 快照读失败：记为 null，后续若拦下旧版目标绝不盲目撤销，按 cleanup_failed 提示
+        preSnapshotGrantIds = null;
+      }
+    } else {
+      const now = input.nowMs ?? Date.now();
+      preSnapshotGrantIds = new Set<string>();
+      const preActiveSlotByTargetId = new Map<string, SecretGrantRecord>();
+      for (const g of preSnapRes.grants) {
+        if (g.grant_id) preSnapshotGrantIds.add(g.grant_id);
+        if (isGrantActiveAt(g, now) && g.target_env_name === input.targetEnvName) {
+          preActiveSlotByTargetId.set(`${g.target_type}:${g.target_id}`, g);
+        }
+      }
+      targetsToPost = [];
+      for (const t of input.targets) {
+        const hasExistingSlotGrant = preActiveSlotByTargetId.has(t.id);
+        if (hasFiniteTtl && hasExistingSlotGrant && t.grantsCapable !== true && !confirmedSet.has(t.id)) {
+          preExcludedResults.push({
+            targetId: t.id,
+            alias: t.alias,
+            kind: t.kind,
+            ok: false,
+            errorKind: 'legacy_no_expiry',
+            message: LEGACY_NO_EXPIRY_EXISTING_UNTOUCHED_MESSAGE,
+          });
+        } else {
+          targetsToPost.push(t);
+        }
+      }
+    }
+
+    if (!skipGrantsPostForLegacyHub) {
+      if (targetsToPost.length === 0) {
+        return { ok: true, results: preExcludedResults, modernCount: 0 };
+      }
+
+      const created = await createSecretGrantsApi(cfg, {
+        vault_key: input.vaultKey,
+        target_env_name: input.targetEnvName,
+        targets: targetsToPost.map(t => ({ target_type: t.kind, target_id: t.nodeId })),
+        ...(input.ttlSeconds ? { ttl_seconds: input.ttlSeconds } : {}),
+      });
+      if (input.signal.aborted) return { ok: true, results: preExcludedResults, modernCount: 0, aborted: true };
+
+      if (created.ok) {
+        for (const g of created.grants) {
+          createdGrantByTargetId.set(`${g.target_type}:${g.target_id}`, g);
+        }
+        const legacyIdSet = new Set(created.legacy_targets.map(lt => `${lt.target_type}:${lt.target_id}`));
+        legacyFallbackTargets = targetsToPost.filter(t => legacyIdSet.has(t.id));
+        const allowedLegacyCount = hasFiniteTtl
+          ? legacyFallbackTargets.filter(t => confirmedSet.has(t.id)).length
+          : legacyFallbackTargets.length;
+        const blockedLegacyCount = (legacyFallbackTargets.length - allowedLegacyCount) + preExcludedResults.length;
+        modernCount = targetsToPost.length - legacyFallbackTargets.length;
+        if (modernCount > 0) {
+          input.onModernNotice?.(
+            allowedLegacyCount > 0
+              ? `已授权给 ${modernCount} 个目标（离线节点上线后会自动同步）；正在为 ${allowedLegacyCount} 个旧版目标同步…`
+              : blockedLegacyCount > 0
+                ? `已授权给 ${modernCount} 个目标；另有 ${blockedLegacyCount} 个节点不支持自动到期，授权没有下发。`
+                : `已授权给 ${modernCount} 个目标（在线节点立即生效，离线节点上线后会自动同步）。`,
+          );
+        }
+        input.onRefreshGrants?.();
+      } else if (!created.unsupported) {
+        return {
+          ok: false,
+          error: created.error === 'vault_key_missing' ? 'ANet Hub 密钥库中不存在该密钥。' : `授权失败：${created.error}`,
+          results: preExcludedResults,
+        };
+      } else {
+        input.onGrantsUnsupported?.();
+        if (hasFiniteTtl) {
+          return {
+            ok: false,
+            error: `${HUB_TTL_UNSUPPORTED_MESSAGE}，已取消限时授权，请改为「永久」后再提交。`,
+            results: preExcludedResults,
+          };
+        }
+        legacyFallbackTargets = targetsToPost;
+      }
+    }
+  } else if (hasFiniteTtl) {
+    return {
+      ok: false,
+      error: `${HUB_TTL_UNSUPPORTED_MESSAGE}，请改为「永久」后再提交。`,
+      results: [],
+    };
+  }
+
+  const blockedResults: VaultDistributeItemResult[] = [];
+  let pushedResults: VaultDistributeItemResult[] = [];
+  if (legacyFallbackTargets.length > 0) {
+    const blockedLegacyTargets = hasFiniteTtl
+      ? legacyFallbackTargets.filter(t => !confirmedSet.has(t.id))
+      : [];
+    const allowedLegacyTargets = hasFiniteTtl
+      ? legacyFallbackTargets.filter(t => confirmedSet.has(t.id))
+      : legacyFallbackTargets;
+    let anyRevoked = false;
+    for (const t of blockedLegacyTargets) {
+      if (input.signal.aborted) {
+        return { ok: true, results: [...preExcludedResults, ...blockedResults], modernCount, aborted: true };
+      }
+      const createdGrant = createdGrantByTargetId.get(t.id);
+      let cleanupFailed = false;
+      if (createdGrant?.grant_id) {
+        const canSafelyRevoke = preSnapshotGrantIds !== null && !preSnapshotGrantIds.has(createdGrant.grant_id);
+        if (!canSafelyRevoke) {
+          // 读不到快照或 grant_id 在提交前快照中已存在：绝不撤销，按 cleanup_failed 提示
+          cleanupFailed = true;
+        } else {
+          const revRes = await revokeSecretGrantApi(cfg, createdGrant.grant_id);
+          if (input.signal.aborted) {
+            return { ok: true, results: [...preExcludedResults, ...blockedResults], modernCount, aborted: true };
+          }
+          if (!revRes.ok) cleanupFailed = true;
+          else anyRevoked = true;
+        }
+      } else if (preSnapshotGrantIds === null) {
+        cleanupFailed = true;
+      }
+      blockedResults.push({
+        targetId: t.id,
+        alias: t.alias,
+        kind: t.kind,
+        ok: false,
+        errorKind: cleanupFailed ? 'legacy_no_expiry_cleanup_failed' : 'legacy_no_expiry',
+        message: cleanupFailed ? LEGACY_NO_EXPIRY_CLEANUP_FAILED_MESSAGE : LEGACY_NO_EXPIRY_MESSAGE,
+      });
+    }
+    if (anyRevoked && !input.signal.aborted) {
+      input.onRefreshGrants?.();
+    }
+    if (allowedLegacyTargets.length > 0 && input.runLegacyPush) {
+      pushedResults = await input.runLegacyPush(
+        allowedLegacyTargets,
+        { vaultKey: input.vaultKey, targetKey: input.targetEnvName },
+        input.signal,
+        item => {
+          if (!input.signal.aborted) input.onLegacyItemResult?.(item);
+        },
+      );
+    }
+  }
+
+  return {
+    ok: true,
+    results: [...preExcludedResults, ...blockedResults, ...pushedResults],
+    modernCount,
   };
 }

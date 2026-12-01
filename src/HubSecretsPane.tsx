@@ -22,7 +22,6 @@ import { useTranslation } from './i18n-react';
 import './i18n-chat';
 import './i18n-hub-token-management';
 import {
-  createSecretGrantsApi,
   fetchHubNodes,
   fetchHubSecrets,
   fetchSecretAuditLogs,
@@ -59,11 +58,10 @@ import {
 import {
   ALL_GROUPS_FILTER,
   HUB_TTL_UNSUPPORTED_MESSAGE,
-  LEGACY_NO_EXPIRY_CLEANUP_FAILED_MESSAGE,
-  LEGACY_NO_EXPIRY_MESSAGE,
   LEGACY_TARGETS_NO_EXPIRY_HEADING,
   UNGROUPED_FILTER,
   evaluateBatchTtlAndLegacyTargets,
+  executeSingleKeyDrawerDistribute,
   expandGroupToKeys,
   extractSecretGroups,
   groupSecretRows,
@@ -742,117 +740,56 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     setDistResults([]);
 
     try {
-      let legacyFallbackTargets: VaultDistributeTarget[] = chosen;
-      const createdGrantByTargetId = new Map<string, SecretGrantRecord>();
-      if (grantsSupported) {
-        const created = await createSecretGrantsApi(cfg, {
-          vault_key: vaultKey,
-          target_env_name: cleanTargetKey,
-          targets: chosen.map(t => ({ target_type: t.kind, target_id: t.nodeId })),
-          ...(ttlSeconds ? { ttl_seconds: ttlSeconds } : {}),
-        });
-        if (ctrl.signal.aborted) return;
-        if (created.ok) {
-          for (const g of created.grants) {
-            createdGrantByTargetId.set(`${g.target_type}:${g.target_id}`, g);
+      const outcome = await executeSingleKeyDrawerDistribute(cfg, {
+        vaultKey,
+        targetEnvName: cleanTargetKey,
+        targets: chosen,
+        ttlSeconds,
+        grantsSupported,
+        confirmedLegacyTargetIds: singleConfirmedLegacyIds,
+        signal: ctrl.signal,
+        onModernNotice: notice => {
+          if (!ctrl.signal.aborted) setDistNotice(notice);
+        },
+        onGrantsUnsupported: () => {
+          if (!ctrl.signal.aborted) setGrantsSupported(false);
+        },
+        onRefreshGrants: () => {
+          if (!ctrl.signal.aborted) {
+            void loadGrantsForKey(vaultKey);
+            setReloadKey(k => k + 1);
           }
-          const legacyIdSet = new Set(created.legacy_targets.map(lt => `${lt.target_type}:${lt.target_id}`));
-          legacyFallbackTargets = chosen.filter(t => legacyIdSet.has(t.id));
-          const hasFiniteTtl = ttlSeconds !== null && ttlSeconds > 0;
-          const confirmedSet = new Set(singleConfirmedLegacyIds);
-          const allowedLegacyCount = hasFiniteTtl
-            ? legacyFallbackTargets.filter(t => confirmedSet.has(t.id)).length
-            : legacyFallbackTargets.length;
-          const blockedLegacyCount = legacyFallbackTargets.length - allowedLegacyCount;
-          const modernCount = chosen.length - legacyFallbackTargets.length;
-          if (modernCount > 0) {
-            setDistNotice(
-              allowedLegacyCount > 0
-                ? `已授权给 ${modernCount} 个目标（离线节点上线后会自动同步）；正在为 ${allowedLegacyCount} 个旧版目标同步…`
-                : blockedLegacyCount > 0
-                  ? `已授权给 ${modernCount} 个目标；另有 ${blockedLegacyCount} 个节点不支持自动到期，授权没有下发。`
-                  : `已授权给 ${modernCount} 个目标（在线节点立即生效，离线节点上线后会自动同步）。`,
-            );
+        },
+        onLegacyItemResult: item => {
+          if (!ctrl.signal.aborted) {
+            setDistResults(prev => [...prev.filter(x => x.targetId !== item.targetId), item]);
           }
-          void loadGrantsForKey(vaultKey);
-          setReloadKey(k => k + 1);
-        } else if (!created.unsupported) {
-          setDistError(created.error === 'vault_key_missing' ? 'ANet Hub 密钥库中不存在该密钥。' : `授权失败：${created.error}`);
-          return;
-        } else {
-          setGrantsSupported(false);
-          if (ttlSeconds !== null && ttlSeconds > 0) {
-            setDistError(`${HUB_TTL_UNSUPPORTED_MESSAGE}，已取消限时授权，请改为「永久」后再提交。`);
-            return;
-          }
-        }
-      } else if (ttlSeconds !== null && ttlSeconds > 0) {
-        setDistError(`${HUB_TTL_UNSUPPORTED_MESSAGE}，请改为「永久」后再提交。`);
-        return;
-      }
-
-      if (legacyFallbackTargets.length > 0) {
-        const hasFiniteTtl = ttlSeconds !== null && ttlSeconds > 0;
-        const confirmedSet = new Set(singleConfirmedLegacyIds);
-        const blockedLegacyTargets = hasFiniteTtl
-          ? legacyFallbackTargets.filter(t => !confirmedSet.has(t.id))
-          : [];
-        const allowedLegacyTargets = hasFiniteTtl
-          ? legacyFallbackTargets.filter(t => confirmedSet.has(t.id))
-          : legacyFallbackTargets;
-        const blockedResults: VaultDistributeItemResult[] = [];
-        for (const t of blockedLegacyTargets) {
-          if (ctrl.signal.aborted) return;
-          const createdGrant = createdGrantByTargetId.get(t.id);
-          let cleanupFailed = false;
-          if (createdGrant?.grant_id) {
-            const revRes = await revokeSecretGrantApi(cfg, createdGrant.grant_id);
-            if (ctrl.signal.aborted) return;
-            if (!revRes.ok) cleanupFailed = true;
-          }
-          blockedResults.push({
-            targetId: t.id,
-            alias: t.alias,
-            kind: t.kind,
-            ok: false,
-            errorKind: cleanupFailed ? 'legacy_no_expiry_cleanup_failed' : 'legacy_no_expiry',
-            message: cleanupFailed ? LEGACY_NO_EXPIRY_CLEANUP_FAILED_MESSAGE : LEGACY_NO_EXPIRY_MESSAGE,
-          });
-        }
-        if (blockedResults.length > 0 && !ctrl.signal.aborted) {
-          setDistResults(blockedResults);
-          void loadGrantsForKey(vaultKey);
-          setReloadKey(k => k + 1);
-        }
-        if (allowedLegacyTargets.length > 0) {
-          const finalResults = await distributeVaultKeyBatch(
-            cfg,
-            allowedLegacyTargets,
-            { vaultKey, targetKey: cleanTargetKey },
-            ctrl.signal,
-            {
-              runScopedSecrets: scopedSecrets,
-              reloadChild: async (nodeId, key, signal) => {
-                if (!cfg.networkId) return null;
-                const res = await scopedSecrets(
-                  cfg,
-                  { networkId: cfg.networkId, daemonId: null, nodeId },
-                  signal,
-                  { action: 'reload', key },
-                  { timeoutMs: 5000 },
-                ).catch(() => null);
-                return res && res.kind === 'ready' ? res.snapshot.activation : null;
-              },
+        },
+        runLegacyPush: (legacyTargets, opts, signal, onItem) => distributeVaultKeyBatch(
+          cfg,
+          legacyTargets,
+          opts,
+          signal,
+          {
+            runScopedSecrets: scopedSecrets,
+            reloadChild: async (nodeId, key, s) => {
+              if (!cfg.networkId) return null;
+              const res = await scopedSecrets(
+                cfg,
+                { networkId: cfg.networkId, daemonId: null, nodeId },
+                s,
+                { action: 'reload', key },
+                { timeoutMs: 5000 },
+              ).catch(() => null);
+              return res && res.kind === 'ready' ? res.snapshot.activation : null;
             },
-            item => {
-              if (!ctrl.signal.aborted) {
-                setDistResults(prev => [...prev.filter(x => x.targetId !== item.targetId), item]);
-              }
-            },
-          );
-          if (!ctrl.signal.aborted) setDistResults([...blockedResults, ...finalResults]);
-        }
-      }
+          },
+          onItem,
+        ),
+      });
+      if (ctrl.signal.aborted || outcome.aborted) return;
+      if (!outcome.ok) setDistError(outcome.error);
+      if (outcome.results.length > 0) setDistResults(outcome.results);
     } finally {
       if (distCtrl.current === ctrl) {
         distCtrl.current = null;

@@ -424,9 +424,13 @@ await test('combined host+department dropdown filtering, zero-omitting summary, 
   assert(zeroOmitted.includes('已有 1 项不变'), zeroOmitted);
   assert.equal(formatBatchDisabledSubmitLabel(allUnchangedPreview), '这些密钥都已授权，不用再授');
 
-  assert(batchLimitErrorText(MAX_BATCH_KEYS + 1, 2) !== null);
-  assert(batchLimitErrorText(21, 10)?.includes(String(MAX_BATCH_CELLS)));
+  // 单批自动分段上限：总格数 ≤ 2000 允许（如 12×30=360、5×400=2000），超过 2000 拒绝
+  assert.equal(batchLimitErrorText(12, 30), null);
+  assert.equal(batchLimitErrorText(5, 400), null);
+  assert(batchLimitErrorText(6, 400)?.includes('2000'));
+  assert.equal(MAX_BATCH_KEYS, 50);
   assert.equal(MAX_BATCH_TARGETS, 100);
+  assert.equal(MAX_BATCH_CELLS, 200);
 
   for (const c of [
     { vault_key: 'K1', target_type: 'node', target_id: 'n_1', ok: true, created: true },

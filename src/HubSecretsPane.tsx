@@ -30,8 +30,10 @@ import {
   fetchHubSecrets,
   fetchSecretAuditLogs,
   fetchSecretGrants,
+  friendlyNetworkErrorText,
   revokeSecretGrantApi,
   updateSecretDeliveryModeApi,
+  type BatchSecretGrantCellResult,
   type HubConfig,
   type HubSecretKey,
   type HubSecretsResult,
@@ -70,20 +72,28 @@ import {
   filterVaultTargets,
   formatBatchConfirmSummary,
   formatBatchDisabledSubmitLabel,
+  formatTtlLabel,
   groupSecretRows,
+  partitionAndSortBatchResults,
   previewBatchSecretGrants,
   selectVisibleTargets,
 } from './secret-group-batch';
 import {
+  BatchGrantBusyError,
   clearBatchGrantSession,
   getBatchGrantSession,
+  reconcileBatchGrantSession,
+  retryBatchGrantSession,
   startBatchGrantJob,
   subscribeBatchGrantSession,
   type BatchGrantSessionState,
+  type LegacyPushCellOutcome,
+  type LegacyPushResult,
 } from './secret-batch-session';
 import { colors, onThemeChange, radius, spacing, type, weight } from './theme';
 
-const TARGET_ROW_HEIGHT = 56;
+const TARGET_ROW_HEIGHT = 48;
+const RESULT_ROW_HEIGHT = 44;
 const MAX_SHOWN_CONFIRM_ITEMS = 8;
 const WEB_NO_OUTLINE = Platform.OS === 'web' ? ({ outlineStyle: 'none' } as any) : null;
 
@@ -260,8 +270,8 @@ const makeStyles = () => StyleSheet.create({
     paddingVertical: 4,
   },
   targetRow: {
-    height: TARGET_ROW_HEIGHT - 6,
-    marginBottom: 6,
+    height: TARGET_ROW_HEIGHT - 5,
+    marginBottom: 5,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -271,6 +281,15 @@ const makeStyles = () => StyleSheet.create({
     borderColor: colors.border,
     borderRadius: radius.md,
     backgroundColor: colors.card,
+  },
+  resultRow: {
+    height: RESULT_ROW_HEIGHT,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+    borderBottomWidth: 0.5,
+    borderBottomColor: colors.border,
   },
   targetRowSelected: {
     borderColor: colors.accent,
@@ -521,6 +540,32 @@ const MemoTargetRow = React.memo(function MemoTargetRow({
   );
 });
 
+const MemoResultRow = React.memo(function MemoResultRow({
+  cell,
+  targetLabel,
+  styles,
+}: {
+  cell: BatchSecretGrantCellResult;
+  targetLabel: string;
+  styles: Styles;
+}) {
+  const toneColor = cell.ok
+    ? (cell.created || cell.reconciled === 'applied' ? colors.running : colors.textSecondary)
+    : (cell.error === 'target_env_conflict' || cell.error === 'not_attempted' || cell.reconciled === 'uncertain' || cell.error === 'reconcile_uncertain'
+      ? colors.blocked
+      : colors.failed);
+  return (
+    <View style={styles.resultRow}>
+      <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: colors.text, fontSize: type.small, fontWeight: weight.strong }}>
+        {cell.vault_key} → {targetLabel}
+      </Text>
+      <Text numberOfLines={1} style={{ flexShrink: 1, color: toneColor, fontSize: type.small }}>
+        {batchCellOutcomeLabel(cell)}
+      </Text>
+    </View>
+  );
+});
+
 export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
   cfg: HubConfig;
   /** 手机 / 平板:回到「服务器」。桌面由侧栏导航,不传。 */
@@ -554,10 +599,12 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
   const [focusedField, setFocusedField] = useState<string | null>(null);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [allGrants, setAllGrants] = useState<SecretGrantRecord[] | null>(null);
+  const [allGrantsState, setAllGrantsState] = useState<'loading' | 'ready' | 'unsupported' | 'error'>('loading');
   const [showAllConfirmKeys, setShowAllConfirmKeys] = useState(false);
   const [showAllConfirmTargets, setShowAllConfirmTargets] = useState(false);
   const [showPreviewConflicts, setShowPreviewConflicts] = useState(false);
   const [showChildOverrides, setShowChildOverrides] = useState(false);
+  const [showSuccessResults, setShowSuccessResults] = useState(false);
   const [localBatchError, setLocalBatchError] = useState<string | null>(null);
 
   // 单条展开抽屉状态
@@ -587,14 +634,25 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
   useEffect(() => () => { distCtrl.current?.abort(); }, []);
   const styles = useMemo(() => makeStyles(), [themeTick]);
 
-  // 订阅本网络的批量授权持久化会话（切页/返回后再进来立即可见进行中进度或已完成结果）
+  // 订阅本账号+本网络的批量授权持久化会话（切页/返回后再进来立即可见进行中进度或已完成结果；换号严格隔离）
   useEffect(() => {
     const cur = getBatchGrantSession(cfg);
     setBatchSession(cur);
     prevBatchPhaseRef.current = cur?.phase ?? null;
+    setTargets(null);
+    setTargetsError(null);
+    setAllGrants(null);
+    setAllGrantsState('loading');
+    setLocalBatchError(null);
+    setBatchSelectedKeys([]);
+    setBatchSelectedTargetIds([]);
+    setExpandedKey(null);
     if (cur) {
       setBatchMode(true);
       setBatchStep(3);
+    } else {
+      setBatchMode(false);
+      setBatchStep(1);
     }
     return subscribeBatchGrantSession(cfg, next => {
       setBatchSession(next);
@@ -604,9 +662,10 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
       if (nextPhase !== prevPhase && (nextPhase === 'done' || nextPhase === 'failed')) {
         setReloadKey(k => k + 1);
         setAllGrants(null);
+        setAllGrantsState('loading');
       }
     });
-  }, [cfg.serverUrl, cfg.networkId]);
+  }, [cfg.serverUrl, cfg.networkId, cfg.profileId, cfg.username, cfg.token]);
 
   useEffect(() => {
     let cancel = false;
@@ -632,11 +691,12 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
 
   const loadTargetsAndContext = useCallback(async () => {
     setTargetsError(null);
+    setAllGrantsState('loading');
     try {
       const [{ nodes }, orgRes, grantsRes] = await Promise.all([
         fetchHubNodes(cfg),
         cfg.networkId ? fetchOrg(cfg, cfg.networkId).catch(() => null) : Promise.resolve(null),
-        fetchSecretGrants(cfg).catch(() => ({ ok: false as const, error: 'read_failed' })),
+        fetchSecretGrants(cfg).catch(e => ({ ok: false as const, error: friendlyNetworkErrorText(e, '读不到现有授权，请重试') })),
       ]);
       const list = nodes ?? [];
       setTargets(vaultTargetsFromHubNodes(list));
@@ -645,22 +705,27 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
       if (grantsRes.ok) {
         setGrantsSupported(true);
         setAllGrants(grantsRes.grants);
+        setAllGrantsState('ready');
       } else if ('unsupported' in grantsRes && grantsRes.unsupported) {
         setGrantsSupported(false);
         setAllGrants([]);
+        setAllGrantsState('unsupported');
       } else {
-        setAllGrants([]);
+        setAllGrants(null);
+        setAllGrantsState('error');
       }
     } catch (e: any) {
-      setTargetsError(String(e?.message || '读取节点列表失败'));
+      setTargetsError(friendlyNetworkErrorText(e, '读取节点列表失败，请检查网络后重试'));
+      setAllGrants(null);
+      setAllGrantsState('error');
     }
   }, [cfg]);
 
   useEffect(() => {
-    if (batchMode && (targets === null || allGrants === null)) {
+    if (batchMode && (targets === null || (allGrants === null && allGrantsState === 'loading'))) {
       void loadTargetsAndContext();
     }
-  }, [allGrants, batchMode, loadTargetsAndContext, targets]);
+  }, [allGrants, allGrantsState, batchMode, loadTargetsAndContext, targets]);
 
   const loadGrantsForKey = useCallback(async (key: string) => {
     setGrants(null);
@@ -952,10 +1017,6 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     () => previewBatchSecretGrants(batchSelectedKeys, chosenBatchTargets, targets ?? [], allGrants ?? []),
     [allGrants, batchSelectedKeys, chosenBatchTargets, targets],
   );
-  const retryableInfo = useMemo(
-    () => (batchSession?.outcome ? extractRetryableBatchCells(batchSession.outcome.results) : null),
-    [batchSession],
-  );
   const targetLabelBySig = useMemo(() => {
     const map: Record<string, string> = { ...(batchSession?.targetLabels ?? {}) };
     for (const t of targets ?? []) {
@@ -963,16 +1024,98 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     }
     return map;
   }, [batchSession?.targetLabels, targets]);
+  const retryableInfo = useMemo(
+    () => (batchSession?.outcome ? extractRetryableBatchCells(batchSession.outcome.results) : null),
+    [batchSession],
+  );
+  const partitionedResults = useMemo(
+    () => (batchSession?.outcome ? partitionAndSortBatchResults(batchSession.outcome.results) : { attentionRows: [], successRows: [] }),
+    [batchSession?.outcome],
+  );
+  const displayedResultRows = useMemo(
+    () => (showSuccessResults
+      ? [...partitionedResults.attentionRows, ...partitionedResults.successRows]
+      : partitionedResults.attentionRows),
+    [partitionedResults.attentionRows, partitionedResults.successRows, showSuccessResults],
+  );
+  const renderResultItem = useCallback(
+    ({ item }: ListRenderItemInfo<BatchSecretGrantCellResult>) => (
+      <MemoResultRow
+        cell={item}
+        targetLabel={targetLabelBySig[`${item.target_type}:${item.target_id}`] ?? item.target_id}
+        styles={styles}
+      />
+    ),
+    [styles, targetLabelBySig],
+  );
+  const getResultItemLayout = useCallback(
+    (_: ArrayLike<BatchSecretGrantCellResult> | null | undefined, index: number) => ({
+      length: RESULT_ROW_HEIGHT,
+      offset: RESULT_ROW_HEIGHT * index,
+      index,
+    }),
+    [],
+  );
 
-  const runBatchGrant = useCallback((override?: {
-    vaultKeys: string[];
-    targetIds: string[];
-    skipPreviewCheck?: boolean;
-  }) => {
+  const runLegacyPushForCells = useCallback(async (
+    legacyCells: readonly BatchSecretGrantCellResult[],
+    targetsBySig: ReadonlyMap<string, VaultDistributeTarget>,
+    onLegacyProgress: (completed: number, total: number, label: string) => void,
+  ): Promise<LegacyPushResult> => {
+    const byKey = new Map<string, VaultDistributeTarget[]>();
+    const cellOutcomes: Record<string, LegacyPushCellOutcome> = {};
+    for (const c of legacyCells) {
+      const targetObj = targetsBySig.get(`${c.target_type}:${c.target_id}`);
+      if (!targetObj) {
+        cellOutcomes[`${c.vault_key}|${c.target_type}:${c.target_id}`] = {
+          ok: false,
+          error: '未找到目标节点信息，请刷新后重试',
+        };
+        continue;
+      }
+      const list = byKey.get(c.vault_key) ?? [];
+      list.push(targetObj);
+      byKey.set(c.vault_key, list);
+    }
+    let doneCount = 0;
+    let okCount = 0;
+    let failCount = 0;
+    const legacyCtrl = new AbortController();
+    for (const [vk, legacyList] of byKey) {
+      onLegacyProgress(doneCount, legacyCells.length, `正在为旧版目标推送 ${vk}（${doneCount}/${legacyCells.length}）…`);
+      const pushed = await distributeVaultKeyBatch(
+        cfg,
+        legacyList,
+        { vaultKey: vk, targetKey: vk },
+        legacyCtrl.signal,
+        { runScopedSecrets: scopedSecrets },
+      );
+      for (const item of pushed) {
+        doneCount++;
+        const cellSig = `${vk}|${item.targetId}`;
+        if (item.ok) {
+          okCount++;
+          cellOutcomes[cellSig] = { ok: true };
+        } else {
+          failCount++;
+          cellOutcomes[cellSig] = { ok: false, error: item.message || '旧版节点推送未确认，请重试' };
+        }
+      }
+    }
+    const summaryText = failCount > 0
+      ? `旧版目标兼容推送：${okCount} 项成功，${failCount} 项失败（已移入失败列表可一键重试）。`
+      : `旧版目标兼容推送完成（${okCount} 项已下发）。`;
+    return { summaryText, cellOutcomes };
+  }, [cfg]);
+
+  const runBatchGrant = useCallback(() => {
     if (batchRunning) return;
-    const keysToRun = override ? override.vaultKeys : batchSelectedKeys;
-    const targetIdsToRun = override ? override.targetIds : batchSelectedTargetIds;
-    const idSet = new Set(targetIdsToRun);
+    if (allGrantsState === 'error' || allGrantsState === 'loading') {
+      setLocalBatchError('读不到现有授权，请先点击重新读取后再授权');
+      return;
+    }
+    const keysToRun = batchSelectedKeys;
+    const idSet = new Set(batchSelectedTargetIds);
     const chosenTargets = (targets ?? []).filter(t => idSet.has(t.id));
     if (keysToRun.length === 0 || chosenTargets.length === 0) return;
 
@@ -981,54 +1124,53 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
       setLocalBatchError(limitErr);
       return;
     }
-    if (!override?.skipPreviewCheck && batchPreview.toCreate === 0) return;
+    if (allGrantsState === 'ready' && batchPreview.toCreate === 0) return;
 
     setLocalBatchError(null);
+    setShowSuccessResults(false);
     if (!isWide) setBatchStep(3);
 
-    void startBatchGrantJob(cfg, {
-      vaultKeys: keysToRun,
-      targets: chosenTargets,
-      ...(batchTtlSeconds ? { ttlSeconds: batchTtlSeconds } : {}),
-      previewSnapshot: override?.skipPreviewCheck
-        ? null
-        : { toCreate: batchPreview.toCreate, unchanged: batchPreview.unchanged, conflicts: batchPreview.conflicts },
-      runLegacyPush: async (legacyCells, targetsBySig, onLegacyProgress) => {
-        const byKey = new Map<string, VaultDistributeTarget[]>();
-        for (const c of legacyCells) {
-          const targetObj = targetsBySig.get(`${c.target_type}:${c.target_id}`);
-          if (!targetObj) continue;
-          const list = byKey.get(c.vault_key) ?? [];
-          list.push(targetObj);
-          byKey.set(c.vault_key, list);
-        }
-        let doneCount = 0;
-        let okCount = 0;
-        let failCount = 0;
-        const legacyCtrl = new AbortController();
-        for (const [vk, legacyList] of byKey) {
-          onLegacyProgress(doneCount, legacyCells.length, `正在为旧版目标推送 ${vk}（${doneCount}/${legacyCells.length}）…`);
-          const pushed = await distributeVaultKeyBatch(
-            cfg,
-            legacyList,
-            { vaultKey: vk, targetKey: vk },
-            legacyCtrl.signal,
-            { runScopedSecrets: scopedSecrets },
-          );
-          for (const item of pushed) {
-            doneCount++;
-            if (item.ok) okCount++;
-            else failCount++;
-          }
-        }
-        return failCount > 0
-          ? `旧版目标兼容推送：${okCount} 项成功，${failCount} 项待目标在线后重试。`
-          : `旧版目标兼容推送完成（${okCount} 项已下发）。`;
-      },
-    }).then(() => {
+    try {
+      void startBatchGrantJob(cfg, {
+        vaultKeys: keysToRun,
+        targets: chosenTargets,
+        ttlSeconds: batchTtlSeconds,
+        previewSnapshot: allGrantsState === 'ready'
+          ? { toCreate: batchPreview.toCreate, unchanged: batchPreview.unchanged, conflicts: batchPreview.conflicts }
+          : null,
+        runLegacyPush: runLegacyPushForCells,
+      }).then(() => {
+        void loadTargetsAndContext();
+      }).catch(e => {
+        setLocalBatchError(e instanceof BatchGrantBusyError ? e.message : friendlyNetworkErrorText(e, '批量授权未能启动，请重试'));
+      });
+    } catch (e: any) {
+      setLocalBatchError(e instanceof BatchGrantBusyError ? e.message : friendlyNetworkErrorText(e, '批量授权未能启动，请重试'));
+    }
+  }, [allGrantsState, batchPreview.conflicts, batchPreview.toCreate, batchPreview.unchanged, batchRunning, batchSelectedKeys, batchSelectedTargetIds, batchTtlSeconds, cfg, isWide, loadTargetsAndContext, runLegacyPushForCells, targets]);
+
+  const handleRetryBatch = useCallback(() => {
+    if (batchRunning || batchSession?.hasUncertain) return;
+    setLocalBatchError(null);
+    setShowSuccessResults(false);
+    try {
+      void retryBatchGrantSession(cfg, targets ?? [], runLegacyPushForCells).then(() => {
+        void loadTargetsAndContext();
+      }).catch(e => {
+        setLocalBatchError(e instanceof BatchGrantBusyError ? e.message : friendlyNetworkErrorText(e, '重试失败，请稍后再试'));
+      });
+    } catch (e: any) {
+      setLocalBatchError(e instanceof BatchGrantBusyError ? e.message : friendlyNetworkErrorText(e, '重试失败，请稍后再试'));
+    }
+  }, [batchRunning, batchSession?.hasUncertain, cfg, loadTargetsAndContext, runLegacyPushForCells, targets]);
+
+  const handleReconcileBatch = useCallback(() => {
+    if (batchRunning) return;
+    setLocalBatchError(null);
+    void reconcileBatchGrantSession(cfg).then(() => {
       void loadTargetsAndContext();
     });
-  }, [batchPreview.conflicts, batchPreview.toCreate, batchPreview.unchanged, batchRunning, batchSelectedKeys, batchSelectedTargetIds, batchTtlSeconds, cfg, isWide, loadTargetsAndContext, targets]);
+  }, [batchRunning, cfg, loadTargetsAndContext]);
 
   const renderSingleSecretRow = (row: HubSecretKey, insideNamedGroup: boolean) => {
     const when = hubSecretUpdatedAt(row.updated_at);
@@ -1435,6 +1577,12 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     index,
   }), []);
 
+  const batchKeyListNode = useMemo(
+    () => (batchMode ? renderKeyListBlock(true) : null),
+    // 仅随密钥与分组状态变化重建，目标筛选下拉变化时跳过重绘左侧 60 把密钥
+    [activeGroupFilter, batchMode, batchRunning, collapsedGroups, groupMeta, groupSupported, sections, selectedKeySet, styles, toggleBatchKey, toggleGroupBatchKeys, view],
+  );
+
   const renderTargetPickerBlock = () => (
     <View testID="hub-batch-target-picker" style={styles.cardFlex}>
       <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: spacing.sm }}>
@@ -1560,14 +1708,18 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     const moreTargetsCount = Math.max(0, chosenBatchTargets.length - shownTargets.length);
 
     const activeOutcome = batchSession?.outcome ?? null;
+    const isResultFlex = Boolean(activeOutcome) && !batchRunning;
     const displayError = localBatchError || batchSession?.error || null;
     const progress = batchSession?.phase === 'running' ? batchSession.progress : null;
     const progressRatio = progress && progress.total > 0
       ? Math.max(0.15, Math.min(1, progress.completed / progress.total))
       : 0.35;
+    const uncertainCount = activeOutcome
+      ? activeOutcome.results.filter(r => r.reconciled === 'uncertain' || r.error === 'reconcile_uncertain').length
+      : 0;
 
     return (
-      <View testID="hub-batch-confirm-panel" style={styles.card}>
+      <View testID="hub-batch-confirm-panel" style={isResultFlex ? styles.cardFlex : styles.card}>
         <Text style={styles.keyName}>{isWide ? '3. 确认授权' : '确认授权'}</Text>
 
         {/* 进行中分段进度视图（切页/返回不中断） */}
@@ -1575,14 +1727,21 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
           <View testID="hub-batch-progress" style={{ gap: spacing.sm }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
               <ActivityIndicator size="small" color={colors.accent} />
-              <Text style={styles.keyName}>正在批量授权…</Text>
+              <Text style={styles.keyName}>
+                {progress?.stage === 'reconciling' ? '正在核对结果…' : '正在批量授权…'}
+              </Text>
             </View>
             <View style={styles.stepBar}>
-              {([
-                { id: 'submitting', label: '1 提交服务端' },
-                { id: 'fallback', label: '2 兼容逐条' },
-                { id: 'legacy_push', label: '3 旧版同步' },
-              ] as const).map(st => {
+              {(progress?.stage === 'reconciling'
+                ? ([
+                  { id: 'submitting', label: '1 提交服务端' },
+                  { id: 'reconciling', label: '2 核对状态' },
+                ] as const)
+                : ([
+                  { id: 'submitting', label: '1 提交服务端' },
+                  { id: 'fallback', label: '2 兼容逐条' },
+                  { id: 'legacy_push', label: '3 旧版同步' },
+                ] as const)).map(st => {
                 const active = progress?.stage === st.id;
                 return (
                   <View key={st.id} style={[styles.stepItem, active ? styles.stepItemActive : null]}>
@@ -1604,6 +1763,27 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
         {/* 预演明细：列出全部密钥名 + 契约说明 + 目标名（超过 8 个折叠） */}
         {!batchRunning && !activeOutcome ? (
           <>
+            {allGrantsState === 'error' ? (
+              <View testID="hub-batch-grants-error" style={styles.driftBox}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: spacing.sm }}>
+                  <Text style={{ flex: 1, color: colors.failed, fontSize: type.small, fontWeight: weight.strong }}>
+                    读不到现有授权，请重试
+                  </Text>
+                  <Pressable testID="hub-batch-grants-retry" onPress={() => void loadTargetsAndContext()}>
+                    <Text style={styles.link}>重新读取</Text>
+                  </Pressable>
+                </View>
+                <Text style={styles.meta}>
+                  在确认现有授权状态前，暂不能提交批量授权，以免误判已有授权或覆盖原设置。
+                </Text>
+              </View>
+            ) : allGrantsState === 'loading' ? (
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                <ActivityIndicator size="small" color={colors.accent} />
+                <Text style={styles.muted}>正在读取现有授权以计算变更…</Text>
+              </View>
+            ) : null}
+
             {sortedKeys.length > 0 ? (
               <View testID="hub-batch-confirm-keys" style={{ gap: spacing.xs }}>
                 <Text style={styles.meta}>本次授权密钥（共 {sortedKeys.length} 把）：</Text>
@@ -1674,10 +1854,12 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
               </View>
             </View>
 
-            {batchPreview.total > 0 ? (
+            {allGrantsState === 'error' || allGrantsState === 'loading' ? null : batchPreview.total > 0 ? (
               <View style={styles.summaryBox}>
                 <Text testID="hub-batch-preview-summary" style={{ color: colors.text, fontSize: type.body, fontWeight: weight.strong, lineHeight: 22 }}>
-                  {formatBatchConfirmSummary(batchPreview)}
+                  {allGrantsState === 'unsupported'
+                    ? `即将以旧版兼容模式向 ${chosenBatchTargets.length} 个目标下发 ${batchSelectedKeys.length} 把密钥（共 ${batchPreview.total} 项）`
+                    : formatBatchConfirmSummary(batchPreview)}
                 </Text>
 
                 {batchPreview.childOverrides.length > 0 ? (
@@ -1719,7 +1901,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
         {batchLimitError ? (
           <Text testID="hub-batch-limit-error" style={styles.error}>{batchLimitError}</Text>
         ) : null}
-        {displayError ? (
+        {displayError && !(batchSession?.hasUncertain && activeOutcome) ? (
           <Text testID="hub-batch-error" style={styles.error}>{displayError}</Text>
         ) : null}
 
@@ -1737,15 +1919,28 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
 
         {/* 执行结果面板（支持 500 部分结果 + 5 类明细 + 仅重试失败/没来得及做） */}
         {activeOutcome ? (
-          <View testID="hub-batch-results" style={{ gap: spacing.sm }}>
+          <View testID="hub-batch-results" style={{ flex: isResultFlex ? 1 : undefined, minHeight: 0, gap: spacing.sm }}>
             <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs }}>
               <Text style={styles.keyName}>执行结果</Text>
               <Text style={styles.muted}>
-                {activeOutcome.usedFallback
-                  ? '已通过旧版兼容模式逐条完成'
-                  : `已通知 ${activeOutcome.notifiedCount} 个在线目标`}
+                {batchSession?.hasUncertain
+                  ? `有 ${uncertainCount} 项暂未确认，需先重新核对`
+                  : activeOutcome.usedFallback
+                    ? '已通过旧版兼容模式逐条完成'
+                    : `已通知 ${activeOutcome.notifiedCount} 个在线目标`}
               </Text>
             </View>
+
+            {batchSession?.hasUncertain ? (
+              <View testID="hub-batch-uncertain-notice" style={styles.driftBox}>
+                <Text style={{ color: colors.blocked, fontSize: type.small, fontWeight: weight.strong }}>
+                  有 {uncertainCount} 项还不确定是否生效
+                </Text>
+                <Text style={styles.meta}>
+                  请联网后点击下方「重新核对」，确认服务端状态前不可盲目重试。
+                </Text>
+              </View>
+            ) : null}
 
             <View style={styles.metricRow}>
               <View style={styles.metricTile}>
@@ -1763,42 +1958,62 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
                 <Text style={styles.metricLabel}>冲突跳过</Text>
               </View>
               <View style={styles.metricTile}>
-                <Text style={[styles.metricValue, { color: activeOutcome.summary.failed > 0 ? colors.failed : colors.text }]}>
-                  {activeOutcome.summary.failed}
+                <Text style={[styles.metricValue, { color: Math.max(0, activeOutcome.summary.failed - uncertainCount) > 0 ? colors.failed : colors.text }]}>
+                  {Math.max(0, activeOutcome.summary.failed - uncertainCount)}
                 </Text>
                 <Text style={styles.metricLabel}>失败</Text>
               </View>
-              <View style={styles.metricTile}>
-                <Text style={[styles.metricValue, { color: activeOutcome.summary.not_attempted > 0 ? colors.blocked : colors.text }]}>
-                  {activeOutcome.summary.not_attempted}
-                </Text>
-                <Text style={styles.metricLabel}>没来得及做</Text>
-              </View>
+              {uncertainCount > 0 ? (
+                <View style={styles.metricTile}>
+                  <Text style={[styles.metricValue, { color: colors.blocked }]}>
+                    {uncertainCount}
+                  </Text>
+                  <Text style={styles.metricLabel}>待核对</Text>
+                </View>
+              ) : (
+                <View style={styles.metricTile}>
+                  <Text style={[styles.metricValue, { color: activeOutcome.summary.not_attempted > 0 ? colors.blocked : colors.text }]}>
+                    {activeOutcome.summary.not_attempted}
+                  </Text>
+                  <Text style={styles.metricLabel}>没来得及做</Text>
+                </View>
+              )}
             </View>
 
             {activeOutcome.legacyProgress ? (
               <Text style={styles.meta}>{activeOutcome.legacyProgress}</Text>
             ) : null}
 
-            <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
-              {retryableInfo && retryableInfo.count > 0 ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexWrap: 'wrap' }}>
+              {batchSession?.hasUncertain ? (
                 <Pressable
-                  testID="hub-batch-retry"
+                  testID="hub-batch-reconcile"
                   accessibilityRole="button"
                   disabled={batchRunning}
-                  onPress={() => runBatchGrant({
-                    vaultKeys: retryableInfo.vaultKeys,
-                    targetIds: retryableInfo.targets.map(t => `${t.target_type}:${t.target_id}`),
-                    skipPreviewCheck: true,
-                  })}
+                  onPress={handleReconcileBatch}
                   style={styles.primaryBtn}
                 >
-                  <Text style={styles.primaryBtnText}>
-                    {retryableInfo.notAttemptedOnly
-                      ? `重试没来得及做的 ${retryableInfo.count} 项`
-                      : `重试失败的 ${retryableInfo.count} 项`}
-                  </Text>
+                  <Text style={styles.primaryBtnText}>重新核对</Text>
                 </Pressable>
+              ) : retryableInfo && retryableInfo.count > 0 ? (
+                <>
+                  <Pressable
+                    testID="hub-batch-retry"
+                    accessibilityRole="button"
+                    disabled={batchRunning}
+                    onPress={handleRetryBatch}
+                    style={styles.primaryBtn}
+                  >
+                    <Text style={styles.primaryBtnText}>
+                      {retryableInfo.notAttemptedOnly
+                        ? `重试没来得及做的 ${retryableInfo.count} 项`
+                        : `重试失败的 ${retryableInfo.count} 项`}
+                    </Text>
+                  </Pressable>
+                  <Text testID="hub-batch-retry-ttl" style={styles.muted}>
+                    沿用原有效期：{formatTtlLabel(batchSession?.ttlSeconds)}
+                  </Text>
+                </>
               ) : null}
               <Pressable
                 testID="hub-batch-done-reset"
@@ -1811,25 +2026,33 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
               </Pressable>
             </View>
 
-            <View style={{ gap: 6, borderTopWidth: 1, borderTopColor: colors.border, paddingTop: spacing.sm }}>
-              {activeOutcome.results.slice(0, 30).map((cell, idx) => {
-                const targetLabel = targetLabelBySig[`${cell.target_type}:${cell.target_id}`] ?? cell.target_id;
-                const toneColor = cell.ok
-                  ? (cell.created ? colors.running : colors.textSecondary)
-                  : (cell.error === 'target_env_conflict' || cell.error === 'not_attempted' ? colors.blocked : colors.failed);
-                return (
-                  <View key={`${cell.vault_key}-${cell.target_type}-${cell.target_id}-${idx}`} style={{ flexDirection: 'row', justifyContent: 'space-between', gap: spacing.sm, flexWrap: 'wrap' }}>
-                    <Text style={{ color: colors.text, fontSize: type.small, fontWeight: weight.strong }}>
-                      {cell.vault_key} → {targetLabel}
-                    </Text>
-                    <Text style={{ color: toneColor, fontSize: type.small }}>
-                      {batchCellOutcomeLabel(cell)}
-                    </Text>
-                  </View>
-                );
-              })}
-              {activeOutcome.results.length > 30 ? (
-                <Text style={styles.muted}>其余 {activeOutcome.results.length - 30} 项结果已折叠。</Text>
+            <View style={{ flex: isResultFlex ? 1 : undefined, minHeight: 0, gap: 6, borderTopWidth: 1, borderTopColor: colors.border, paddingTop: spacing.sm }}>
+              {partitionedResults.successRows.length > 0 ? (
+                <Pressable
+                  testID="hub-batch-success-toggle"
+                  accessibilityRole="button"
+                  onPress={() => setShowSuccessResults(v => !v)}
+                  style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 4 }}
+                >
+                  <Text style={{ color: colors.running, fontSize: type.small, fontWeight: weight.strong }}>
+                    成功 {partitionedResults.successRows.length} 项（{showSuccessResults ? '收起' : '展开'}）
+                  </Text>
+                  <Ionicons name={showSuccessResults ? 'chevron-up' : 'chevron-down'} size={16} color={colors.textMuted} />
+                </Pressable>
+              ) : null}
+              {displayedResultRows.length > 0 ? (
+                <FlatList
+                  testID="hub-batch-results-list"
+                  data={displayedResultRows}
+                  keyExtractor={(item, idx) => `${item.vault_key}-${item.target_type}-${item.target_id}-${idx}`}
+                  renderItem={renderResultItem}
+                  getItemLayout={getResultItemLayout}
+                  initialNumToRender={16}
+                  maxToRenderPerBatch={16}
+                  windowSize={5}
+                  removeClippedSubviews={Platform.OS !== 'web'}
+                  style={isResultFlex ? { flex: 1, minHeight: 140 } : { maxHeight: 340 }}
+                />
               ) : null}
             </View>
           </View>
@@ -1844,13 +2067,19 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
 
     const showResultState = Boolean(batchSession?.outcome) && !batchRunning;
     if (showResultState) {
+      const uncertainBottomCount = batchSession?.outcome?.results.filter(
+        r => r.reconciled === 'uncertain' || r.error === 'reconcile_uncertain',
+      ).length ?? 0;
       return (
         <View testID="hub-batch-bottom-bar" style={styles.bottomBar}>
-          <Text style={styles.bottomSummary}>
-            本次新增 {batchSession?.outcome?.summary.created ?? 0} 项
-            {(batchSession?.outcome?.summary.failed ?? 0) + (batchSession?.outcome?.summary.not_attempted ?? 0) > 0
-              ? `，待重试 ${(batchSession?.outcome?.summary.failed ?? 0) + (batchSession?.outcome?.summary.not_attempted ?? 0)} 项`
-              : ''}
+          <Text testID="hub-batch-bottom-summary" style={styles.bottomSummary}>
+            {batchSession?.hasUncertain
+              ? `有 ${uncertainBottomCount} 项结果还不确定，请先点「重新核对」`
+              : `本次新增 ${batchSession?.outcome?.summary.created ?? 0} 项${
+                (batchSession?.outcome?.summary.failed ?? 0) + (batchSession?.outcome?.summary.not_attempted ?? 0) > 0
+                  ? `，待重试 ${(batchSession?.outcome?.summary.failed ?? 0) + (batchSession?.outcome?.summary.not_attempted ?? 0)} 项`
+                  : ''
+              }`}
           </Text>
           <View style={styles.bottomActions}>
             <Pressable testID="hub-batch-exit-done" onPress={exitBatchMode} style={styles.secondaryBtn}>
@@ -1884,7 +2113,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
       return (
         <View testID="hub-batch-bottom-bar" style={styles.bottomBar}>
           <Text style={styles.bottomSummary}>
-            已选 {batchSelectedKeys.length} 把 × {chosenBatchTargets.length} 台
+            已选 {batchSelectedKeys.length} 把 × {chosenBatchTargets.length} 个
           </Text>
           <View style={styles.bottomActions}>
             <Pressable testID="hub-batch-back-to-keys" onPress={() => setBatchStep(1)} style={styles.secondaryBtn}>
@@ -1905,19 +2134,33 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     }
 
     // 宽屏或手机第 3 步：底部固定确认提交条
-    const submitDisabled = batchRunning || batchPreview.total === 0 || batchPreview.toCreate === 0 || Boolean(batchLimitError);
+    const grantsBlocked = allGrantsState === 'error' || allGrantsState === 'loading';
+    const nothingToCreate = allGrantsState === 'ready' && batchPreview.total > 0 && batchPreview.toCreate === 0;
+    const submitDisabled = batchRunning || grantsBlocked || batchPreview.total === 0 || nothingToCreate || Boolean(batchLimitError);
     const leftText = batchRunning
-      ? '授权进行中…'
-      : batchPreview.total === 0
-        ? `已选 ${batchSelectedKeys.length} 把 × ${chosenBatchTargets.length} 台`
-        : batchPreview.toCreate === 0
-          ? formatBatchDisabledSubmitLabel(batchPreview)
-          : `已选 ${batchSelectedKeys.length} 把 × ${chosenBatchTargets.length} 台，新增 ${batchPreview.toCreate} 项`;
+      ? (batchSession?.progress?.stage === 'reconciling' ? '正在核对结果…' : '授权进行中…')
+      : allGrantsState === 'error'
+        ? '读不到现有授权，请重试'
+        : allGrantsState === 'loading'
+          ? '正在读取现有授权…'
+          : batchPreview.total === 0
+            ? `已选 ${batchSelectedKeys.length} 把 × ${chosenBatchTargets.length} 个`
+            : nothingToCreate
+              ? formatBatchDisabledSubmitLabel(batchPreview)
+              : allGrantsState === 'unsupported'
+                ? `已选 ${batchSelectedKeys.length} 把 × ${chosenBatchTargets.length} 个（兼容模式）`
+                : `已选 ${batchSelectedKeys.length} 把 × ${chosenBatchTargets.length} 个，新增 ${batchPreview.toCreate} 项`;
     const btnText = batchRunning
       ? '授权中…'
-      : batchPreview.toCreate > 0
-        ? `确认授权（新增 ${batchPreview.toCreate} 项）`
-        : formatBatchDisabledSubmitLabel(batchPreview);
+      : allGrantsState === 'error'
+        ? '读不到现有授权'
+        : allGrantsState === 'loading'
+          ? '读取中…'
+          : allGrantsState === 'unsupported' && batchPreview.total > 0
+            ? `确认授权（${batchPreview.total} 项）`
+            : batchPreview.toCreate > 0
+              ? `确认授权（新增 ${batchPreview.toCreate} 项）`
+              : formatBatchDisabledSubmitLabel(batchPreview);
 
     return (
       <View testID="hub-batch-bottom-bar" style={styles.bottomBar}>
@@ -2030,22 +2273,26 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
                   </View>
                 </View>
                 <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets contentContainerStyle={{ paddingBottom: spacing.md }}>
-                  {renderKeyListBlock(true)}
+                  {batchKeyListNode}
                 </ScrollView>
               </View>
             </View>
 
             <View style={styles.splitRight}>
-              {batchRunning || batchSession?.outcome ? (
+              {batchSession?.outcome && !batchRunning ? (
+                <View style={{ flex: 1, minHeight: 0 }}>
+                  {renderConfirmAndResultBlock()}
+                </View>
+              ) : batchRunning ? (
                 <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: spacing.md }}>
                   {renderConfirmAndResultBlock()}
                 </ScrollView>
               ) : (
                 <>
-                  <View style={{ flex: win.height <= 800 ? 0.88 : 1.05, minHeight: win.height <= 800 ? 185 : 220 }}>
+                  <View style={{ flex: win.height <= 800 ? 0.90 : 1.62, minHeight: win.height <= 800 ? 185 : 360 }}>
                     {renderTargetPickerBlock()}
                   </View>
-                  <ScrollView style={{ flex: win.height <= 800 ? 1.12 : 0.95, minHeight: win.height <= 800 ? 220 : 160 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: spacing.md }}>
+                  <ScrollView style={{ flex: win.height <= 800 ? 1.10 : 0.72, minHeight: win.height <= 800 ? 220 : 165 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: spacing.md }}>
                     {renderConfirmAndResultBlock()}
                   </ScrollView>
                 </>
@@ -2082,7 +2329,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
 
           {batchStep === 1 ? (
             <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets contentContainerStyle={{ paddingBottom: spacing.md }}>
-              {renderKeyListBlock(true)}
+              {batchKeyListNode}
             </ScrollView>
           ) : null}
 
@@ -2093,9 +2340,15 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
           ) : null}
 
           {batchStep === 3 ? (
-            <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets contentContainerStyle={{ paddingBottom: spacing.md }}>
-              {renderConfirmAndResultBlock()}
-            </ScrollView>
+            batchSession?.outcome && !batchRunning ? (
+              <View style={{ flex: 1, minHeight: 0, paddingBottom: spacing.sm }}>
+                {renderConfirmAndResultBlock()}
+              </View>
+            ) : (
+              <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets contentContainerStyle={{ paddingBottom: spacing.md }}>
+                {renderConfirmAndResultBlock()}
+              </ScrollView>
+            )
           ) : null}
         </View>
       )}

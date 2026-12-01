@@ -28,9 +28,14 @@ import {
   extractSecretGroups,
   formatBatchConfirmSummary,
   formatBatchDisabledSubmitLabel,
+  formatTtlLabel,
   groupSecretRows,
+  partitionAndSortBatchResults,
   previewBatchSecretGrants,
+  reconcileUnknownBatchCells,
+  summarizeBatchResults,
 } from './secret-group-batch';
+import { isBatchGrantInFlight } from './secret-batch-session';
 import {
   SECRET_LIST_SOFT_TIMEOUT_MS,
   secretFormEditable,
@@ -86,9 +91,11 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
   const [vaultGroupSupported, setVaultGroupSupported] = useState(false);
   const [vaultGroupFilter, setVaultGroupFilter] = useState<string>(ALL_GROUPS_FILTER);
   const [vaultGrants, setVaultGrants] = useState<SecretGrantRecord[]>([]);
+  const [vaultGrantsState, setVaultGrantsState] = useState<'loading' | 'ready' | 'unsupported' | 'error'>('loading');
   const [vaultPickerOpen, setVaultPickerOpen] = useState(false);
   const [selectedVaultKeys, setSelectedVaultKeys] = useState<string[]>([]);
   const [showAllVaultConfirmKeys, setShowAllVaultConfirmKeys] = useState(false);
+  const [showVaultSuccessRows, setShowVaultSuccessRows] = useState(false);
   const [vaultAliasInput, setVaultAliasInput] = useState('');
   const [vaultTtlSeconds, setVaultTtlSeconds] = useState<number | null>(null);
   const [vaultBatchBusy, setVaultBatchBusy] = useState(false);
@@ -98,6 +105,8 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
     summary: BatchSecretGrantSummary;
     results: BatchSecretGrantCellResult[];
     drift: boolean;
+    ttlSeconds: number | null;
+    hasUncertain: boolean;
   } | null>(null);
   const [focusedField, setFocusedField] = useState<string | null>(null);
   const vaultBusyLock = useRef(false);
@@ -246,7 +255,7 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
     const knownRev = write.revision ?? (targetIndependent ? independentSnap?.revision : snapshot?.revision);
 
     const revRes = await resolveRevisionForWrite(scope, ctrl.signal, knownRev);
-    if (!mounted.current || ctrl.signal.aborted) return;
+    if (!mounted.current || ctrl.signal.aborted) return false;
     if (!revRes.ok) {
       writeCtrl.current = null;
       setWriting(false);
@@ -256,7 +265,7 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
       } else {
         setNotice(t(`scopedSecrets.${revRes.kind === 'cancelled' ? 'unconfirmed' : revRes.kind}`));
       }
-      return;
+      return false;
     }
 
     const result = await scopedSecrets(
@@ -281,10 +290,12 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
     const extraResult = await extraRead;
     const pendingRead = nodeId ? fetchNodeSecretRequests(cfg, nodeId) : Promise.resolve([]);
     void pendingRead.then(rows => { if (mounted.current) setPendingRest(rows); });
-    if (!mounted.current || ctrl.signal.aborted) return;
+    if (!mounted.current || ctrl.signal.aborted) return false;
 
+    let writeOk = false;
     if (targetIndependent) {
       if (result.kind === 'ready') {
+        writeOk = true;
         setIndependentSnap(result.snapshot);
         applyWriteOutcome(result.snapshot.activation, write.action, true);
       } else {
@@ -294,6 +305,7 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
       if (extraResult && extraResult.kind === 'ready') setIndependentSnap(extraResult.snapshot);
       else if (!daemonId) setIndependentSnap(null);
       if (result.kind === 'ready') {
+        writeOk = true;
         setHardBlock(null);
         setSnapshot(result.snapshot);
         setListState('ready');
@@ -313,13 +325,15 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
     }
     writeCtrl.current = null;
     setWriting(false);
+    return writeOk;
   };
 
   const refreshVaultCatalog = useCallback(() => {
     if (!cfg.networkId) return;
+    setVaultGrantsState('loading');
     void Promise.all([
       fetchHubSecrets(cfg, { includeGrants: true }),
-      fetchSecretGrants(cfg).catch(() => ({ ok: false as const, error: 'read_failed' })),
+      fetchSecretGrants(cfg).catch(() => ({ ok: false as const, error: '读不到现有授权，请重试' })),
     ]).then(([secRes, grantRes]) => {
       if (!mounted.current) return;
       if (secRes.ok) {
@@ -328,8 +342,17 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
       }
       if (grantRes.ok) {
         setVaultGrants(grantRes.grants);
+        setVaultGrantsState('ready');
+      } else if ('unsupported' in grantRes && grantRes.unsupported) {
+        setVaultGrants([]);
+        setVaultGrantsState('unsupported');
+      } else {
+        setVaultGrants([]);
+        setVaultGrantsState('error');
       }
-    }).catch(() => {});
+    }).catch(() => {
+      if (mounted.current) setVaultGrantsState('error');
+    });
   }, [cfg]);
 
   useEffect(() => {
@@ -419,8 +442,12 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
     });
   }, [vaultRows]);
 
-  const applyVaultBatchGrant = useCallback(async (keysOverride?: string[]) => {
+  const applyVaultBatchGrant = useCallback(async (keysOverride?: string[], ttlOverride?: number | null) => {
     if (!currentVaultTarget || vaultBusyLock.current || vaultBatchBusy || writing) return;
+    if (isBatchGrantInFlight(cfg)) {
+      setVaultBatchError('当前网络正在执行另一笔批量授权，请等待完成后再试');
+      return;
+    }
     const keysToRun = keysOverride ?? selectedVaultKeys;
     if (keysToRun.length === 0) return;
 
@@ -451,17 +478,24 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
       return;
     }
 
+    if (!keysOverride && (vaultGrantsState === 'error' || vaultGrantsState === 'loading')) {
+      setVaultBatchError('读不到现有授权，请先点击重新读取后再授权');
+      return;
+    }
+
     const limErr = batchLimitErrorText(keysToRun.length, 1);
     if (limErr) {
       setVaultBatchError(limErr);
       return;
     }
 
+    const effectiveTtl = keysOverride ? (ttlOverride ?? null) : vaultTtlSeconds;
     const previewSnapshot = previewBatchSecretGrants(keysToRun, [currentVaultTarget], [currentVaultTarget], vaultGrants);
-    if (!keysOverride && previewSnapshot.toCreate === 0) return;
+    if (!keysOverride && vaultGrantsState === 'ready' && previewSnapshot.toCreate === 0) return;
 
     vaultBusyLock.current = true;
     setVaultBatchBusy(true);
+    setShowVaultSuccessRows(false);
     setVaultBatchProgress(`正在授权 ${keysToRun.length} 把密钥…`);
     setVaultBatchError(null);
     setVaultBatchOutcome(null);
@@ -471,7 +505,7 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
         {
           vaultKeys: keysToRun,
           targets: [currentVaultTarget],
-          ...(vaultTtlSeconds ? { ttlSeconds: vaultTtlSeconds } : {}),
+          ttlSeconds: effectiveTtl,
         },
         undefined,
         {
@@ -482,27 +516,43 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
         },
       );
       if (!mounted.current) return;
+
+      let workingResults: BatchSecretGrantCellResult[] = execRes.ok
+        ? [...execRes.results]
+        : (execRes.partial ? [...execRes.partial.results] : []);
       if (!execRes.ok) {
         setVaultBatchError(execRes.error);
-        if (execRes.partial) {
-          setVaultBatchOutcome({
-            summary: execRes.partial.summary,
-            results: execRes.partial.results,
-            drift: detectBatchResultDrift(previewSnapshot, execRes.partial.summary),
-          });
-        }
-        return;
+        if (!execRes.partial) return;
       }
 
-      const drift = detectBatchResultDrift(previewSnapshot, execRes.summary);
-      setVaultBatchOutcome({ summary: execRes.summary, results: execRes.results, drift });
-      // 仅对本轮新建且为旧版目标的格做兼容推送（已有不变项绝不重复写）。
-      const legacyCells = extractLegacyCellsForFallback(execRes.results);
-      for (const cell of legacyCells) {
-        if (!mounted.current) break;
-        setVaultBatchProgress(`正在同步旧版节点（${cell.vault_key}）…`);
-        await runWrite({ action: 'put', key: cell.vault_key, fromVault: true });
+      // 契约第 7 条：旧版目标兼容推送结果逐格回写，推送失败绝不计入新增。
+      const legacyCells = extractLegacyCellsForFallback(workingResults);
+      if (legacyCells.length > 0) {
+        const failedLegacyKeys = new Set<string>();
+        for (const cell of legacyCells) {
+          if (!mounted.current) break;
+          setVaultBatchProgress(`正在同步旧版节点（${cell.vault_key}）…`);
+          const ok = await runWrite({ action: 'put', key: cell.vault_key, fromVault: true });
+          if (!ok) failedLegacyKeys.add(cell.vault_key);
+        }
+        if (failedLegacyKeys.size > 0) {
+          workingResults = workingResults.map(c =>
+            c.legacy && failedLegacyKeys.has(c.vault_key)
+              ? { ...c, ok: false, created: false, error: 'legacy_push_failed', message: '旧版节点推送未确认，请重试' }
+              : c,
+          );
+        }
       }
+
+      const finalSummary = summarizeBatchResults(workingResults);
+      const drift = Boolean(!keysOverride && vaultGrantsState === 'ready' && !execRes.reconciled && detectBatchResultDrift(previewSnapshot, finalSummary));
+      setVaultBatchOutcome({
+        summary: finalSummary,
+        results: workingResults,
+        drift,
+        ttlSeconds: effectiveTtl,
+        hasUncertain: execRes.hasUncertain === true,
+      });
       if (mounted.current) {
         refreshVaultCatalog();
         void loadList();
@@ -514,7 +564,36 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
         setVaultBatchProgress(null);
       }
     }
-  }, [cfg, currentVaultTarget, refreshVaultCatalog, selectedVaultKeys, t, vaultAliasInput, vaultBatchBusy, vaultGrants, vaultTtlSeconds, writing]);
+  }, [cfg, currentVaultTarget, refreshVaultCatalog, selectedVaultKeys, t, vaultAliasInput, vaultBatchBusy, vaultGrants, vaultGrantsState, vaultTtlSeconds, writing]);
+
+  const reconcileVaultBatchOutcome = useCallback(async () => {
+    if (!currentVaultTarget || !vaultBatchOutcome || vaultBatchBusy) return;
+    const uncertainCells = vaultBatchOutcome.results
+      .filter(r => r.reconciled === 'uncertain' || r.error === 'reconcile_uncertain')
+      .map(r => ({ vaultKey: r.vault_key, target: currentVaultTarget }));
+    if (uncertainCells.length === 0) return;
+    setVaultBatchBusy(true);
+    setVaultBatchProgress('正在重新核对服务端状态…');
+    try {
+      const rec = await reconcileUnknownBatchCells(cfg, uncertainCells);
+      if (!mounted.current) return;
+      const byKey = new Map(rec.results.map(r => [r.vault_key, r]));
+      const merged = vaultBatchOutcome.results.map(r => byKey.get(r.vault_key) ?? r);
+      const summary = summarizeBatchResults(merged);
+      setVaultBatchOutcome({
+        ...vaultBatchOutcome,
+        results: merged,
+        summary,
+        hasUncertain: rec.hasUncertain,
+      });
+      setVaultBatchError(rec.hasUncertain ? '暂时仍连不上服务端，请检查网络后再点「重新核对」' : null);
+    } finally {
+      if (mounted.current) {
+        setVaultBatchBusy(false);
+        setVaultBatchProgress(null);
+      }
+    }
+  }, [cfg, currentVaultTarget, vaultBatchBusy, vaultBatchOutcome]);
 
   const displayedKeys = snapshot ? mergeNodeSecretKeys(snapshot.keys, independentSnap?.keys ?? []) : [];
   const formEditable = secretFormEditable({ writing, hardBlock });
@@ -531,8 +610,13 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
     outlineStyle: 'none',
   }) as any;
   const isCustomSingleAlias = Boolean(singleSelectedVaultKey && vaultAliasInput.trim() && vaultAliasInput.trim() !== singleSelectedVaultKey);
-  const vaultNothingToCreate = Boolean(vaultPreview && vaultPreview.toCreate === 0 && !isCustomSingleAlias);
-  const vaultSubmitDisabled = saveDisabled || vaultBatchBusy || Boolean(vaultLimitError) || vaultNothingToCreate;
+  const vaultGrantsBlocked = !isCustomSingleAlias && (vaultGrantsState === 'error' || vaultGrantsState === 'loading');
+  const vaultNothingToCreate = Boolean(vaultGrantsState === 'ready' && vaultPreview && vaultPreview.toCreate === 0 && !isCustomSingleAlias);
+  const vaultSubmitDisabled = saveDisabled || vaultBatchBusy || vaultGrantsBlocked || Boolean(vaultLimitError) || vaultNothingToCreate;
+  const vaultOutcomePartitioned = useMemo(
+    () => (vaultBatchOutcome ? partitionAndSortBatchResults(vaultBatchOutcome.results) : { attentionRows: [], successRows: [] }),
+    [vaultBatchOutcome],
+  );
   const visibleConfirmVaultKeys = showAllVaultConfirmKeys ? selectedVaultKeys : selectedVaultKeys.slice(0, 8);
   const hiddenConfirmVaultKeyCount = Math.max(0, selectedVaultKeys.length - visibleConfirmVaultKeys.length);
 
@@ -792,10 +876,23 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
                     </View>
                   ) : null}
 
-                  {vaultPreview ? (
+                  {vaultGrantsState === 'error' ? (
+                    <View testID="scoped-secret-vault-grants-error" style={{ padding: spacing.sm, borderRadius: radius.sm, borderWidth: 1, borderColor: colors.blocked, gap: 4 }}>
+                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <Text style={{ color: colors.failed, fontSize: type.small, fontWeight: '600' }}>读不到现有授权，请重试</Text>
+                        <Pressable onPress={refreshVaultCatalog}>
+                          <Text style={{ color: colors.accent, fontSize: type.small }}>重新读取</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  ) : vaultGrantsState === 'loading' ? (
+                    <Text style={{ color: colors.textMuted, fontSize: type.small }}>正在读取现有授权…</Text>
+                  ) : vaultPreview ? (
                     <View style={{ padding: spacing.sm, borderRadius: radius.sm, backgroundColor: colors.subtleFill }}>
                       <Text testID="scoped-secret-vault-preview" style={{ color: colors.text, fontSize: type.small, fontWeight: '600', lineHeight: 19 }}>
-                        {formatBatchConfirmSummary(vaultPreview)}
+                        {vaultGrantsState === 'unsupported'
+                          ? `即将以旧版兼容模式授权 ${selectedVaultKeys.length} 把密钥`
+                          : formatBatchConfirmSummary(vaultPreview)}
                       </Text>
                     </View>
                   ) : null}
@@ -826,11 +923,13 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
                       <Text style={buttonTextStyle('primary')}>
                         {vaultBatchBusy
                           ? '授权中…'
-                          : vaultNothingToCreate && vaultPreview
-                            ? formatBatchDisabledSubmitLabel(vaultPreview)
-                            : singleSelectedVaultKey
-                              ? `确认授权 ${singleSelectedVaultKey}${isCustomSingleAlias ? ` → ${vaultAliasInput.trim()}` : ''}`
-                              : `确认授权（新增 ${vaultPreview?.toCreate ?? selectedVaultKeys.length} 项）`}
+                          : vaultGrantsState === 'error' && !isCustomSingleAlias
+                            ? '读不到现有授权'
+                            : vaultNothingToCreate && vaultPreview
+                              ? formatBatchDisabledSubmitLabel(vaultPreview)
+                              : singleSelectedVaultKey
+                                ? `确认授权 ${singleSelectedVaultKey}${isCustomSingleAlias ? ` → ${vaultAliasInput.trim()}` : ''}`
+                                : `确认授权（新增 ${vaultPreview?.toCreate ?? selectedVaultKeys.length} 项）`}
                       </Text>
                     </Pressable>
                     <ScopedActionButton
@@ -859,18 +958,42 @@ function Page({ cfg, daemonId, nodeId, nodeRuntimeVersion, nodeSecretsCapable, s
                       vaultBatchOutcome.summary.not_attempted > 0 ? `没来得及做 ${vaultBatchOutcome.summary.not_attempted}` : null,
                     ].filter(Boolean).join(' · ') || '本次没有新增授权'}
                   </Text>
-                  {vaultBatchOutcome.results.map((c, idx) => (
-                    <Text key={`${c.vault_key}-${idx}`} style={{ color: c.ok ? colors.textSecondary : (c.error === 'target_env_conflict' ? colors.blocked : colors.failed), fontSize: type.small }}>
+                  {vaultOutcomePartitioned.attentionRows.map((c, idx) => (
+                    <Text key={`att-${c.vault_key}-${idx}`} style={{ color: c.error === 'target_env_conflict' || c.error === 'not_attempted' || c.reconciled === 'uncertain' ? colors.blocked : colors.failed, fontSize: type.small }}>
                       · {c.vault_key}：{batchCellOutcomeLabel(c)}
                     </Text>
                   ))}
-                  {vaultRetryable && vaultRetryable.count > 0 ? (
+                  {vaultOutcomePartitioned.successRows.length > 0 ? (
+                    <Pressable onPress={() => setShowVaultSuccessRows(v => !v)}>
+                      <Text style={{ color: colors.running, fontSize: type.small }}>
+                        成功 {vaultOutcomePartitioned.successRows.length} 项（{showVaultSuccessRows ? '收起' : '展开'}）
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  {showVaultSuccessRows ? vaultOutcomePartitioned.successRows.map((c, idx) => (
+                    <Text key={`ok-${c.vault_key}-${idx}`} style={{ color: colors.textSecondary, fontSize: type.small }}>
+                      · {c.vault_key}：{batchCellOutcomeLabel(c)}
+                    </Text>
+                  )) : null}
+                  {vaultBatchOutcome.hasUncertain ? (
                     <ScopedActionButton
-                      title={`重试失败的 ${vaultRetryable.count} 项`}
-                      testID="scoped-secret-vault-retry"
+                      title="重新核对"
+                      testID="scoped-secret-vault-reconcile"
                       disabled={vaultBatchBusy}
-                      press={() => void applyVaultBatchGrant(vaultRetryable.vaultKeys)}
+                      press={() => void reconcileVaultBatchOutcome()}
                     />
+                  ) : vaultRetryable && vaultRetryable.count > 0 ? (
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexWrap: 'wrap' }}>
+                      <ScopedActionButton
+                        title={`重试失败的 ${vaultRetryable.count} 项`}
+                        testID="scoped-secret-vault-retry"
+                        disabled={vaultBatchBusy}
+                        press={() => void applyVaultBatchGrant(vaultRetryable.vaultKeys, vaultBatchOutcome.ttlSeconds)}
+                      />
+                      <Text style={{ color: colors.textMuted, fontSize: 12 }}>
+                        沿用原有效期：{formatTtlLabel(vaultBatchOutcome.ttlSeconds)}
+                      </Text>
+                    </View>
                   ) : null}
                 </View>
               ) : null}

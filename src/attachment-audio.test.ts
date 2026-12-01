@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { readFileSync } from 'node:fs';
+import ts from 'typescript';
 import {
   activeAudioPlaybackId,
   audioMimeFor,
@@ -135,6 +136,25 @@ const sched = read('./ScheduleRunResult.tsx');
 const nativeAudio = read('./AuthedAudio.tsx');
 const desktopAudio = read('./AttachmentAudioDesktop.tsx');
 const audioCard = read('./AttachmentAudioCard.tsx');
+// Execute the production pure formatter without loading the native UI runtime.
+const cardAst = ts.createSourceFile('AttachmentAudioCard.tsx', audioCard, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const formatter = cardAst.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'measuredAudioName');
+assert.ok(formatter, 'production filename formatter exists');
+const formatterModule = { exports: {} as { measuredAudioName: (name: string, width: number, measure: (text: string) => number) => string } };
+const formatterJs = ts.transpileModule(formatter.getText(cardAst), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+new Function('exports', formatterJs)(formatterModule.exports);
+const fitName = formatterModule.exports.measuredAudioName;
+const measure = (text: string) => Array.from(text).reduce((width, char) => width + (/[^\x00-\x7f]/.test(char) ? 14 : 7), 0);
+assert.equal(fitName('试听.mp3', 200, measure), '试听.mp3', 'short name is untouched');
+assert.equal(fitName('name.mp3', 0, measure), 'name.mp3', 'unmeasured title preserves original');
+for (const name of ['seedaudio15_3_cinematic_dialogue.mp3', '中文很长的音频文件名称.mp3', '🎵🎧🎵🎧🎵🎧录音.mp3']) {
+  const compact = fitName(name, 112, measure);
+  assert.ok(compact.includes('…') && compact.endsWith('.mp3'), 'long title retains continuous extension');
+  assert.ok(measure(compact) <= 112, 'measured result fits available width');
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(compact), 'emoji surrogate pair is never split');
+  assert.equal(fitName(name, 1000, measure), name, 'resizing restores full title');
+}
+assert.ok(!fitName('abcdefghijklmnopqrstuvwxyz', 70, measure).includes('.'), 'extensionless name gets no invented suffix');
 const recorder = read('./useVoiceRecorder.ts');
 
 assert.ok(chat.includes('a.isAudio && a.needsAuth && Platform.OS !== \'web\' ? (') && chat.includes('<AuthedAudio'));

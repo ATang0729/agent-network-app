@@ -606,5 +606,23 @@ await check('10. result list sorts failures/not_attempted/conflicts first, folds
   assert(paneSrc.includes('hub-batch-success-toggle'), 'must fold successes behind collapsible toggle');
 });
 
+// ── 11. ScopedSecretsSection 按钮提升至模块级防 blur 吞点击 + scopedSecrets 界面零 Daemon 术语 ──
+await check('11. ScopedActionButton stays hoisted outside Page (blur-safe) and scopedSecrets copy uses 所属机器/这台机器 without Daemon', () => {
+  const scopedSrc = readFileSync(new URL('./ScopedSecretsSection.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const btnDeclIdx = scopedSrc.indexOf('function ScopedActionButton(');
+  const pageDeclIdx = scopedSrc.indexOf('function Page(');
+  assert(btnDeclIdx >= 0 && pageDeclIdx > btnDeclIdx, 'ScopedActionButton MUST be declared at module scope before Page() so input onBlur never remounts it');
+  assert(!scopedSrc.slice(pageDeclIdx).includes('const Button ='), 'must not define inline Button component inside Page()');
+
+  const i18nSrc = readFileSync(new URL('./i18n-scoped-secrets.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  // Strip key names before ':' so only user-facing strings are checked for Daemon jargon
+  const valuesOnly = i18nSrc.replace(/'scopedSecrets\.[^']+'\s*:/g, '');
+  assert(!/\bdaemon\b/i.test(valuesOnly), `scopedSecrets UI copy must not expose Daemon jargon:\n${valuesOnly}`);
+  assert(i18nSrc.includes('所属机器已确认保存') && i18nSrc.includes('这台机器') && i18nSrc.includes('不依赖所属机器'));
+
+  const driveSrc = readFileSync(new URL('../tests/scoped-secrets/drive.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  assert(driveSrc.includes('page.mouse.down()') && driveSrc.includes('page.mouse.up()'), 'drive.mjs must cover real mouse.down -> blur -> mouse.up click regression');
+});
+
 console.log(`${passed}/${passed + failed} secret-group-batch-contracts checks passed`);
 if (failed > 0) process.exit(1);

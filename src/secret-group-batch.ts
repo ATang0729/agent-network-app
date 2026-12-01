@@ -2079,10 +2079,10 @@ export type SingleKeyDrawerDistributeResult =
 
 /**
  * HubSecretsPane 单把抽屉分发执行器：
- *  1) 提交前强制 fetchSecretGrants(cfg) 实时重读快照（绝不依赖页面缓存）；
+ *  1) 提交前强制 fetchSecretGrants(cfg) 实时重读快照（绝不依赖页面缓存）；快照读失败（非 unsupported）时直接返回「读不到现有授权，请重试」（0 POST、0 DELETE，不分限时/永久）；
  *  2) 选了限时、槽位上已有有效授权、且目标不是 grantsCapable === true 且未确认的，提交前即排除（0 POST、0 DELETE，原授权不动）；
  *  3) 若 POST 返回未确认旧版目标且带限时有效期，仅撤销「严格不在提交前快照里的 grant_id」；
- *     快照读失败或 grant_id 出现在提交前快照中时一条都不撤，按 legacy_no_expiry_cleanup_failed 提示。
+ *     grant_id 在提交前快照中出现过时绝不撤销，按 legacy_no_expiry_cleanup_failed 提示。
  */
 export async function executeSingleKeyDrawerDistribute(
   cfg: HubConfig,
@@ -2093,7 +2093,7 @@ export async function executeSingleKeyDrawerDistribute(
   const preExcludedResults: VaultDistributeItemResult[] = [];
   let legacyFallbackTargets: VaultDistributeTarget[] = [...input.targets];
   const createdGrantByTargetId = new Map<string, SecretGrantRecord>();
-  let preSnapshotGrantIds: Set<string> | null = null;
+  const preSnapshotGrantIds = new Set<string>();
   let modernCount = 0;
 
   if (input.grantsSupported) {
@@ -2115,12 +2115,14 @@ export async function executeSingleKeyDrawerDistribute(
         }
         skipGrantsPostForLegacyHub = true;
       } else {
-        // 快照读失败：记为 null，后续若拦下旧版目标绝不盲目撤销，按 cleanup_failed 提示
-        preSnapshotGrantIds = null;
+        return {
+          ok: false,
+          error: '读不到现有授权，请重试',
+          results: [],
+        };
       }
     } else {
       const now = input.nowMs ?? Date.now();
-      preSnapshotGrantIds = new Set<string>();
       const preActiveSlotByTargetId = new Map<string, SecretGrantRecord>();
       for (const g of preSnapRes.grants) {
         if (g.grant_id) preSnapshotGrantIds.add(g.grant_id);
@@ -2223,9 +2225,9 @@ export async function executeSingleKeyDrawerDistribute(
       const createdGrant = createdGrantByTargetId.get(t.id);
       let cleanupFailed = false;
       if (createdGrant?.grant_id) {
-        const canSafelyRevoke = preSnapshotGrantIds !== null && !preSnapshotGrantIds.has(createdGrant.grant_id);
+        const canSafelyRevoke = !preSnapshotGrantIds.has(createdGrant.grant_id);
         if (!canSafelyRevoke) {
-          // 读不到快照或 grant_id 在提交前快照中已存在：绝不撤销，按 cleanup_failed 提示
+          // grant_id 在提交前快照中已存在：绝不撤销，按 cleanup_failed 提示
           cleanupFailed = true;
         } else {
           const revRes = await revokeSecretGrantApi(cfg, createdGrant.grant_id);
@@ -2235,8 +2237,6 @@ export async function executeSingleKeyDrawerDistribute(
           if (!revRes.ok) cleanupFailed = true;
           else anyRevoked = true;
         }
-      } else if (preSnapshotGrantIds === null) {
-        cleanupFailed = true;
       }
       blockedResults.push({
         targetId: t.id,

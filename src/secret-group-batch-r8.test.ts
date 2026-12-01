@@ -256,8 +256,8 @@ await check('R8-2 (b). Single-key drawer with no prior grant + 24h + capability-
   }
 });
 
-// ── R8-3 (c): 快照读失败 (500) + 选 24 小时 + 能力未知 -> DELETE 0 + cleanup_failed 提示 ──
-await check('R8-3 (c). Single-key drawer never revokes when pre-submit snapshot GET fails (DELETE 0, cleanup_failed copy)', async () => {
+// ── R8-3 (c): 快照读失败 (500) -> 无论限时/永久均直接返回「读不到现有授权，请重试」，POST 0、DELETE 0 ──
+await check('R8-3 (c). Single-key drawer aborts before POST when pre-submit snapshot GET fails (POST 0, DELETE 0, both finite TTL and permanent)', async () => {
   const execFn = (batchMod as any).executeSingleKeyDrawerDistribute;
   assert.equal(typeof execFn, 'function', 'must export executeSingleKeyDrawerDistribute');
 
@@ -267,24 +267,26 @@ await check('R8-3 (c). Single-key drawer never revokes when pre-submit snapshot 
   try {
     const cfg: HubConfig = { serverUrl: hub.baseUrl, token: 'utok_r8_3', profileId: 'p_r8_3', networkId: 'net_r8' };
     const nUnk = makeTarget('n_unk', 'node', '能力未知节点');
-    const ctrl = new AbortController();
 
-    const res = await execFn(cfg, {
-      vaultKey: 'K1',
-      targetEnvName: 'K1',
-      targets: [nUnk],
-      ttlSeconds: 86_400,
-      grantsSupported: true,
-      confirmedLegacyTargetIds: [],
-      signal: ctrl.signal,
-    });
+    for (const ttlSeconds of [86_400, null]) {
+      const res = await execFn(cfg, {
+        vaultKey: 'K1',
+        targetEnvName: 'K1',
+        targets: [nUnk],
+        ttlSeconds,
+        grantsSupported: true,
+        confirmedLegacyTargetIds: [],
+        signal: new AbortController().signal,
+      });
 
-    assert.equal(sim.stats.getCount, 1);
-    assert.equal(sim.stats.deleteIds.length, 0, 'when snapshot GET fails, MUST issue 0 DELETEs');
-    assert.equal(res.ok, true);
-    assert.equal(res.results[0].ok, false);
-    assert.equal(res.results[0].errorKind, 'legacy_no_expiry_cleanup_failed');
-    assert.equal(res.results[0].message, '这个节点不支持自动到期。授权记录没撤掉，请在授权列表里取消后再试');
+      assert.equal(sim.stats.postCount, 0, `when snapshot GET fails (ttl=${ttlSeconds}), MUST issue 0 POSTs`);
+      assert.equal(sim.stats.deleteIds.length, 0, `when snapshot GET fails (ttl=${ttlSeconds}), MUST issue 0 DELETEs`);
+      assert.equal(sim.grants.get('g_perm_c')?.expires_at, null, 'pre-existing permanent grant expires_at must stay untouched');
+      assert.equal(res.ok, false);
+      assert.equal(res.error, '读不到现有授权，请重试');
+      assert.deepEqual(res.results, []);
+    }
+    assert.equal(sim.stats.getCount, 2);
   } finally {
     await hub.close();
   }

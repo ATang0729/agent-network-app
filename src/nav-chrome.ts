@@ -22,7 +22,7 @@ export type NavChrome = 'rail' | 'bottomTabs' | 'none';
  * existed; login never had navigation.
  */
 export const PHONE_LEAF_SCREENS: readonly string[] = [
-  'login', 'chat', 'dm', 'group', 'nodeInfo', 'nodeDetail', 'picker', 'wizard', 'taskDetail', 'logs', 'serverDaemon',
+  'login', 'chat', 'dm', 'group', 'nodeInfo', 'nodeDetail', 'picker', 'wizard', 'taskDetail', 'logs', 'serverDaemon', 'hubTokens', 'hubEnv',
 ];
 
 /**
@@ -55,6 +55,15 @@ export const PHONE_SETTINGS_SERVER_ENTRY = { key: 'server', label: 'Hub', icon: 
 /** Where back (on-screen arrow or system back) goes from a screen pushed from 设置; null = not one. */
 export function phoneSettingsBackTarget(layout: AppLayout, screenName: string): 'settings' | null {
   return layout === 'phone' && PHONE_SETTINGS_PUSHED_SCREENS.includes(screenName) ? 'settings' : null;
+}
+
+/** Pages pushed from 服务器: where back (on-screen arrow or system back) goes; null = not one. */
+export function serverLeafBackTarget(screen: { name: string; back?: unknown }): 'server' | 'hubEnv' | null {
+  switch (screen.name) {
+    case 'hubTokens': return screen.back === 'hubEnv' ? 'hubEnv' : 'server';
+    case 'logs': case 'serverDaemon': case 'hubEnv': case 'hubProviders': return 'server';
+    default: return null;
+  }
 }
 
 /** Tab-level screens that can push an in-page second-level page (and report it to App). */

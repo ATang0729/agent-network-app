@@ -132,7 +132,7 @@ import { bumpLayoutGeneration } from './src/layout-handoff';
 import MobileNavRail from './src/MobileNavRail';
 import { comboFromEvent, shortcutAction, shortcutForCombo } from './src/shortcuts-model';
 import { isMacKeyboard, requestAgentSearchFocus, shortcutBindings, shortcutCaptureActive } from './src/shortcuts-store';
-import { contentWidthBesideRail, iconRailWidth, mobileRailWidth, navActiveKey, navChromeFor, phoneInPageLeaf, phoneSettingsBackTarget, railIconsOnly, railShowsBrand, screenForNavPress, agentTabReturnScreen, agentQueryScope, rememberAgentPane, type AgentPaneMemory } from './src/nav-chrome';
+import { contentWidthBesideRail, iconRailWidth, mobileRailWidth, navActiveKey, navChromeFor, phoneInPageLeaf, phoneSettingsBackTarget, serverLeafBackTarget, railIconsOnly, railShowsBrand, screenForNavPress, agentTabReturnScreen, agentQueryScope, rememberAgentPane, type AgentPaneMemory } from './src/nav-chrome';
 import { elevated, buttonStyle, buttonTextStyle } from './src/elevation';
 
 // #653 弱密码横幅在手机上出现的页面(各 tab 的首页)。
@@ -159,7 +159,7 @@ type Screen =
   | { name: 'nodeDetail'; alias: string }  // issue #8 row 4 (V1) — 会话行菜单「节点详情」(以前是直接长按); back returns to agents
   | { name: 'logs' }                        // row 6 — network event stream leaf reached from Server tab; back returns to server
   | { name: 'hubSkills' }                   // 服务器管理侧栏 · Hub SKILLS（真实 GET /api/skills）
-  | { name: 'hubTokens' }                   // 服务器管理侧栏 · Hub API 密钥库
+  | { name: 'hubTokens'; back?: 'hubEnv' }                   // 服务器管理侧栏 · Hub API 密钥库
   | { name: 'hubEnv' }                      // 服务器管理侧栏 · Hub 环境变量/密钥名（真实 GET /api/secrets；只显示名字）
   | { name: 'hubProviders' }                // 当前网络的真实 Hub Provider 配置及显式 Daemon 下发
   | { name: 'picker' }       // #338 RFC-026 §9.4 host_supervisor picker (modal-style, back returns to agents)
@@ -878,8 +878,9 @@ function AppRoot() {
       }
       // logs is a full-screen leaf under the Server tab — hardware back
       // returns to Server, not skipping past to Agents.
-      if (screen.name === 'logs' || screen.name === 'serverDaemon') {
-        setScreen({ name: 'server' });
+      const serverBack = serverLeafBackTarget(screen);
+      if (serverBack) {
+        setScreen({ name: serverBack } as Screen);
         return true;
       }
       if (screen.name === 'nodeInfo') {
@@ -1319,10 +1320,16 @@ function AppRoot() {
                       onCreateNode={() => setScreen({ name: 'picker' })}
                       onOpenScheduled={() => setScreen({ name: 'scheduled' })}
                       onOpenProviders={() => setScreen({ name: 'hubProviders' })}
+                      onOpenSecrets={() => setScreen({ name: 'hubEnv' })}
+                      onOpenTokens={() => setScreen({ name: 'hubTokens' })}
                       onBack={phoneSettingsBackTarget(layout, screen.name) ? () => setScreen({ name: 'settings' }) : undefined}
                     />
                   ) : screen.name === 'hubProviders' || (screen.name === 'serverPending' && screen.tab === 'provider') ? (
                     <HubProviderManagementScreen cfg={cfg} onBack={() => setScreen({ name: 'server' })} />
+                  ) : screen.name === 'hubEnv' ? (
+                    <HubSecretsPane cfg={cfg} onBack={() => setScreen({ name: 'server' })} onOpenTokens={() => setScreen({ name: 'hubTokens', back: 'hubEnv' })} />
+                  ) : screen.name === 'hubTokens' ? (
+                    <HubTokenManagementScreen cfg={cfg} onBack={() => setScreen({ name: screen.back ?? 'server' } as Screen)} />
                   ) : screen.name === 'serverDaemon' ? (
                     <HubDaemonEntryScreen
                       cfg={cfg}

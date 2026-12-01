@@ -7,6 +7,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { Text, TextInput } from './ui-text';
+import { Ionicons } from './icons';
+import { PANE_BACK_TEST_ID } from './pane-header';
+import { useTranslation } from './i18n-react';
+import './i18n-chat';
+import './i18n-hub-token-management';
 import {
   createSecretGrantsApi,
   fetchHubNodes,
@@ -113,11 +118,14 @@ const makeStyles = () => StyleSheet.create({
   primaryBtnText: { color: colors.onAccent, fontSize: type.small, fontWeight: weight.strong },
 });
 
-export default function HubSecretsPane({ cfg, onOpenTokens }: {
+export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
   cfg: HubConfig;
+  /** 手机 / 平板:回到「服务器」。桌面由侧栏导航,不传。 */
+  onBack?: () => void;
   /** 跳到「Hub 令牌 · API 密钥库」—— 新增 / 替换密钥只在那里。不传就只显示说明文字。 */
   onOpenTokens?: () => void;
 }) {
+  const { t } = useTranslation();
   const [result, setResult] = useState<HubSecretsResult | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -358,12 +366,17 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
   return (
     <View testID="hub-secrets-pane" style={styles.root}>
       <View style={styles.header}>
-        <Text style={styles.title}>ANet Hub 环境变量 / 密钥</Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+          {onBack ? <Pressable testID={PANE_BACK_TEST_ID} accessibilityRole="button" accessibilityLabel={t('chat.back')} onPress={onBack} hitSlop={8}>
+            <Ionicons name="chevron-back" size={24} color={colors.text} />
+          </Pressable> : null}
+          <Text style={[styles.title, { flex: 1 }]}>{onBack ? t('hubToken.entryGrant') : 'ANet Hub 环境变量 / 密钥'}</Text>
+        </View>
         <Text style={styles.hint}>
-          这一页**只读**：只确认「配没配」并支持一键授权分发与吊销，值永远不会显示，也不能在这里新增或替换。
+          这一页只读：只确认「配没配」并支持一键授权分发与吊销，值永远不会显示，也不能在这里新增或替换。
         </Text>
       </View>
-      <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollInner}>
+      <ScrollView style={styles.scroll} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets contentContainerStyle={styles.scrollInner}>
         <Pressable
           testID="hub-secrets-open-tokens"
           accessibilityRole="button"
@@ -371,7 +384,7 @@ export default function HubSecretsPane({ cfg, onOpenTokens }: {
           disabled={!onOpenTokens}
           style={styles.entry}
         >
-          <Text style={styles.entryTitle}>添加 / 替换密钥 → Hub 令牌</Text>
+          <Text style={styles.entryTitle}>添加 / 替换密钥 → {onBack ? t('hubToken.entryVault') : 'Hub 令牌'}</Text>
           <Text style={styles.entryHint}>
             密钥的写入与删除在「Hub 令牌 · API 密钥库」（仅网络所有者 Owner）；本页的只读回读与授权分发需网络所有者或管理员权限，看到下面没有的 key 可前往该页添加，替换密钥后已授权节点会自动滚动轮换。
           </Text>

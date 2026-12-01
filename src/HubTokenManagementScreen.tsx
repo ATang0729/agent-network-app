@@ -2,6 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, View, useWindowDimensions } from 'react-native';
 import { fetchSecretGrants, type HubConfig } from './api';
 import { Text, TextInput } from './ui-text';
+import { Ionicons } from './icons';
+import { PANE_BACK_TEST_ID } from './pane-header';
+import './i18n-chat';
 import { deleteHubToken, readHubTokenDescriptions, readHubTokenNames, saveHubTokenDescription, saveHubTokenWithStatus } from './hub-token-management-api';
 import {
   descriptionLooksLikeSecret,
@@ -21,10 +24,10 @@ import './i18n-hub-token-management';
 import './i18n-provider-management';
 import { colors, spacing, radius, type } from './theme';
 
-export default function HubTokenManagementScreen({ cfg }: { cfg: HubConfig }) {
-  return <HubTokenPage key={JSON.stringify([cfg.serverUrl, cfg.networkId, cfg.token])} cfg={cfg} />;
+export default function HubTokenManagementScreen({ cfg, onBack }: { cfg: HubConfig; onBack?: () => void }) {
+  return <HubTokenPage key={JSON.stringify([cfg.serverUrl, cfg.networkId, cfg.token])} cfg={cfg} onBack={onBack} />;
 }
-function HubTokenPage({ cfg }: { cfg: HubConfig }) {
+function HubTokenPage({ cfg, onBack }: { cfg: HubConfig; onBack?: () => void }) {
   const { t } = useTranslation(); const wide = useWindowDimensions().width >= 1000;
   const [names, setNames] = useState<string[] | null>(null);
   const [ownerState, setOwnerState] = useState<'loading' | 'owner' | 'not_owner' | 'legacy_unknown' | 'error'>('loading');
@@ -206,10 +209,13 @@ function HubTokenPage({ cfg }: { cfg: HubConfig }) {
     </Pressable>;
   const card = { flex: 1, backgroundColor: colors.card, borderRadius: radius.lg, padding: spacing.lg, gap: spacing.md };
   const statusDisplay = noteText || (note ? t(note) : '');
-  return <ScrollView testID="hub-tokens-real" style={{ flex: 1, backgroundColor: colors.bg }} keyboardShouldPersistTaps="handled"
+  return <ScrollView testID="hub-tokens-real" style={{ flex: 1, backgroundColor: colors.bg }} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets
     contentContainerStyle={{ padding: spacing.xl, gap: spacing.lg }}>
     <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: spacing.md }}>
-      <Text style={{ color: colors.text, fontSize: type.title, fontWeight: '600' }}>{t('hubToken.title')}</Text>
+      {onBack ? <Pressable testID={PANE_BACK_TEST_ID} accessibilityRole="button" accessibilityLabel={t('chat.back')} onPress={onBack} hitSlop={8}>
+        <Ionicons name="chevron-back" size={24} color={colors.text} />
+      </Pressable> : null}
+      <Text style={{ flex: 1, color: colors.text, fontSize: type.title, fontWeight: '600' }}>{t(onBack ? 'hubToken.entryVault' : 'hubToken.title')}</Text>
       {button('hubToken.refresh', () => void refresh(), busy, false, 'hub-token-refresh')}
     </View>
     <Text style={{ color: colors.textSecondary }}>{t('hubToken.boundary')}</Text>

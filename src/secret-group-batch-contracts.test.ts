@@ -256,8 +256,8 @@ await check('3. session isolates accounts, clears on switch/logout, and rejects 
 
 // ── 4. 现有授权读失败时严禁按 [] 算、必须禁点确认并提示重读 ──
 await check('4. unreadable existing grants disables confirm and never pretends empty []', () => {
-  const paneSrc = readFileSync(new URL('./HubSecretsPane.tsx', import.meta.url), 'utf8');
-  const scopedSrc = readFileSync(new URL('./ScopedSecretsSection.tsx', import.meta.url), 'utf8');
+  const paneSrc = readFileSync(new URL('./HubSecretsPane.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const scopedSrc = readFileSync(new URL('./ScopedSecretsSection.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   assert(paneSrc.includes('读不到现有授权，请重试'), 'HubSecretsPane must show unreadable-grants error copy');
   assert(scopedSrc.includes('读不到现有授权，请重试'), 'ScopedSecretsSection must show unreadable-grants error copy');
   // Must explicitly distinguish 'error' vs 'unsupported', keep allGrants=null on error, and block submit

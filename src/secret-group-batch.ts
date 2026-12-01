@@ -28,6 +28,8 @@ export const MAX_BATCH_CELLS = 200;
 export const MAX_TOTAL_BATCH_CELLS = 2000;
 export const DEFAULT_409_RETRY_DELAY_MS = 2000;
 export const DEFAULT_409_MAX_RETRIES = 3;
+/** Hub 批量写入最长约 20 秒；断网/超时后距提交不足 25 秒时，未查到生效的格子先标「还不确定」。 */
+export const RECONCILE_SETTLE_WINDOW_MS = 25_000;
 
 export const ALL_GROUPS_FILTER = '__all__';
 export const UNGROUPED_FILTER = '__ungrouped__';
@@ -402,11 +404,19 @@ export function detectBatchResultDrift(
 }
 
 export function batchCellOutcomeLabel(cell: BatchSecretGrantCellResult): string {
+  if (cell.reconciled === 'created') {
+    if (cell.reconcileLegacyUnknown) return '已生效（本次新增；无法判断节点版本，请核对旧版兼容）';
+    return cell.legacy ? '已生效（本次新增，旧版节点兼容推送）' : '已生效（本次新增）';
+  }
+  if (cell.reconciled === 'unchanged') {
+    return cell.inherited ? '已从所属机器继承，保持不变' : '已有授权，保持不变';
+  }
   if (cell.reconciled === 'applied') {
+    if (cell.reconcileLegacyUnknown) return '已生效（无法判断节点版本，请核对旧版兼容）';
     return '已生效（服务端已确认）';
   }
   if (cell.reconciled === 'uncertain' || cell.error === 'reconcile_uncertain') {
-    return '还不确定（请先重新核对）';
+    return cell.message || '还不确定（请先重新核对）';
   }
   if (cell.reconciled === 'not_applied' || cell.error === 'reconcile_not_applied') {
     return '没生效（可一键重试）';
@@ -460,12 +470,15 @@ export interface BatchCellGroup {
 export function summarizeBatchResults(results: readonly BatchSecretGrantCellResult[]): BatchSecretGrantSummary {
   let created = 0;
   let unchanged = 0;
+  let applied = 0;
   let conflicts = 0;
   let failed = 0;
   let not_attempted = 0;
   for (const r of results) {
     if (r.ok) {
-      if (r.created || r.reconciled === 'applied') created++;
+      if (r.created === true) created++;
+      else if (r.unchanged === true || r.reconciled === 'unchanged') unchanged++;
+      else if (r.reconciled === 'applied') applied++;
       else unchanged++;
     } else if (r.error === 'target_env_conflict' || r.reconciled === 'conflict') {
       conflicts++;
@@ -482,10 +495,41 @@ export function summarizeBatchResults(results: readonly BatchSecretGrantCellResu
     conflicts,
     failed,
     not_attempted,
+    ...(applied > 0 ? { applied } : {}),
   };
 }
 
-/** 按精确的 (vault_key, target) 组合提取可重试项：绝不笛卡尔积扩大范围，且排除「还不确定」项。 */
+/** 将重试或重新核对后的新结果合并回上一轮结果，保留上一轮已成功 / 不变 / 冲突的格子。 */
+export function mergeBatchRetryResults(
+  previousResults: readonly BatchSecretGrantCellResult[],
+  updatedResults: readonly BatchSecretGrantCellResult[],
+): BatchSecretGrantCellResult[] {
+  const bySig = new Map<string, BatchSecretGrantCellResult>();
+  for (const r of updatedResults) {
+    bySig.set(`${r.vault_key}|${r.target_type}:${r.target_id}`, r);
+  }
+  const seen = new Set<string>();
+  const merged: BatchSecretGrantCellResult[] = [];
+  for (const prev of previousResults) {
+    const sig = `${prev.vault_key}|${prev.target_type}:${prev.target_id}`;
+    seen.add(sig);
+    merged.push(bySig.get(sig) ?? prev);
+  }
+  for (const r of updatedResults) {
+    const sig = `${r.vault_key}|${r.target_type}:${r.target_id}`;
+    if (!seen.has(sig)) {
+      seen.add(sig);
+      merged.push(r);
+    }
+  }
+  return merged;
+}
+
+/**
+ * 按精确的 (vault_key, target) 组合提取可重试项：
+ *  - 绝不笛卡尔积扩大范围，且排除「还不确定」项；
+ *  - `legacy_push_failed` 项（服务端已授权、仅旧节点推送失败）拆到 legacyPushRetryCells，重试时只重做推送，不再重发授权。
+ */
 export function extractRetryableBatchCells(
   results: readonly BatchSecretGrantCellResult[],
   targetBySig?: ReadonlyMap<string, VaultDistributeTarget>,
@@ -495,6 +539,7 @@ export function extractRetryableBatchCells(
   count: number;
   notAttemptedOnly: boolean;
   cellGroups: BatchCellGroup[];
+  legacyPushRetryCells: BatchSecretGrantCellResult[];
 } {
   const retryCells = results.filter(
     r => !r.ok
@@ -502,17 +547,23 @@ export function extractRetryableBatchCells(
       && r.error !== 'reconcile_uncertain'
       && r.reconciled !== 'uncertain',
   );
+  const legacyPushRetryCells = retryCells.filter(r => r.error === 'legacy_push_failed');
+  const grantRetryCells = retryCells.filter(r => r.error !== 'legacy_push_failed');
+
   const keys = [...new Set(retryCells.map(r => r.vault_key))];
   const seenTargets = new Set<string>();
   const targets: Array<{ target_type: 'node' | 'daemon'; target_id: string }> = [];
-  const targetsPerKey = new Map<string, Map<string, VaultDistributeTarget>>();
-
   for (const c of retryCells) {
     const sig = `${c.target_type}:${c.target_id}`;
     if (!seenTargets.has(sig)) {
       seenTargets.add(sig);
       targets.push({ target_type: c.target_type, target_id: c.target_id });
     }
+  }
+
+  const targetsPerKey = new Map<string, Map<string, VaultDistributeTarget>>();
+  for (const c of grantRetryCells) {
+    const sig = `${c.target_type}:${c.target_id}`;
     let keyMap = targetsPerKey.get(c.vault_key);
     if (!keyMap) {
       keyMap = new Map();
@@ -548,7 +599,7 @@ export function extractRetryableBatchCells(
   }));
 
   const notAttemptedOnly = retryCells.length > 0 && retryCells.every(r => r.error === 'not_attempted');
-  return { vaultKeys: keys, targets, count: retryCells.length, notAttemptedOnly, cellGroups };
+  return { vaultKeys: keys, targets, count: retryCells.length, notAttemptedOnly, cellGroups, legacyPushRetryCells };
 }
 
 /** 将精确单元组切成符合单次 Hub 上限（≤50 把、≤100 目标、≤200 格）的顺序分段，不增加任何额外格。 */
@@ -606,25 +657,80 @@ export function partitionAndSortBatchResults(results: readonly BatchSecretGrantC
   return { attentionRows, successRows };
 }
 
-/** 仅提取本轮「新建立且为旧版目标」的单元，用于 Phase 1 兼容推送（已有不变项绝不触发）。 */
+/**
+ * 仅提取本轮「新建立或核对出已生效且为旧版目标」的单元，用于 Phase 1 兼容推送：
+ *  - 已有不变项（unchanged / reconciled === 'unchanged'）绝不触发；
+ *  - 核对出已生效的新建/无快照旧版节点（reconciled === 'created' | 'applied' 且 legacy === true）必须补推送。
+ */
 export function extractLegacyCellsForFallback(
   results: readonly BatchSecretGrantCellResult[],
 ): BatchSecretGrantCellResult[] {
-  return results.filter(r => r.ok === true && r.created === true && r.legacy === true);
+  return results.filter(
+    r => r.ok === true
+      && r.legacy === true
+      && r.unchanged !== true
+      && r.reconciled !== 'unchanged'
+      && (r.created === true || r.reconciled === 'created' || r.reconciled === 'applied'),
+  );
 }
 
-/** 当批量请求超时/断网、结果未知时，重读 Hub 现有授权并逐格核对「已生效 / 没生效 / 冲突 / 还不确定」。 */
+export interface ReconcileBatchCellsOptions {
+  /** 提交前读到的现有授权快照；传入时可精确区分「之前就有（unchanged）」与「本次新增（created）」，缺省则标「已生效」且不计入 created。 */
+  preSubmitGrants?: readonly SecretGrantRecord[] | null;
+  /** 本次提交发起时间戳（ms）；距提交不足 settleWindowMs（默认 25s）时，未查到的格子先标「还不确定」。 */
+  submittedAtMs?: number;
+  /** 可选当前时间戳覆盖（仅用于确定性单测）。 */
+  nowMs?: number;
+  /** Hub 批量写入结算等待窗口（默认 25000ms，Hub 最长 20s）。 */
+  settleWindowMs?: number;
+}
+
+function classifyGrantLegacyForTarget(
+  grant: SecretGrantRecord,
+  target: VaultDistributeTarget,
+): { legacy: boolean; legacyUnknown: boolean } {
+  if (target.kind === 'daemon') return { legacy: false, legacyUnknown: false };
+  if (grant.node_grants_capable === false) return { legacy: true, legacyUnknown: false };
+  if (grant.node_grants_capable === true) return { legacy: false, legacyUnknown: false };
+  return { legacy: false, legacyUnknown: true };
+}
+
+function wasActiveInSnapshot(
+  vaultKey: string,
+  target: VaultDistributeTarget,
+  beforeMap: ReadonlyMap<string, SecretGrantRecord>,
+): boolean {
+  const preDirect = beforeMap.get(`${target.kind}:${target.nodeId}:${vaultKey}`);
+  if (preDirect && preDirect.vault_key === vaultKey) return true;
+  if (target.kind === 'node' && target.daemonId) {
+    const preInherited = beforeMap.get(`daemon:${target.daemonId}:${vaultKey}`);
+    if (preInherited && preInherited.vault_key === vaultKey) return true;
+  }
+  return false;
+}
+
+/** 当批量请求超时/断网、结果未知时，重读 Hub 现有授权并逐格核对「本次新增 / 已有不变 / 已生效 / 没生效 / 冲突 / 还不确定」。 */
 export async function reconcileUnknownBatchCells(
   cfg: HubConfig,
   cells: ReadonlyArray<{ vaultKey: string; target: VaultDistributeTarget }>,
+  opts?: ReconcileBatchCellsOptions,
 ): Promise<{
   results: BatchSecretGrantCellResult[];
   hasUncertain: boolean;
+  reconcileReadyAt: number | null;
 }> {
+  const now = opts?.nowMs ?? Date.now();
+  const settleWindowMs = opts?.settleWindowMs ?? RECONCILE_SETTLE_WINDOW_MS;
+  const hubStillCouldBeWriting = opts?.submittedAtMs != null && (now - opts.submittedAtMs) < settleWindowMs;
+  const settleReadyAt = hubStillCouldBeWriting && opts?.submittedAtMs != null
+    ? opts.submittedAtMs + settleWindowMs
+    : null;
+
   const grantsRes = await fetchSecretGrants(cfg);
   if (!grantsRes.ok) {
     return {
       hasUncertain: true,
+      reconcileReadyAt: settleReadyAt,
       results: cells.map(({ vaultKey, target }) => ({
         vault_key: vaultKey,
         target_type: target.kind,
@@ -636,28 +742,57 @@ export async function reconcileUnknownBatchCells(
     };
   }
 
-  const now = Date.now();
-  const bySlot = new Map<string, SecretGrantRecord>();
-  for (const g of grantsRes.grants) {
-    if (isGrantActiveAt(g, now)) {
-      bySlot.set(`${g.target_type}:${g.target_id}:${g.target_env_name}`, g);
-    }
-  }
+  const bySlot = buildActiveGrantMap(grantsRes.grants, now);
+  const beforeMap = opts?.preSubmitGrants != null ? buildActiveGrantMap(opts.preSubmitGrants, now) : null;
 
   const results: BatchSecretGrantCellResult[] = [];
+  let hasUncertain = false;
+
   for (const { vaultKey, target } of cells) {
     const direct = bySlot.get(`${target.kind}:${target.nodeId}:${vaultKey}`);
     if (direct) {
       if (direct.vault_key === vaultKey) {
-        results.push({
-          vault_key: vaultKey,
-          target_type: target.kind,
-          target_id: target.nodeId,
-          ok: true,
-          created: true,
-          grant_id: direct.grant_id,
-          reconciled: 'applied',
-        });
+        if (beforeMap && wasActiveInSnapshot(vaultKey, target, beforeMap)) {
+          results.push({
+            vault_key: vaultKey,
+            target_type: target.kind,
+            target_id: target.nodeId,
+            ok: true,
+            created: false,
+            unchanged: true,
+            grant_id: direct.grant_id,
+            reconciled: 'unchanged',
+          });
+        } else {
+          const { legacy, legacyUnknown } = classifyGrantLegacyForTarget(direct, target);
+          if (beforeMap) {
+            results.push({
+              vault_key: vaultKey,
+              target_type: target.kind,
+              target_id: target.nodeId,
+              ok: true,
+              created: true,
+              unchanged: false,
+              grant_id: direct.grant_id,
+              reconciled: 'created',
+              ...(legacy ? { legacy: true } : {}),
+              ...(legacyUnknown ? { reconcileLegacyUnknown: true } : {}),
+            });
+          } else {
+            results.push({
+              vault_key: vaultKey,
+              target_type: target.kind,
+              target_id: target.nodeId,
+              ok: true,
+              created: false,
+              unchanged: false,
+              grant_id: direct.grant_id,
+              reconciled: 'applied',
+              ...(legacy ? { legacy: true } : {}),
+              ...(legacyUnknown ? { reconcileLegacyUnknown: true } : {}),
+            });
+          }
+        }
       } else {
         results.push({
           vault_key: vaultKey,
@@ -676,17 +811,31 @@ export async function reconcileUnknownBatchCells(
       const inherited = bySlot.get(`daemon:${target.daemonId}:${vaultKey}`);
       if (inherited) {
         if (inherited.vault_key === vaultKey) {
-          results.push({
-            vault_key: vaultKey,
-            target_type: 'node',
-            target_id: target.nodeId,
-            ok: true,
-            created: false,
-            unchanged: true,
-            inherited: true,
-            grant_id: inherited.grant_id,
-            reconciled: 'applied',
-          });
+          if (beforeMap && wasActiveInSnapshot(vaultKey, target, beforeMap)) {
+            results.push({
+              vault_key: vaultKey,
+              target_type: 'node',
+              target_id: target.nodeId,
+              ok: true,
+              created: false,
+              unchanged: true,
+              inherited: true,
+              grant_id: inherited.grant_id,
+              reconciled: 'unchanged',
+            });
+          } else {
+            results.push({
+              vault_key: vaultKey,
+              target_type: 'node',
+              target_id: target.nodeId,
+              ok: true,
+              created: beforeMap !== null,
+              unchanged: false,
+              inherited: true,
+              grant_id: inherited.grant_id,
+              reconciled: beforeMap !== null ? 'created' : 'applied',
+            });
+          }
         } else {
           results.push({
             vault_key: vaultKey,
@@ -702,17 +851,30 @@ export async function reconcileUnknownBatchCells(
         continue;
       }
     }
-    results.push({
-      vault_key: vaultKey,
-      target_type: target.kind,
-      target_id: target.nodeId,
-      ok: false,
-      error: 'reconcile_not_applied',
-      reconciled: 'not_applied',
-    });
+    if (hubStillCouldBeWriting) {
+      hasUncertain = true;
+      results.push({
+        vault_key: vaultKey,
+        target_type: target.kind,
+        target_id: target.nodeId,
+        ok: false,
+        error: 'reconcile_uncertain',
+        reconciled: 'uncertain',
+        message: '还不确定（服务端可能仍在写入，请 25 秒后再点「重新核对」）',
+      });
+    } else {
+      results.push({
+        vault_key: vaultKey,
+        target_type: target.kind,
+        target_id: target.nodeId,
+        ok: false,
+        error: 'reconcile_not_applied',
+        reconciled: 'not_applied',
+      });
+    }
   }
 
-  return { results, hasUncertain: false };
+  return { results, hasUncertain, reconcileReadyAt: hasUncertain ? settleReadyAt : null };
 }
 
 export interface BatchExecutionProgress {
@@ -730,6 +892,7 @@ export type BatchExecutionResult =
       usedFallback: boolean;
       reconciled?: boolean;
       hasUncertain?: boolean;
+      reconcileReadyAt?: number | null;
       summary: BatchSecretGrantSummary;
       results: BatchSecretGrantCellResult[];
       notified_count: number;
@@ -739,6 +902,8 @@ export type BatchExecutionResult =
       usedFallback: boolean;
       reconciled?: boolean;
       hasUncertain?: boolean;
+      reconcileReadyAt?: number | null;
+      stopped?: boolean;
       code: string;
       error: string;
       partial?: {
@@ -748,8 +913,28 @@ export type BatchExecutionResult =
       };
     };
 
-function sleepMs(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function sleepMs(
+  ms: number,
+  shouldStop?: () => boolean,
+  subscribeStop?: (cb: () => void) => () => void,
+): Promise<void> {
+  if (shouldStop?.()) return Promise.resolve();
+  return new Promise(resolve => {
+    let settled = false;
+    let unsub: (() => void) | undefined;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unsub?.();
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    if (subscribeStop) {
+      unsub = subscribeStop(finish);
+      if (shouldStop?.()) finish();
+    }
+  });
 }
 
 function expandGroupsToCells(groups: readonly BatchCellGroup[]): Array<{ vaultKey: string; target: VaultDistributeTarget }> {
@@ -831,8 +1016,7 @@ function classifyTargetAgainstGrants(
   return { kind: 'create' };
 }
 
-function buildActiveGrantMap(grants: readonly SecretGrantRecord[]): Map<string, SecretGrantRecord> {
-  const now = Date.now();
+function buildActiveGrantMap(grants: readonly SecretGrantRecord[], now = Date.now()): Map<string, SecretGrantRecord> {
   const bySlot = new Map<string, SecretGrantRecord>();
   for (const g of grants) {
     if (isGrantActiveAt(g, now)) {
@@ -842,16 +1026,23 @@ function buildActiveGrantMap(grants: readonly SecretGrantRecord[]): Map<string, 
   return bySlot;
 }
 
-/** 老 Hub 串行兼容路径：按精确 (vaultKey, targets) 顺序执行；单把遇 400/404 自动按目标逐个重发并在每次前重读授权。 */
+/** 老 Hub 串行兼容路径：按精确 (vaultKey, targets) 顺序执行；单把遇 400/404 自动按目标逐个重发并在每次前重读授权；登出/切号/切网后立即停发后续写请求。 */
 async function executeOldHubSequentialFallback(
   cfg: HubConfig,
   groups: readonly BatchCellGroup[],
   opts: {
     ttlSeconds?: number | null;
     timeoutMs?: number;
+    preSubmitGrants?: readonly SecretGrantRecord[] | null;
+    submittedAtMs?: number;
+    settleWindowMs?: number;
+    nowMs?: number;
   },
   signal?: AbortSignal,
-  hooks?: { onProgress?: (progress: BatchExecutionProgress) => void },
+  hooks?: {
+    onProgress?: (progress: BatchExecutionProgress) => void;
+    shouldStop?: () => boolean;
+  },
 ): Promise<BatchExecutionResult> {
   const perKeyTargets = new Map<string, VaultDistributeTarget[]>();
   for (const g of groups) {
@@ -877,8 +1068,12 @@ async function executeOldHubSequentialFallback(
   let notifiedCount = 0;
   let hasUncertain = false;
   let didReconcile = false;
+  let reconcileReadyAt: number | null = null;
 
   for (let kIdx = 0; kIdx < keyEntries.length; kIdx++) {
+    if (hooks?.shouldStop?.()) {
+      return { ok: false, usedFallback: true, stopped: true, code: 'stopped', error: '会话已切换，已停止后续授权' };
+    }
     const [vaultKey, targets] = keyEntries[kIdx];
     hooks?.onProgress?.({
       stage: 'fallback',
@@ -898,6 +1093,9 @@ async function executeOldHubSequentialFallback(
     }
 
     const grantsRes = await fetchSecretGrants(cfg);
+    if (hooks?.shouldStop?.()) {
+      return { ok: false, usedFallback: true, stopped: true, code: 'stopped', error: '会话已切换，已停止后续授权' };
+    }
     if (!grantsRes.ok) {
       if (grantsRes.unsupported) {
         for (const t of targets) {
@@ -927,7 +1125,17 @@ async function executeOldHubSequentialFallback(
     }
 
     if (toCreateTargets.length === 0) continue;
+    if (signal?.aborted || hooks?.shouldStop?.()) {
+      if (hooks?.shouldStop?.()) {
+        return { ok: false, usedFallback: true, stopped: true, code: 'stopped', error: '会话已切换，已停止后续授权' };
+      }
+      for (const t of toCreateTargets) {
+        results.push({ vault_key: vaultKey, target_type: t.kind, target_id: t.nodeId, ok: false, error: 'not_attempted' });
+      }
+      continue;
+    }
 
+    const reqSubmittedAt = opts.submittedAtMs ?? Date.now();
     const singleRes = await createSecretGrantsApi(
       cfg,
       {
@@ -969,6 +1177,9 @@ async function executeOldHubSequentialFallback(
     }
 
     if (singleRes.outcomeUnknown) {
+      if (hooks?.shouldStop?.()) {
+        return { ok: false, usedFallback: true, stopped: true, code: 'stopped', error: '会话已切换，已停止后续授权' };
+      }
       hooks?.onProgress?.({
         stage: 'reconciling',
         completed: results.length,
@@ -978,9 +1189,16 @@ async function executeOldHubSequentialFallback(
       const rec = await reconcileUnknownBatchCells(
         cfg,
         toCreateTargets.map(t => ({ vaultKey, target: t })),
+        {
+          preSubmitGrants: grantsRes.grants,
+          submittedAtMs: reqSubmittedAt,
+          settleWindowMs: opts.settleWindowMs,
+          nowMs: opts.nowMs,
+        },
       );
       didReconcile = true;
       if (rec.hasUncertain) hasUncertain = true;
+      if (rec.reconcileReadyAt) reconcileReadyAt = Math.max(reconcileReadyAt ?? 0, rec.reconcileReadyAt);
       results.push(...rec.results);
       continue;
     }
@@ -992,11 +1210,17 @@ async function executeOldHubSequentialFallback(
 
     if (canIsolatePerTarget) {
       for (const t of toCreateTargets) {
+        if (hooks?.shouldStop?.()) {
+          return { ok: false, usedFallback: true, stopped: true, code: 'stopped', error: '会话已切换，已停止后续授权' };
+        }
         if (signal?.aborted) {
           results.push({ vault_key: vaultKey, target_type: t.kind, target_id: t.nodeId, ok: false, error: 'not_attempted' });
           continue;
         }
         const freshGrantsRes = await fetchSecretGrants(cfg);
+        if (hooks?.shouldStop?.()) {
+          return { ok: false, usedFallback: true, stopped: true, code: 'stopped', error: '会话已切换，已停止后续授权' };
+        }
         if (!freshGrantsRes.ok) {
           if (freshGrantsRes.unsupported) {
             results.push({ vault_key: vaultKey, target_type: t.kind, target_id: t.nodeId, ok: true, created: true, legacy: true });
@@ -1017,7 +1241,11 @@ async function executeOldHubSequentialFallback(
           results.push(freshDecision.cell);
           continue;
         }
+        if (hooks?.shouldStop?.()) {
+          return { ok: false, usedFallback: true, stopped: true, code: 'stopped', error: '会话已切换，已停止后续授权' };
+        }
 
+        const oneSubmittedAt = opts.submittedAtMs ?? Date.now();
         const oneRes = await createSecretGrantsApi(
           cfg,
           {
@@ -1044,9 +1272,18 @@ async function executeOldHubSequentialFallback(
         } else if (oneRes.unsupported) {
           results.push({ vault_key: vaultKey, target_type: t.kind, target_id: t.nodeId, ok: true, created: true, legacy: true });
         } else if (oneRes.outcomeUnknown) {
-          const rec = await reconcileUnknownBatchCells(cfg, [{ vaultKey, target: t }]);
+          if (hooks?.shouldStop?.()) {
+            return { ok: false, usedFallback: true, stopped: true, code: 'stopped', error: '会话已切换，已停止后续授权' };
+          }
+          const rec = await reconcileUnknownBatchCells(cfg, [{ vaultKey, target: t }], {
+            preSubmitGrants: freshGrantsRes.grants,
+            submittedAtMs: oneSubmittedAt,
+            settleWindowMs: opts.settleWindowMs,
+            nowMs: opts.nowMs,
+          });
           didReconcile = true;
           if (rec.hasUncertain) hasUncertain = true;
+          if (rec.reconcileReadyAt) reconcileReadyAt = Math.max(reconcileReadyAt ?? 0, rec.reconcileReadyAt);
           results.push(...rec.results);
         } else {
           results.push({
@@ -1096,6 +1333,7 @@ async function executeOldHubSequentialFallback(
     usedFallback: true,
     ...(didReconcile ? { reconciled: true } : {}),
     ...(hasUncertain ? { hasUncertain: true } : {}),
+    ...(reconcileReadyAt ? { reconcileReadyAt } : {}),
     summary: summarizeBatchResults(results),
     results,
     notified_count: notifiedCount,
@@ -1105,9 +1343,10 @@ async function executeOldHubSequentialFallback(
 /**
  * 执行批量授权：
  *  1) 支持精确单元组（cellGroups，重试一格不多）与超过 200 格自动顺序分段（每段 ≤50 把、≤100 目标、≤200 格，总上限 2000 格，段间不并发）；
- *  2) 单段遇 409 batch_in_progress 自动等 2s 重试最多 3 次；
- *  3) 严格仅在 404 + error === 'not_found' 时回退到老 Hub 串行兼容模式（单把遇 400/404 按目标逐个重发并重读授权）；
- *  4) 请求超时/断网结果未知时，自动重读服务端授权按格核对「已生效 / 没生效 / 还不确定」，绝不直接报英文 Aborted。
+ *  2) 段间、409 等候后、老 Hub 逐把逐目标前均检查 shouldStop/signal，登出/切号/切网/清数据后立刻停止发新请求（已发出的段不中断）；
+ *  3) 多段遇 409 batch_in_progress 自动等 2s 重试最多 3 次；
+ *  4) 严格仅在 404 + error === 'not_found' 时回退到老 Hub 串行兼容模式（单把遇 400/404 按目标逐个重发并重读授权）；
+ *  5) 请求超时/断网结果未知时，对照提交前快照按格核对，距提交不足 25s 未查到生效项先标「还不确定」。
  */
 export async function executeBatchSecretGrantsWithFallback(
   cfg: HubConfig,
@@ -1120,10 +1359,16 @@ export async function executeBatchSecretGrantsWithFallback(
     timeoutMs?: number;
     retry409DelayMs?: number;
     max409Retries?: number;
+    preSubmitGrants?: readonly SecretGrantRecord[] | null;
+    submittedAtMs?: number;
+    settleWindowMs?: number;
+    nowMs?: number;
   },
   signal?: AbortSignal,
   hooks?: {
     onProgress?: (progress: BatchExecutionProgress) => void;
+    shouldStop?: () => boolean;
+    subscribeStop?: (cb: () => void) => () => void;
   },
 ): Promise<BatchExecutionResult> {
   const baseGroups: BatchCellGroup[] = input.cellGroups && input.cellGroups.length > 0
@@ -1159,6 +1404,16 @@ export async function executeBatchSecretGrantsWithFallback(
   let aggregatedNotified = 0;
 
   for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+    if (hooks?.shouldStop?.()) {
+      return {
+        ok: false,
+        usedFallback: false,
+        stopped: true,
+        code: 'stopped',
+        error: '会话已切换，已停止发送剩余批量授权',
+      };
+    }
+
     const chunk = chunks[cIdx];
     const chunkCells = chunk.vaultKeys.length * chunk.targets.length;
     hooks?.onProgress?.({
@@ -1197,6 +1452,7 @@ export async function executeBatchSecretGrantsWithFallback(
       };
     }
 
+    const chunkSubmittedAt = input.submittedAtMs ?? Date.now();
     let batchRes = await createSecretGrantsBatchApi(
       cfg,
       {
@@ -1210,7 +1466,7 @@ export async function executeBatchSecretGrantsWithFallback(
     );
 
     let retryAttempt = 0;
-    while (!batchRes.ok && batchRes.code === 'batch_in_progress' && chunks.length > 1 && retryAttempt < max409Retries && !signal?.aborted) {
+    while (!batchRes.ok && batchRes.code === 'batch_in_progress' && chunks.length > 1 && retryAttempt < max409Retries && !signal?.aborted && !hooks?.shouldStop?.()) {
       retryAttempt++;
       hooks?.onProgress?.({
         stage: 'submitting',
@@ -1218,12 +1474,10 @@ export async function executeBatchSecretGrantsWithFallback(
         total: totalCells,
         chunkIndex: cIdx + 1,
         chunkCount: chunks.length,
-        label: chunks.length > 1
-          ? `服务端正在处理上一批，${Math.max(1, Math.round(retry409DelayMs / 1000))} 秒后重试第 ${cIdx + 1}/${chunks.length} 批（第 ${retryAttempt}/${max409Retries} 次）…`
-          : `服务端正在处理另一笔授权，正在自动重试（第 ${retryAttempt}/${max409Retries} 次）…`,
+        label: `服务端正在处理上一批，${Math.max(1, Math.round(retry409DelayMs / 1000))} 秒后重试第 ${cIdx + 1}/${chunks.length} 批（第 ${retryAttempt}/${max409Retries} 次）…`,
       });
-      await sleepMs(retry409DelayMs);
-      if (signal?.aborted) break;
+      await sleepMs(retry409DelayMs, hooks?.shouldStop, hooks?.subscribeStop);
+      if (signal?.aborted || hooks?.shouldStop?.()) break;
       batchRes = await createSecretGrantsBatchApi(
         cfg,
         {
@@ -1237,6 +1491,16 @@ export async function executeBatchSecretGrantsWithFallback(
       );
     }
 
+    if (hooks?.shouldStop?.()) {
+      return {
+        ok: false,
+        usedFallback: false,
+        stopped: true,
+        code: 'stopped',
+        error: '会话已切换，已停止发送剩余批量授权',
+      };
+    }
+
     if (batchRes.ok) {
       aggregatedResults.push(...batchRes.results);
       aggregatedNotified += batchRes.notified_count;
@@ -1247,7 +1511,14 @@ export async function executeBatchSecretGrantsWithFallback(
       return executeOldHubSequentialFallback(
         cfg,
         baseGroups,
-        { ttlSeconds: input.ttlSeconds, timeoutMs: input.timeoutMs },
+        {
+          ttlSeconds: input.ttlSeconds,
+          timeoutMs: input.timeoutMs,
+          preSubmitGrants: input.preSubmitGrants,
+          submittedAtMs: input.submittedAtMs,
+          settleWindowMs: input.settleWindowMs,
+          nowMs: input.nowMs,
+        },
         signal,
         hooks,
       );
@@ -1263,7 +1534,21 @@ export async function executeBatchSecretGrantsWithFallback(
         label: '请求超时或连接中断，正在向服务端重新核对每项是否已生效…',
       });
       const currentCells = expandGroupsToCells([chunk]);
-      const rec = await reconcileUnknownBatchCells(cfg, currentCells);
+      const rec = await reconcileUnknownBatchCells(cfg, currentCells, {
+        preSubmitGrants: input.preSubmitGrants ?? null,
+        submittedAtMs: chunkSubmittedAt,
+        settleWindowMs: input.settleWindowMs,
+        nowMs: input.nowMs,
+      });
+      if (hooks?.shouldStop?.()) {
+        return {
+          ok: false,
+          usedFallback: false,
+          stopped: true,
+          code: 'stopped',
+          error: '会话已切换，已停止核对',
+        };
+      }
       aggregatedResults.push(...rec.results);
       for (let rem = cIdx + 1; rem < chunks.length; rem++) {
         for (const { vaultKey, target } of expandGroupsToCells([chunks[rem]])) {
@@ -1283,6 +1568,7 @@ export async function executeBatchSecretGrantsWithFallback(
           usedFallback: false,
           reconciled: true,
           hasUncertain: false,
+          reconcileReadyAt: null,
           summary,
           results: aggregatedResults,
           notified_count: aggregatedNotified,
@@ -1293,9 +1579,12 @@ export async function executeBatchSecretGrantsWithFallback(
         usedFallback: false,
         reconciled: true,
         hasUncertain: rec.hasUncertain,
+        reconcileReadyAt: rec.reconcileReadyAt,
         code: rec.hasUncertain ? 'outcome_uncertain' : 'reconciled_partial',
         error: rec.hasUncertain
-          ? '暂时连不上服务端，还不确定刚才的授权是否已生效，请联网后点击「重新核对」'
+          ? (rec.reconcileReadyAt
+            ? '服务端批量写入可能尚未结束（最长约 20 秒），请稍后点击「重新核对」确认剩余项'
+            : '暂时连不上服务端，还不确定刚才的授权是否已生效，请联网后点击「重新核对」')
           : '刚才请求超时，已向服务端核对每项状态：已生效的不会重复操作，没生效的可一键重试',
         partial: {
           summary,

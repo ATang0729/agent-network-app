@@ -2793,7 +2793,9 @@ export interface BatchSecretGrantCellResult {
   conflict_source?: 'node' | 'daemon';
   reason?: string;
   /** 超时/断网后重读服务端核对出的结果标记。 */
-  reconciled?: 'applied' | 'not_applied' | 'uncertain' | 'conflict';
+  reconciled?: 'created' | 'unchanged' | 'applied' | 'not_applied' | 'uncertain' | 'conflict';
+  /** 核对出已生效但服务端返回缺少节点能力字段，无法确认是否为旧版节点，需向用户列出提示。 */
+  reconcileLegacyUnknown?: boolean;
 }
 
 export interface BatchSecretGrantSummary {
@@ -2803,6 +2805,8 @@ export interface BatchSecretGrantSummary {
   conflicts: number;
   failed: number;
   not_attempted: number;
+  /** 无提交前快照时核对出「已生效」但无法区分新增/已有的条数（绝不计入 created）。 */
+  applied?: number;
 }
 
 export type CreateSecretGrantsBatchResult =

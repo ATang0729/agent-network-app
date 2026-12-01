@@ -1,21 +1,24 @@
 // #5924 PR C — 批量授权进程外会话存储（按账号 profileId/username + serverUrl + networkId 强隔离）：
 //   1) 持久化原次有效期 ttlSeconds 与精确目标信息：切页/返回回来后点重试严禁退回默认「永久」，且重试仅发精确失败格（一格不多）；
-//   2) 账号强隔离：换账号绝不串数据，登出/切号/清数据（clearSwrMemoryCaches）立刻清空，旧账号迟到回包绝不回写；
+//   2) 账号强隔离：换账号绝不串数据；登出/切号/切网/清数据（clearSwrMemoryCaches / stopBatchGrantScope）立即置 stop epoch，
+//      已发出的那一段不中断，但后续分段、409 重试、老 Hub 逐把逐目标、legacy 推送一律停发且不回写；
 //   3) 同账号同网络同步加锁：同一选择连点防重复用原 Promise，不同选择（如节点详情另起一笔）立即抛 BatchGrantBusyError（「正在执行另一笔」），绝不静默复用；
-//   4) 超时/断网结果未知时自动重读服务端核对「已生效 / 没生效 / 还不确定」，支持「重新核对」；
-//   5) 旧版节点兼容推送结果逐格回写，推送失败绝不计入新增，并自动进入可重试集合。
+//   4) 超时/断网结果未知时对照提交前快照按格核对，距提交不足 25s 未查到项先标「还不确定」，满 25s 后重读才定「没生效」，核对出旧版节点自动补推送；
+//   5) 旧版节点兼容推送结果逐格回写，推送失败绝不计入新增；重试 legacy_push_failed 时只重做推送不再发授权；重试结果自动与上一轮成功结果合并显示。
 import {
   friendlyNetworkErrorText,
   type BatchSecretGrantCellResult,
   type BatchSecretGrantSummary,
   type HubConfig,
   type SecretDeliveryMode,
+  type SecretGrantRecord,
 } from './api';
 import {
   detectBatchResultDrift,
   executeBatchSecretGrantsWithFallback,
   extractLegacyCellsForFallback,
   extractRetryableBatchCells,
+  mergeBatchRetryResults,
   reconcileUnknownBatchCells,
   summarizeBatchResults,
   type BatchCellGroup,
@@ -34,6 +37,13 @@ export interface LegacyPushResult {
   /** keyed by `${vault_key}|${target_type}:${target_id}` */
   cellOutcomes: Record<string, LegacyPushCellOutcome>;
 }
+
+export type LegacyPushRunner = (
+  legacyCells: readonly BatchSecretGrantCellResult[],
+  targetsBySig: ReadonlyMap<string, VaultDistributeTarget>,
+  onLegacyProgress: (completed: number, total: number, label: string) => void,
+  shouldStop?: () => boolean,
+) => Promise<LegacyPushResult>;
 
 export class BatchGrantBusyError extends Error {
   readonly code = 'batch_job_busy';
@@ -60,13 +70,18 @@ export interface BatchGrantSessionState {
   /** 原次授权所选有效期（秒，null 表示永久）；切页回来点重试必须沿用此值。 */
   ttlSeconds: number | null;
   deliveryMode: SecretDeliveryMode | null;
+  /** 提交前读到的现有授权快照，供核对时准确区分 unchanged 与 created。 */
+  preSubmitGrants: readonly SecretGrantRecord[] | null;
   progress: BatchExecutionProgress | null;
   error: string | null;
   outcome: BatchGrantSessionOutcome | null;
   driftFromPreview: boolean;
   reconciled: boolean;
   hasUncertain: boolean;
+  /** 25s 结算窗口结束时间戳（ms），供 UI 提示何时可点击重新核对确认「没生效」。 */
+  reconcileReadyAt: number | null;
   startedAt: number;
+  submittedAt: number;
   finishedAt: number | null;
 }
 
@@ -76,7 +91,24 @@ type ScopeConfig = Pick<HubConfig, 'serverUrl' | 'networkId' | 'profileId' | 'us
 const sessions = new Map<string, BatchGrantSessionState>();
 const inFlight = new Map<string, { signature: string; promise: Promise<BatchGrantSessionState> }>();
 const listeners = new Map<string, Set<Listener>>();
+const scopeEpochs = new Map<string, number>();
+const stopListeners = new Set<() => void>();
 let clearEpoch = 0;
+
+function notifyStopListeners() {
+  for (const fn of [...stopListeners]) {
+    try { fn(); } catch { /* ignore */ }
+  }
+}
+
+export function getBatchGrantClearEpoch(): number {
+  return clearEpoch;
+}
+
+export function subscribeBatchGrantStop(cb: () => void): () => void {
+  stopListeners.add(cb);
+  return () => { stopListeners.delete(cb); };
+}
 
 function fnv1a(text: string): string {
   let h = 0x811c9dc5;
@@ -107,6 +139,7 @@ function emit(scopeKey: string, state: BatchGrantSessionState | null) {
 
 function computeRequestSignature(
   groups: readonly BatchCellGroup[],
+  legacyOnlyCells: readonly BatchSecretGrantCellResult[],
   ttlSeconds: number | null,
   deliveryMode: SecretDeliveryMode | null,
 ): string {
@@ -114,9 +147,12 @@ function computeRequestSignature(
   for (const g of groups) {
     for (const k of g.vaultKeys) {
       for (const t of g.targets) {
-        cells.add(`${k}|${t.kind}:${t.nodeId}`);
+        cells.add(`g:${k}|${t.kind}:${t.nodeId}`);
       }
     }
+  }
+  for (const c of legacyOnlyCells) {
+    cells.add(`l:${c.vault_key}|${c.target_type}:${c.target_id}`);
   }
   return `${ttlSeconds ?? 'forever'}|${deliveryMode ?? 'default'}|${[...cells].sort().join(',')}`;
 }
@@ -153,12 +189,23 @@ export function clearBatchGrantSession(cfg: ScopeConfig): void {
   emit(key, null);
 }
 
-/** 登出 / 切账号 / 清除本地数据时立刻清空所有账号的批量授权会话，防止换号串数据。 */
+/** 切网络 / 切换作用域时立即停止该作用域后续所有分段、409 重试与 legacy 推送（已发出的那一段不中断）。 */
+export function stopBatchGrantScope(cfg: ScopeConfig): void {
+  const key = scopeKeyOf(cfg);
+  scopeEpochs.set(key, (scopeEpochs.get(key) ?? 0) + 1);
+  sessions.delete(key);
+  inFlight.delete(key);
+  notifyStopListeners();
+  emit(key, null);
+}
+
+/** 登出 / 切账号 / 切网络 / 清除本地数据时立刻清空并停止所有后续写请求，防止换号串数据或后台继续授权。 */
 export function clearAllBatchGrantSessions(): void {
   clearEpoch++;
   const keys = new Set<string>([...sessions.keys(), ...listeners.keys()]);
   sessions.clear();
   inFlight.clear();
+  notifyStopListeners();
   for (const k of keys) emit(k, null);
 }
 
@@ -169,6 +216,8 @@ export function resetAllBatchGrantSessionsForTest(): void {
   sessions.clear();
   inFlight.clear();
   listeners.clear();
+  scopeEpochs.clear();
+  notifyStopListeners();
 }
 
 export interface StartBatchGrantJobInput {
@@ -176,17 +225,21 @@ export interface StartBatchGrantJobInput {
   targets?: readonly VaultDistributeTarget[];
   /** 精确单元组（重试时使用，严格一格不多）。 */
   cellGroups?: readonly BatchCellGroup[];
+  /** 仅需重做旧版推送的格（如 legacy_push_failed 重试，绝不再发授权接口）。 */
+  legacyOnlyCells?: readonly BatchSecretGrantCellResult[];
+  /** 重试时保留上一轮结果以便合并展示。 */
+  priorResults?: readonly BatchSecretGrantCellResult[] | null;
+  /** 提交前读到的现有授权快照，供超时核对区分 unchanged 与 created。 */
+  preSubmitGrants?: readonly SecretGrantRecord[] | null;
   ttlSeconds?: number | null;
   deliveryMode?: SecretDeliveryMode | null;
   timeoutMs?: number;
   retry409DelayMs?: number;
   max409Retries?: number;
+  settleWindowMs?: number;
+  nowMs?: number;
   previewSnapshot?: { toCreate: number; unchanged: number; conflicts: number } | null;
-  runLegacyPush?: (
-    legacyCells: readonly BatchSecretGrantCellResult[],
-    targetsBySig: ReadonlyMap<string, VaultDistributeTarget>,
-    onLegacyProgress: (completed: number, total: number, label: string) => void,
-  ) => Promise<LegacyPushResult>;
+  runLegacyPush?: LegacyPushRunner;
 }
 
 /** 启动一笔账号+网络级批量授权任务：同选择连点去重，不同选择抛出 BatchGrantBusyError 绝不静默复用。 */
@@ -197,8 +250,9 @@ export function startBatchGrantJob(
   const key = scopeKeyOf(cfg);
   const ttlSeconds = input.ttlSeconds ?? null;
   const deliveryMode = input.deliveryMode ?? null;
+  const legacyOnlyCells = [...(input.legacyOnlyCells ?? [])];
 
-  const baseGroups: BatchCellGroup[] = input.cellGroups && input.cellGroups.length > 0
+  const baseGroups: BatchCellGroup[] = input.cellGroups
     ? input.cellGroups.map(g => ({
       vaultKeys: [...new Set(g.vaultKeys.map(k => k.trim()).filter(Boolean))],
       targets: [...g.targets],
@@ -206,30 +260,46 @@ export function startBatchGrantJob(
     : [{
       vaultKeys: [...new Set((input.vaultKeys ?? []).map(k => k.trim()).filter(Boolean))],
       targets: [...(input.targets ?? [])],
-    }];
+    }].filter(g => g.vaultKeys.length > 0 && g.targets.length > 0);
 
-  const signature = computeRequestSignature(baseGroups, ttlSeconds, deliveryMode);
+  const signature = computeRequestSignature(baseGroups, legacyOnlyCells, ttlSeconds, deliveryMode);
   const existing = inFlight.get(key);
   if (existing) {
     if (existing.signature === signature) return existing.promise;
     throw new BatchGrantBusyError();
   }
 
-  const vaultKeys = [...new Set(baseGroups.flatMap(g => g.vaultKeys))];
-  const targetsById: Record<string, VaultDistributeTarget> = {};
-  const targetLabels: Record<string, string> = {};
+  const prevSession = sessions.get(key);
+  const targetsById: Record<string, VaultDistributeTarget> = { ...(prevSession?.targetsById ?? {}) };
+  const targetLabels: Record<string, string> = { ...(prevSession?.targetLabels ?? {}) };
   for (const g of baseGroups) {
     for (const t of g.targets) {
       targetsById[t.id] = t;
       targetLabels[t.id] = t.kind === 'daemon' ? `${t.alias}（整台机器）` : t.alias;
     }
   }
+  for (const c of legacyOnlyCells) {
+    const sig = `${c.target_type}:${c.target_id}`;
+    if (!targetsById[sig]) {
+      targetsById[sig] = { id: sig, kind: c.target_type, nodeId: c.target_id, alias: c.target_id, daemonId: null };
+      targetLabels[sig] = c.target_type === 'daemon' ? `${c.target_id}（整台机器）` : c.target_id;
+    }
+  }
+
+  const vaultKeys = [...new Set([
+    ...baseGroups.flatMap(g => g.vaultKeys),
+    ...legacyOnlyCells.map(c => c.vault_key),
+  ])];
   const targetIds = Object.keys(targetsById);
-  const totalCells = baseGroups.reduce((acc, g) => acc + g.vaultKeys.length * g.targets.length, 0);
+  const totalCells = baseGroups.reduce((acc, g) => acc + g.vaultKeys.length * g.targets.length, 0) + legacyOnlyCells.length;
   const jobEpoch = clearEpoch;
+  const jobScopeEpoch = scopeEpochs.get(key) ?? 0;
+  const shouldStop = () => jobEpoch !== clearEpoch || (scopeEpochs.get(key) ?? 0) !== jobScopeEpoch;
+  const startedAt = input.nowMs ?? Date.now();
+  const priorResults = input.priorResults ?? null;
 
   const update = (next: BatchGrantSessionState) => {
-    if (jobEpoch !== clearEpoch) return;
+    if (shouldStop()) return;
     sessions.set(key, next);
     emit(key, next);
   };
@@ -242,18 +312,23 @@ export function startBatchGrantJob(
     targetsById,
     ttlSeconds,
     deliveryMode,
+    preSubmitGrants: input.preSubmitGrants ?? null,
     progress: {
-      stage: 'submitting',
+      stage: baseGroups.length === 0 && legacyOnlyCells.length > 0 ? 'legacy_push' : 'submitting',
       completed: 0,
       total: totalCells,
-      label: `正在提交 ${vaultKeys.length} 把密钥 × ${targetIds.length} 个目标…`,
+      label: baseGroups.length === 0 && legacyOnlyCells.length > 0
+        ? `正在为 ${legacyOnlyCells.length} 项旧版目标重试兼容推送…`
+        : `正在提交 ${vaultKeys.length} 把密钥 × ${targetIds.length} 个目标…`,
     },
     error: null,
     outcome: null,
     driftFromPreview: false,
     reconciled: false,
     hasUncertain: false,
-    startedAt: Date.now(),
+    reconcileReadyAt: null,
+    startedAt,
+    submittedAt: startedAt,
     finishedAt: null,
   };
   update(initial);
@@ -261,6 +336,73 @@ export function startBatchGrantJob(
   let job!: Promise<BatchGrantSessionState>;
   job = (async (): Promise<BatchGrantSessionState> => {
     try {
+      // 纯旧版节点推送重试路径（legacy_push_failed）：绝不再调用批量授权接口，只重做兼容推送！
+      if (baseGroups.length === 0 && legacyOnlyCells.length > 0) {
+        if (shouldStop()) return initial;
+        let retryOutcome: BatchGrantSessionOutcome = {
+          usedFallback: prevSession?.outcome?.usedFallback ?? false,
+          summary: summarizeBatchResults(legacyOnlyCells),
+          results: [...legacyOnlyCells],
+          notifiedCount: prevSession?.outcome?.notifiedCount ?? 0,
+          legacyProgress: null,
+        };
+        if (input.runLegacyPush) {
+          retryOutcome = await runAndWriteBackLegacyPush(
+            retryOutcome,
+            legacyOnlyCells,
+            targetsById,
+            input.runLegacyPush,
+            (completed, total, label) => {
+              if (shouldStop()) return;
+              const cur = sessions.get(key);
+              if (!cur) return;
+              update({ ...cur, progress: { stage: 'legacy_push', completed, total, label } });
+            },
+            shouldStop,
+          );
+        } else {
+          // 未提供推送器时，绝不能伪造成功：保持 legacy_push_failed
+          retryOutcome = {
+            ...retryOutcome,
+            results: legacyOnlyCells.map(c => ({
+              ...c,
+              ok: false,
+              created: false,
+              legacy: true,
+              error: 'legacy_push_failed',
+              message: c.message || '旧版节点推送未执行，请重试',
+            })),
+            summary: summarizeBatchResults(legacyOnlyCells),
+          };
+        }
+        if (shouldStop()) return initial;
+
+        const mergedResults = priorResults
+          ? mergeBatchRetryResults(priorResults, retryOutcome.results)
+          : retryOutcome.results;
+        const mergedSummary = summarizeBatchResults(mergedResults);
+        const mergedOutcome: BatchGrantSessionOutcome = {
+          ...retryOutcome,
+          results: mergedResults,
+          summary: mergedSummary,
+        };
+        const allClean = mergedSummary.failed === 0 && mergedSummary.not_attempted === 0;
+        const nextState: BatchGrantSessionState = {
+          ...(sessions.get(key) ?? initial),
+          phase: allClean ? 'done' : 'failed',
+          progress: null,
+          error: allClean ? null : '部分旧版目标推送仍未成功，可继续重试',
+          outcome: mergedOutcome,
+          driftFromPreview: false,
+          reconciled: false,
+          hasUncertain: false,
+          reconcileReadyAt: null,
+          finishedAt: Date.now(),
+        };
+        update(nextState);
+        return nextState;
+      }
+
       const execRes = await executeBatchSecretGrantsWithFallback(
         cfg,
         {
@@ -270,63 +412,93 @@ export function startBatchGrantJob(
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
           ...(input.retry409DelayMs !== undefined ? { retry409DelayMs: input.retry409DelayMs } : {}),
           ...(input.max409Retries !== undefined ? { max409Retries: input.max409Retries } : {}),
+          preSubmitGrants: input.preSubmitGrants ?? null,
+          submittedAtMs: startedAt,
+          ...(input.settleWindowMs !== undefined ? { settleWindowMs: input.settleWindowMs } : {}),
+          ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
         },
         undefined,
         {
           onProgress: progress => {
-            if (jobEpoch !== clearEpoch) return;
+            if (shouldStop()) return;
             const cur = sessions.get(key);
             if (!cur || cur.phase !== 'running') return;
             update({ ...cur, progress });
           },
+          shouldStop,
+          subscribeStop: subscribeBatchGrantStop,
         },
       );
 
-      if (jobEpoch !== clearEpoch) return initial;
+      if (shouldStop() || (!execRes.ok && execRes.stopped)) return initial;
 
       if (!execRes.ok) {
-        let partialOutcome: BatchGrantSessionOutcome | null = execRes.partial ? {
+        let roundResults = execRes.partial ? [...execRes.partial.results] : [];
+        let roundOutcome: BatchGrantSessionOutcome | null = execRes.partial ? {
           usedFallback: execRes.usedFallback,
           summary: execRes.partial.summary,
-          results: execRes.partial.results,
+          results: roundResults,
           notifiedCount: execRes.partial.notified_count,
           legacyProgress: null,
-        } : null;
+        } : (legacyOnlyCells.length > 0 ? {
+          usedFallback: execRes.usedFallback,
+          summary: summarizeBatchResults(legacyOnlyCells),
+          results: [...legacyOnlyCells],
+          notifiedCount: 0,
+          legacyProgress: null,
+        } : null);
 
-        // 即使部分失败，若已有旧版目标需要兼容推送，也要执行并回写真实结果
-        if (partialOutcome && input.runLegacyPush) {
-          const legacyCells = extractLegacyCellsForFallback(partialOutcome.results);
-          if (legacyCells.length > 0) {
-            partialOutcome = await runAndWriteBackLegacyPush(
-              partialOutcome,
-              legacyCells,
+        if (roundOutcome && input.runLegacyPush && !shouldStop()) {
+          const allLegacy = dedupeCells([
+            ...extractLegacyCellsForFallback(roundOutcome.results),
+            ...legacyOnlyCells,
+          ]);
+          if (allLegacy.length > 0) {
+            // 若 legacyOnlyCells 不在 roundOutcome.results 中，先并入再回写
+            const baseList = mergeBatchRetryResults(roundOutcome.results, legacyOnlyCells);
+            roundOutcome = await runAndWriteBackLegacyPush(
+              { ...roundOutcome, results: baseList },
+              allLegacy,
               targetsById,
               input.runLegacyPush,
               (completed, total, label) => {
-                if (jobEpoch !== clearEpoch) return;
+                if (shouldStop()) return;
                 const cur = sessions.get(key);
                 if (!cur) return;
                 update({ ...cur, progress: { stage: 'legacy_push', completed, total, label } });
               },
+              shouldStop,
             );
           }
+        }
+        if (shouldStop()) return initial;
+
+        if (roundOutcome && priorResults) {
+          const merged = mergeBatchRetryResults(priorResults, roundOutcome.results);
+          roundOutcome = {
+            ...roundOutcome,
+            results: merged,
+            summary: summarizeBatchResults(merged),
+          };
         }
 
         const drift = Boolean(
           input.previewSnapshot
-          && partialOutcome
+          && !priorResults
+          && roundOutcome
           && !execRes.reconciled
-          && detectBatchResultDrift(input.previewSnapshot, partialOutcome.summary),
+          && detectBatchResultDrift(input.previewSnapshot, roundOutcome.summary),
         );
         const failedState: BatchGrantSessionState = {
           ...(sessions.get(key) ?? initial),
           phase: 'failed',
           progress: null,
           error: execRes.error,
-          outcome: partialOutcome,
+          outcome: roundOutcome,
           driftFromPreview: drift,
           reconciled: execRes.reconciled === true,
           hasUncertain: execRes.hasUncertain === true,
+          reconcileReadyAt: execRes.reconcileReadyAt ?? null,
           finishedAt: Date.now(),
         };
         update(failedState);
@@ -336,13 +508,18 @@ export function startBatchGrantJob(
       let outcome: BatchGrantSessionOutcome = {
         usedFallback: execRes.usedFallback,
         summary: execRes.summary,
-        results: execRes.results,
+        results: legacyOnlyCells.length > 0
+          ? mergeBatchRetryResults(execRes.results, legacyOnlyCells)
+          : [...execRes.results],
         notifiedCount: execRes.notified_count,
         legacyProgress: null,
       };
 
-      const legacyCells = extractLegacyCellsForFallback(execRes.results);
-      if (legacyCells.length > 0 && input.runLegacyPush) {
+      const legacyCells = dedupeCells([
+        ...extractLegacyCellsForFallback(execRes.results),
+        ...legacyOnlyCells,
+      ]);
+      if (legacyCells.length > 0 && input.runLegacyPush && !shouldStop()) {
         update({
           ...(sessions.get(key) ?? initial),
           phase: 'running',
@@ -360,16 +537,29 @@ export function startBatchGrantJob(
           targetsById,
           input.runLegacyPush,
           (completed, total, label) => {
-            if (jobEpoch !== clearEpoch) return;
+            if (shouldStop()) return;
             const cur = sessions.get(key);
             if (!cur) return;
             update({ ...cur, progress: { stage: 'legacy_push', completed, total, label } });
           },
+          shouldStop,
         );
+      }
+      if (shouldStop()) return initial;
+
+      if (priorResults) {
+        const merged = mergeBatchRetryResults(priorResults, outcome.results);
+        outcome = {
+          ...outcome,
+          results: merged,
+          summary: summarizeBatchResults(merged),
+          notifiedCount: (prevSession?.outcome?.notifiedCount ?? 0) + outcome.notifiedCount,
+        };
       }
 
       const drift = Boolean(
         input.previewSnapshot
+        && !priorResults
         && !execRes.reconciled
         && detectBatchResultDrift(input.previewSnapshot, outcome.summary),
       );
@@ -383,12 +573,13 @@ export function startBatchGrantJob(
         driftFromPreview: drift,
         reconciled: execRes.reconciled === true,
         hasUncertain: execRes.hasUncertain === true,
+        reconcileReadyAt: execRes.reconcileReadyAt ?? null,
         finishedAt: Date.now(),
       };
       update(doneState);
       return doneState;
     } catch (e: any) {
-      if (jobEpoch !== clearEpoch) return initial;
+      if (shouldStop()) return initial;
       const errState: BatchGrantSessionState = {
         ...(sessions.get(key) ?? initial),
         phase: 'failed',
@@ -410,26 +601,48 @@ export function startBatchGrantJob(
   return job;
 }
 
+function dedupeCells(cells: readonly BatchSecretGrantCellResult[]): BatchSecretGrantCellResult[] {
+  const seen = new Set<string>();
+  const out: BatchSecretGrantCellResult[] = [];
+  for (const c of cells) {
+    const sig = `${c.vault_key}|${c.target_type}:${c.target_id}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    out.push(c);
+  }
+  return out;
+}
+
 async function runAndWriteBackLegacyPush(
   outcome: BatchGrantSessionOutcome,
   legacyCells: readonly BatchSecretGrantCellResult[],
   targetsById: Record<string, VaultDistributeTarget>,
-  runLegacyPush: NonNullable<StartBatchGrantJobInput['runLegacyPush']>,
+  runLegacyPush: LegacyPushRunner,
   onProgress: (completed: number, total: number, label: string) => void,
+  shouldStop?: () => boolean,
 ): Promise<BatchGrantSessionOutcome> {
+  if (shouldStop?.()) return outcome;
   const targetBySig = new Map<string, VaultDistributeTarget>(Object.entries(targetsById));
-  const pushRes = await runLegacyPush(legacyCells, targetBySig, onProgress);
+  const pushRes = await runLegacyPush(legacyCells, targetBySig, onProgress, shouldStop);
 
   const legacyKeySet = new Set(legacyCells.map(c => `${c.vault_key}|${c.target_type}:${c.target_id}`));
   const rewrittenResults = outcome.results.map(cell => {
     const sig = `${cell.vault_key}|${cell.target_type}:${cell.target_id}`;
     if (!legacyKeySet.has(sig)) return cell;
     const cellRes = pushRes.cellOutcomes[sig];
-    if (cellRes?.ok === true) return cell;
+    if (cellRes?.ok === true) {
+      // 原先失败的 legacy_push_failed 格子推送成功后，正式转为 ok=true, created=true
+      if (cell.error === 'legacy_push_failed') {
+        const { error: _e, message: _m, ...rest } = cell;
+        return { ...rest, ok: true, created: true, legacy: true };
+      }
+      return cell;
+    }
     return {
       ...cell,
       ok: false,
       created: false,
+      legacy: true,
       error: 'legacy_push_failed',
       message: cellRes?.error || '旧版节点推送未确认，请重试',
     };
@@ -447,13 +660,15 @@ async function runAndWriteBackLegacyPush(
  * 重试当前会话中精确失败 / 没来得及做的单元格：
  *  - 严格沿用原会话的 ttlSeconds 与 deliveryMode（绝不受切页后 UI 初始值影响）；
  *  - 严格按精确失败格分组发送（一格不多，绝不笛卡尔积扩大范围）；
+ *  - legacy_push_failed 的格子只重做兼容推送，绝不再调用授权接口；
+ *  - 重试完成后将新结果合并回上一轮结果，保留上一轮已成功的格子；
  *  - 若仍有「还不确定」项未核对完，拒绝盲目重试。
  */
 export function retryBatchGrantSession(
   cfg: HubConfig,
   knownTargets?: readonly VaultDistributeTarget[],
-  runLegacyPush?: StartBatchGrantJobInput['runLegacyPush'],
-  opts?: { timeoutMs?: number; retry409DelayMs?: number; max409Retries?: number },
+  runLegacyPush?: LegacyPushRunner,
+  opts?: { timeoutMs?: number; retry409DelayMs?: number; max409Retries?: number; settleWindowMs?: number; nowMs?: number },
 ): Promise<BatchGrantSessionState> {
   const cur = getBatchGrantSession(cfg);
   if (!cur || !cur.outcome) {
@@ -466,12 +681,15 @@ export function retryBatchGrantSession(
   for (const t of knownTargets ?? []) targetBySig.set(t.id, t);
 
   const retryInfo = extractRetryableBatchCells(cur.outcome.results, targetBySig);
-  if (retryInfo.count === 0 || retryInfo.cellGroups.length === 0) {
+  if (retryInfo.count === 0) {
     return Promise.resolve(cur);
   }
 
   return startBatchGrantJob(cfg, {
     cellGroups: retryInfo.cellGroups,
+    legacyOnlyCells: retryInfo.legacyPushRetryCells,
+    priorResults: cur.outcome.results,
+    preSubmitGrants: cur.preSubmitGrants,
     ttlSeconds: cur.ttlSeconds,
     deliveryMode: cur.deliveryMode,
     runLegacyPush,
@@ -479,9 +697,14 @@ export function retryBatchGrantSession(
   });
 }
 
-/** 断网恢复后重新核对会话中标记为「还不确定」的单元格。 */
+/** 断网恢复或满 25s 结算窗口后重新核对会话中标记为「还不确定」的单元格；核对出旧版节点自动补推送。 */
 export async function reconcileBatchGrantSession(
   cfg: HubConfig,
+  opts?: {
+    nowMs?: number;
+    settleWindowMs?: number;
+    runLegacyPush?: LegacyPushRunner;
+  },
 ): Promise<BatchGrantSessionState | null> {
   const key = scopeKeyOf(cfg);
   const cur = sessions.get(key);
@@ -503,6 +726,9 @@ export async function reconcileBatchGrantSession(
   if (uncertainCells.length === 0) return cur;
 
   const jobEpoch = clearEpoch;
+  const jobScopeEpoch = scopeEpochs.get(key) ?? 0;
+  const shouldStop = () => jobEpoch !== clearEpoch || (scopeEpochs.get(key) ?? 0) !== jobScopeEpoch;
+
   sessions.set(key, {
     ...cur,
     phase: 'running',
@@ -515,18 +741,41 @@ export async function reconcileBatchGrantSession(
   });
   emit(key, sessions.get(key)!);
 
-  const rec = await reconcileUnknownBatchCells(cfg, uncertainCells);
-  if (jobEpoch !== clearEpoch) return null;
-
-  const byCellSig = new Map<string, BatchSecretGrantCellResult>();
-  for (const r of rec.results) {
-    byCellSig.set(`${r.vault_key}|${r.target_type}:${r.target_id}`, r);
-  }
-  const merged = cur.outcome.results.map(r => {
-    const sig = `${r.vault_key}|${r.target_type}:${r.target_id}`;
-    return byCellSig.get(sig) ?? r;
+  const rec = await reconcileUnknownBatchCells(cfg, uncertainCells, {
+    preSubmitGrants: cur.preSubmitGrants,
+    submittedAtMs: cur.submittedAt,
+    nowMs: opts?.nowMs,
+    settleWindowMs: opts?.settleWindowMs,
   });
-  const summary = summarizeBatchResults(merged);
+  if (shouldStop()) return null;
+
+  let mergedOutcome: BatchGrantSessionOutcome = {
+    ...cur.outcome,
+    results: mergeBatchRetryResults(cur.outcome.results, rec.results),
+    summary: summarizeBatchResults(mergeBatchRetryResults(cur.outcome.results, rec.results)),
+  };
+
+  // 核对出已生效的旧版节点必须补推送！
+  const reconciledLegacy = extractLegacyCellsForFallback(rec.results);
+  if (reconciledLegacy.length > 0 && opts?.runLegacyPush && !shouldStop()) {
+    mergedOutcome = await runAndWriteBackLegacyPush(
+      mergedOutcome,
+      reconciledLegacy,
+      cur.targetsById,
+      opts.runLegacyPush,
+      (completed, total, label) => {
+        if (shouldStop()) return;
+        const latest = sessions.get(key);
+        if (!latest) return;
+        sessions.set(key, { ...latest, progress: { stage: 'legacy_push', completed, total, label } });
+        emit(key, sessions.get(key)!);
+      },
+      shouldStop,
+    );
+  }
+  if (shouldStop()) return null;
+
+  const summary = mergedOutcome.summary;
   const allClean = !rec.hasUncertain && summary.failed === 0 && summary.not_attempted === 0;
 
   const next: BatchGrantSessionState = {
@@ -534,17 +783,16 @@ export async function reconcileBatchGrantSession(
     phase: allClean ? 'done' : 'failed',
     progress: null,
     error: rec.hasUncertain
-      ? '暂时仍连不上服务端，请检查网络后再点「重新核对」'
+      ? (rec.reconcileReadyAt
+        ? '服务端批量写入可能尚未结束（最长约 20 秒），请满 25 秒后再点「重新核对」'
+        : '暂时仍连不上服务端，请检查网络后再点「重新核对」')
       : allClean
         ? null
         : '核对完成：已生效的不会重复操作，没生效的可一键重试',
-    outcome: {
-      ...cur.outcome,
-      results: merged,
-      summary,
-    },
+    outcome: mergedOutcome,
     reconciled: true,
     hasUncertain: rec.hasUncertain,
+    reconcileReadyAt: rec.reconcileReadyAt,
     finishedAt: Date.now(),
   };
   sessions.set(key, next);

@@ -312,9 +312,13 @@ await check('5. timeout/disconnect reconciles against Hub (applied / not_applied
     assert(sA.outcome !== null, 'timed-out batch must reconcile into outcome instead of null');
     assert(!/Aborted|AbortError|timeout/i.test(String(sA.error ?? '')), `must not leak English Aborted: ${sA.error}`);
     const k1Row = sA.outcome.results.find((r: any) => r.vault_key === 'K1');
-    const k2Row = sA.outcome.results.find((r: any) => r.vault_key === 'K2');
+    const k2RowEarly = sA.outcome.results.find((r: any) => r.vault_key === 'K2');
     assert(k1Row?.ok === true && batchMod.batchCellOutcomeLabel(k1Row).includes('已生效'), `K1 should reconcile as 已生效, got: ${JSON.stringify(k1Row)}`);
-    assert(k2Row?.ok === false && batchMod.batchCellOutcomeLabel(k2Row).includes('没生效'), `K2 should reconcile as 没生效, got: ${JSON.stringify(k2Row)}`);
+    // 距提交不足 25s 时，未查到生效的 K2 先标「还不确定」，满 25s 后重读才定「没生效」
+    assert(k2RowEarly?.reconciled === 'uncertain', `K2 <25s must stay uncertain, got: ${JSON.stringify(k2RowEarly)}`);
+    const sASettled: any = await (sessionMod.reconcileBatchGrantSession as any)(cfg, { nowMs: sA.startedAt + 26_000 });
+    const k2Row = sASettled.outcome.results.find((r: any) => r.vault_key === 'K2');
+    assert(k2Row?.ok === false && batchMod.batchCellOutcomeLabel(k2Row).includes('没生效'), `K2 after 25s should reconcile as 没生效, got: ${JSON.stringify(k2Row)}`);
 
     // Case B: 超时且连重读授权也失败（断网）→ 标「还不确定」，不可重试！
     sessionMod.resetAllBatchGrantSessionsForTest();
@@ -622,6 +626,437 @@ await check('11. ScopedActionButton stays hoisted outside Page (blur-safe) and s
 
   const driveSrc = readFileSync(new URL('../tests/scoped-secrets/drive.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   assert(driveSrc.includes('page.mouse.down()') && driveSrc.includes('page.mouse.up()'), 'drive.mjs must cover real mouse.down -> blur -> mouse.up click regression');
+});
+
+// ── 12. (R4-#1) 登出/切账号/切网络/清数据后停止发剩余分段、409 重试、老 Hub 逐把与 legacy 推送（已发段不中断） ──
+await check('12. logout/switch stops remaining chunks, 409 retries, old-Hub fallback, and legacy push without aborting in-flight chunk', async () => {
+  sessionMod.resetAllBatchGrantSessionsForTest();
+
+  // 12a: 5×200 = 1000 格分 5 段，第 1 段回来前登出 → 第 1 段自然完成，剩余 4 段与 legacy 推送一律不再发！
+  let chunkPosts = 0;
+  let chunk1CompletedOnServer = false;
+  let releaseChunk1!: () => void;
+  const waitChunk1 = new Promise<void>(r => { releaseChunk1 = r; });
+  let chunk1Arrived!: () => void;
+  const waitChunk1Arrived = new Promise<void>(r => { chunk1Arrived = r; });
+  let legacyPushCalls = 0;
+
+  await withFakeHub(async (req, body, res) => {
+    if (req.url?.startsWith('/api/secrets/grants/batch') && req.method === 'POST') {
+      chunkPosts++;
+      if (chunkPosts === 1) {
+        chunk1Arrived();
+        await waitChunk1;
+        chunk1CompletedOnServer = true;
+      }
+      const results = body.vault_keys.flatMap((k: string) =>
+        body.targets.map((t: any) => ({ vault_key: k, target_type: t.target_type, target_id: t.target_id, ok: true, created: true, legacy: true })),
+      );
+      return json(res, 200, {
+        ok: true,
+        network_id: 'net_12',
+        summary: { total: results.length, created: results.length, unchanged: 0, conflicts: 0, failed: 0, not_attempted: 0 },
+        results,
+        notified_count: results.length,
+      });
+    }
+    json(res, 404, { ok: false, error: 'not_found' });
+  }, async serverUrl => {
+    const cfg: HubConfig = { serverUrl, token: 'tok_12', networkId: 'net_12', profileId: 'prof_12' };
+    const keys5 = Array.from({ length: 5 }, (_, i) => `K_${i + 1}`);
+    const targets200 = Array.from({ length: 200 }, (_, i) => targetNode(`n_${i + 1}`, `node-${i + 1}`)); // 1000 cells = 5 chunks
+    const jobP = sessionMod.startBatchGrantJob(cfg, {
+      vaultKeys: keys5,
+      targets: targets200,
+      runLegacyPush: async () => {
+        legacyPushCalls++;
+        return { summaryText: 'pushed', cellOutcomes: {} };
+      },
+    });
+    await waitChunk1Arrived;
+    // 第 1 段还在跑时登出 / 清数据
+    clearSwrMemoryCaches();
+    // 放行第 1 段（已发出不中断）
+    releaseChunk1();
+    await jobP;
+    assert.equal(chunk1CompletedOnServer, true, 'already-dispatched chunk 1 must not be aborted mid-flight');
+    assert.equal(chunkPosts, 1, `chunks 2..5 MUST NOT be sent after logout (got ${chunkPosts} POSTs)`);
+    assert.equal(legacyPushCalls, 0, 'legacy push MUST NOT run after logout');
+    assert.equal(sessionMod.getBatchGrantSession(cfg), null, 'logged-out session must remain cleared');
+  });
+
+  // 12b: 409 等候期间登出 → 等候后不再发 409 重试
+  sessionMod.resetAllBatchGrantSessionsForTest();
+  let calls409 = 0;
+  let hit409!: () => void;
+  const waitHit409 = new Promise<void>(r => { hit409 = r; });
+  await withFakeHub((req, body, res) => {
+    if (req.url?.startsWith('/api/secrets/grants/batch') && req.method === 'POST') {
+      calls409++;
+      if (calls409 === 1) {
+        const results = body.vault_keys.flatMap((k: string) =>
+          body.targets.map((t: any) => ({ vault_key: k, target_type: t.target_type, target_id: t.target_id, ok: true, created: true })),
+        );
+        return json(res, 200, { ok: true, summary: { total: results.length, created: results.length, unchanged: 0, conflicts: 0, failed: 0, not_attempted: 0 }, results, notified_count: results.length });
+      }
+      hit409();
+      return json(res, 409, { ok: false, error: 'batch_in_progress' });
+    }
+    json(res, 404, { ok: false, error: 'not_found' });
+  }, async serverUrl => {
+    const cfg: HubConfig = { serverUrl, token: 'tok_12b', networkId: 'net_12', profileId: 'prof_12b' };
+    const keys4 = ['K1', 'K2', 'K3', 'K4'];
+    const targets100 = Array.from({ length: 100 }, (_, i) => targetNode(`n_${i}`, `node-${i}`)); // 400 cells = 2 chunks
+    const jobP = sessionMod.startBatchGrantJob(cfg, { vaultKeys: keys4, targets: targets100, retry409DelayMs: 80 });
+    await Promise.race([
+      waitHit409,
+      jobP.then(() => { throw new Error('expected chunk 2 to hit 409'); }),
+    ]);
+    // 等 20ms 确保已进入 409 等候 sleep 窗口后再登出，校验 sleep 唤醒后绝不再发重试 POST！
+    await new Promise(r => setTimeout(r, 20));
+    clearSwrMemoryCaches();
+    await jobP;
+    assert.equal(calls409, 2, `must NOT send 409 retry after logout (got ${calls409} POSTs)`);
+  });
+
+  // 12c: 老 Hub 逐把串行期间登出 → 第 1 把完成，第 2/3 把不再发
+  sessionMod.resetAllBatchGrantSessionsForTest();
+  let oldSinglePosts = 0;
+  let releaseOld1!: () => void;
+  const waitOld1 = new Promise<void>(r => { releaseOld1 = r; });
+  let old1Arrived!: () => void;
+  const waitOld1Arrived = new Promise<void>(r => { old1Arrived = r; });
+  await withFakeHub(async (req, body, res) => {
+    if (req.url?.startsWith('/api/secrets/grants/batch') && req.method === 'POST') {
+      return json(res, 404, { ok: false, error: 'not_found' });
+    }
+    if (req.url?.startsWith('/api/secrets/grants') && req.method === 'GET') {
+      return json(res, 200, { ok: true, grants: [] });
+    }
+    if (req.url?.startsWith('/api/secrets/grants') && req.method === 'POST') {
+      oldSinglePosts++;
+      if (oldSinglePosts === 1) {
+        old1Arrived();
+        await waitOld1;
+      }
+      return json(res, 200, {
+        ok: true,
+        results: (body.targets || []).map((t: any) => ({ target_type: t.target_type, target_id: t.target_id, ok: true, created: true, grant_id: 'g_old' })),
+        notified_count: 1,
+      });
+    }
+    json(res, 404, { ok: false, error: 'not_found' });
+  }, async serverUrl => {
+    const cfg: HubConfig = { serverUrl, token: 'tok_12c', networkId: 'net_12', profileId: 'prof_12c' };
+    const jobP = sessionMod.startBatchGrantJob(cfg, { vaultKeys: ['K1', 'K2', 'K3'], targets: [targetNode('n1', 'node-1')] });
+    await waitOld1Arrived;
+    clearSwrMemoryCaches();
+    releaseOld1();
+    await jobP;
+    assert.equal(oldSinglePosts, 1, `old-Hub fallback MUST stop sending remaining keys after logout (got ${oldSinglePosts})`);
+  });
+  sessionMod.resetAllBatchGrantSessionsForTest();
+});
+
+// ── 13. (R4-#2) 老节点推送失败（legacy_push_failed）重试只重做推送不再发授权，推送成功才算成功 ──
+await check('13. retrying legacy_push_failed ONLY re-runs legacy push (no batch grant POST) and succeeds only when push succeeds', async () => {
+  sessionMod.resetAllBatchGrantSessionsForTest();
+  let batchPosts = 0;
+  let pushCalls = 0;
+  await withFakeHub((req, body, res) => {
+    if (req.url?.startsWith('/api/secrets/grants/batch') && req.method === 'POST') {
+      batchPosts++;
+      if (batchPosts === 1) {
+        return json(res, 200, {
+          ok: true,
+          network_id: 'net_13',
+          summary: { total: 1, created: 1, unchanged: 0, conflicts: 0, failed: 0, not_attempted: 0 },
+          results: [{ vault_key: 'K_LEG', target_type: 'node', target_id: 'n_old', ok: true, created: true, legacy: true, grant_id: 'g_leg_1' }],
+          notified_count: 0,
+        });
+      }
+      // 如果错误地再发批量授权，Hub 会回 unchanged（正是旧版 bug 场景！）
+      return json(res, 200, {
+        ok: true,
+        network_id: 'net_13',
+        summary: { total: 1, created: 0, unchanged: 1, conflicts: 0, failed: 0, not_attempted: 0 },
+        results: [{ vault_key: 'K_LEG', target_type: 'node', target_id: 'n_old', ok: true, unchanged: true, grant_id: 'g_leg_1' }],
+        notified_count: 0,
+      });
+    }
+    json(res, 404, { ok: false, error: 'not_found' });
+  }, async serverUrl => {
+    const cfg: HubConfig = { serverUrl, token: 'tok_13', networkId: 'net_13', profileId: 'prof_13' };
+    const tOld = targetNode('n_old', 'old-node');
+
+    // Round 1: Hub 授权成功，但旧节点推送失败
+    const st1 = await sessionMod.startBatchGrantJob(cfg, {
+      vaultKeys: ['K_LEG'],
+      targets: [tOld],
+      runLegacyPush: async () => {
+        pushCalls++;
+        return { summaryText: '失败 1 项', cellOutcomes: { 'K_LEG|node:n_old': { ok: false, error: '节点离线' } } };
+      },
+    });
+    assert.equal(batchPosts, 1);
+    assert.equal(pushCalls, 1);
+    assert.equal(st1.outcome?.summary.failed, 1);
+    assert.equal(st1.outcome?.results[0]?.error, 'legacy_push_failed');
+
+    // Retry 1: 推送仍然失败 → 不能发 batch POST，也不能误变 unchanged，仍为 legacy_push_failed！
+    const stRetryFail = await sessionMod.retryBatchGrantSession(cfg, [tOld], async () => {
+      pushCalls++;
+      return { summaryText: '仍失败 1 项', cellOutcomes: { 'K_LEG|node:n_old': { ok: false, error: '仍离线' } } };
+    });
+    assert.equal(batchPosts, 1, 'retrying legacy_push_failed MUST NOT call batch grant API again');
+    assert.equal(pushCalls, 2, 'retrying legacy_push_failed MUST re-run legacy push');
+    assert.equal(stRetryFail.outcome?.summary.failed, 1, 'failed push retry must stay failed');
+    assert.equal(stRetryFail.outcome?.summary.unchanged, 0, 'failed push retry must NOT turn into unchanged');
+
+    // Retry 2: 推送成功 → 仍不发 batch POST，现在真正变为 created=1, failed=0！
+    const stRetryOk = await sessionMod.retryBatchGrantSession(cfg, [tOld], async () => {
+      pushCalls++;
+      return { summaryText: '推送成功', cellOutcomes: { 'K_LEG|node:n_old': { ok: true } } };
+    });
+    assert.equal(batchPosts, 1, 'second legacy_push_failed retry MUST STILL NOT call batch grant API');
+    assert.equal(pushCalls, 3, 'legacy push must have been called a 3rd time');
+    assert.equal(stRetryOk.outcome?.summary.created, 1, 'cell becomes created only after push succeeds');
+    assert.equal(stRetryOk.outcome?.summary.failed, 0);
+  });
+
+  const scopedSrc = readFileSync(new URL('./ScopedSecretsSection.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  assert(
+    scopedSrc.includes('legacyPushRetryCells') && scopedSrc.includes('mergeBatchRetryResults'),
+    'ScopedSecretsSection must route legacy_push_failed through legacyPushRetryCells push-only retry and mergeBatchRetryResults',
+  );
+  sessionMod.resetAllBatchGrantSessionsForTest();
+});
+
+// ── 14. (R4-#3) 核对对照提交前 grants 快照分清 unchanged / created / 无快照 applied 不计新增 + 旧版节点补推送 / 未知版本提示 ──
+await check('14. reconciliation uses preSubmitGrants to separate unchanged vs created, avoids counting snapshot-less applied as created, pushes reconciled legacy nodes, and flags unknown versions', async () => {
+  sessionMod.resetAllBatchGrantSessionsForTest();
+  const preExisting: SecretGrantRecord = {
+    grant_id: 'g_pre_old',
+    network_id: 'net_14',
+    vault_key: 'K_OLD',
+    target_type: 'node',
+    target_id: 'n_1',
+    target_alias: 'node-1',
+    target_env_name: 'K_OLD',
+    status: 'active',
+    vault_version: 1,
+    vault_fingerprint: null,
+    synced_version: 1,
+    sync_state: 'synced',
+    last_activation: null,
+    last_error: null,
+    node_grants_capable: true,
+    granted_by: 'u1',
+    expires_at: null,
+    created_at: Date.now() - 60_000,
+    updated_at: Date.now() - 60_000,
+    last_synced_at: Date.now() - 60_000,
+  };
+  const hubGrants: SecretGrantRecord[] = [preExisting];
+  const pushedLegacyKeys: string[] = [];
+
+  await withFakeHub(async (req, _body, res) => {
+    if (req.url?.startsWith('/api/secrets/grants/batch') && req.method === 'POST') {
+      // 模拟超时前 Hub 已经写入了 K_NEW_LEGACY（确认旧版）和 K_NEW_UNKNOWN（未知版本）
+      hubGrants.push(
+        {
+          ...preExisting,
+          grant_id: 'g_new_leg',
+          vault_key: 'K_NEW_LEGACY',
+          target_env_name: 'K_NEW_LEGACY',
+          node_grants_capable: false,
+        },
+        {
+          ...preExisting,
+          grant_id: 'g_new_unk',
+          vault_key: 'K_NEW_UNKNOWN',
+          target_env_name: 'K_NEW_UNKNOWN',
+          node_grants_capable: undefined as any,
+        },
+      );
+      await new Promise(r => setTimeout(r, 350));
+      if (!res.writableEnded) json(res, 200, { ok: true });
+      return;
+    }
+    if (req.url?.startsWith('/api/secrets/grants') && req.method === 'GET') {
+      return json(res, 200, { ok: true, grants: hubGrants });
+    }
+    json(res, 404, { ok: false, error: 'not_found' });
+  }, async serverUrl => {
+    const cfg: HubConfig = { serverUrl, token: 'tok_14', networkId: 'net_14', profileId: 'prof_14' };
+    const t1 = targetNode('n_1', 'node-1');
+
+    // 14a: 带 preSubmitGrants 快照提交 24h 批量授权 → 超时后核对
+    const st: any = await sessionMod.startBatchGrantJob(cfg, {
+      vaultKeys: ['K_OLD', 'K_NEW_LEGACY', 'K_NEW_UNKNOWN'],
+      targets: [t1],
+      ttlSeconds: 86400,
+      timeoutMs: 70,
+      preSubmitGrants: [preExisting],
+      runLegacyPush: async cells => {
+        const cellOutcomes: Record<string, { ok: boolean }> = {};
+        for (const c of cells) {
+          pushedLegacyKeys.push(c.vault_key);
+          cellOutcomes[`${c.vault_key}|${c.target_type}:${c.target_id}`] = { ok: true };
+        }
+        return { summaryText: 'reconcile legacy push ok', cellOutcomes };
+      },
+    } as any);
+
+    const rOld = st.outcome.results.find((r: any) => r.vault_key === 'K_OLD');
+    const rLeg = st.outcome.results.find((r: any) => r.vault_key === 'K_NEW_LEGACY');
+    const rUnk = st.outcome.results.find((r: any) => r.vault_key === 'K_NEW_UNKNOWN');
+
+    assert.equal(rOld?.unchanged, true, `pre-existing K_OLD MUST reconcile as unchanged, got: ${JSON.stringify(rOld)}`);
+    assert.equal(rOld?.created, false, 'pre-existing K_OLD MUST NOT be marked created');
+    assert.equal(rLeg?.created, true, 'newly appeared K_NEW_LEGACY MUST be marked created');
+    assert.deepEqual(pushedLegacyKeys, ['K_NEW_LEGACY'], 'reconciled legacy node MUST receive compensating legacy push (and pre-existing K_OLD MUST NOT)');
+    assert.equal(rUnk?.created, true, 'newly appeared K_NEW_UNKNOWN MUST be marked created');
+    assert.equal(rUnk?.reconcileLegacyUnknown, true, 'target with unknown node_grants_capable MUST be flagged for UI hint');
+    assert.equal(st.outcome.summary.unchanged, 1, 'summary.unchanged must be 1');
+    assert.equal(st.outcome.summary.created, 2, 'summary.created must be 2 (not 3)');
+
+    // 14b: 无 preSubmitGrants 快照时核对 → 标「已生效」但不计入 created！
+    const noSnap = await (batchMod.reconcileUnknownBatchCells as any)(cfg, [{ vaultKey: 'K_OLD', target: t1 }], { preSubmitGrants: null });
+    const rowNoSnap = noSnap.results[0];
+    assert.equal(rowNoSnap.ok, true);
+    assert.equal(rowNoSnap.created, false, 'without preSubmitGrants, reconciled applied cell MUST NOT be marked created');
+    assert(batchMod.batchCellOutcomeLabel(rowNoSnap).includes('已生效'), `must label 已生效, got: ${batchMod.batchCellOutcomeLabel(rowNoSnap)}`);
+    const sumNoSnap = batchMod.summarizeBatchResults(noSnap.results);
+    assert.equal(sumNoSnap.created, 0, 'without preSubmitGrants, summary.created MUST be 0');
+  });
+  sessionMod.resetAllBatchGrantSessionsForTest();
+});
+
+// ── 15. (R4-#4) 断网/超时后 <25s 重读未见生效先标「还不确定」，满 25s 后再读才定「没生效」 ──
+await check('15. reconcile waits full 25s settle window before declaring missing cells not_applied', async () => {
+  sessionMod.resetAllBatchGrantSessionsForTest();
+  assert.equal((batchMod as any).RECONCILE_SETTLE_WINDOW_MS, 25_000, 'must export RECONCILE_SETTLE_WINDOW_MS = 25000');
+
+  const hubGrants: SecretGrantRecord[] = [];
+  await withFakeHub(async (req, _body, res) => {
+    if (req.url?.startsWith('/api/secrets/grants/batch') && req.method === 'POST') {
+      hubGrants.push({
+        grant_id: 'g_done_15',
+        network_id: 'net_15',
+        vault_key: 'K_DONE',
+        target_type: 'node',
+        target_id: 'n_1',
+        target_alias: 'node-1',
+        target_env_name: 'K_DONE',
+        status: 'active',
+        vault_version: 1,
+        vault_fingerprint: null,
+        synced_version: 1,
+        sync_state: 'synced',
+        last_activation: null,
+        last_error: null,
+        node_grants_capable: true,
+        granted_by: 'u1',
+        expires_at: null,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+        last_synced_at: Date.now(),
+      });
+      await new Promise(r => setTimeout(r, 350));
+      if (!res.writableEnded) json(res, 200, { ok: true });
+      return;
+    }
+    if (req.url?.startsWith('/api/secrets/grants') && req.method === 'GET') {
+      return json(res, 200, { ok: true, grants: hubGrants });
+    }
+    json(res, 404, { ok: false, error: 'not_found' });
+  }, async serverUrl => {
+    const cfg: HubConfig = { serverUrl, token: 'tok_15', networkId: 'net_15', profileId: 'prof_15' };
+    const t1 = targetNode('n_1', 'node-1');
+
+    // 超时发生在 ~70ms（远小于 25s）：K_DONE 已生效，但 K_MISSING 必须先标「还不确定」！
+    const stEarly: any = await sessionMod.startBatchGrantJob(cfg, {
+      vaultKeys: ['K_DONE', 'K_MISSING'],
+      targets: [t1],
+      timeoutMs: 70,
+      preSubmitGrants: [],
+    } as any);
+    const kDone = stEarly.outcome.results.find((r: any) => r.vault_key === 'K_DONE');
+    const kMissEarly = stEarly.outcome.results.find((r: any) => r.vault_key === 'K_MISSING');
+    assert.equal(kDone?.ok, true, 'already-written K_DONE should confirm immediately');
+    assert.equal(kMissEarly?.reconciled, 'uncertain', `missing cell <25s after submit MUST stay uncertain, got: ${JSON.stringify(kMissEarly)}`);
+    assert.equal(stEarly.hasUncertain, true, 'hasUncertain must stay true before 25s settle window');
+    assert.equal(batchMod.extractRetryableBatchCells(stEarly.outcome.results).count, 0, 'must NOT allow retry before 25s settle window');
+
+    // 10s 时重读：仍 <25s，K_MISSING 仍为 uncertain
+    const stAt10s = await (sessionMod.reconcileBatchGrantSession as any)(cfg, { nowMs: stEarly.startedAt + 10_000 });
+    const kMiss10s = stAt10s.outcome.results.find((r: any) => r.vault_key === 'K_MISSING');
+    assert.equal(kMiss10s?.reconciled, 'uncertain', 'missing cell at 10s (<25s) MUST still be uncertain');
+    assert.equal(stAt10s.hasUncertain, true);
+
+    // 26s 后再读：已过 25s 结算窗口，K_MISSING 正式定为 not_applied（没生效，可重试）
+    const stAt26s = await (sessionMod.reconcileBatchGrantSession as any)(cfg, { nowMs: stEarly.startedAt + 26_000 });
+    const kMiss26s = stAt26s.outcome.results.find((r: any) => r.vault_key === 'K_MISSING');
+    assert.equal(kMiss26s?.reconciled, 'not_applied', `missing cell >=25s after submit MUST resolve to not_applied, got: ${JSON.stringify(kMiss26s)}`);
+    assert.equal(stAt26s.hasUncertain, false);
+    assert.equal(batchMod.extractRetryableBatchCells(stAt26s.outcome.results).count, 1);
+  });
+  sessionMod.resetAllBatchGrantSessionsForTest();
+});
+
+// ── 16. (R4-#5) 冲突/结果行不截断密钥名和目标名（允许换行，不加 numberOfLines={1}） ──
+await check('16. result row wraps key and target names without single-line ellipsis truncation', () => {
+  const paneSrc = readFileSync(new URL('./HubSecretsPane.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const start = paneSrc.indexOf('const MemoResultRow =');
+  const end = paneSrc.indexOf('export default function HubSecretsPane');
+  assert(start >= 0 && end > start, 'MemoResultRow must exist');
+  const memoBlock = paneSrc.slice(start, end);
+  assert(!memoBlock.includes('numberOfLines={1}'), 'MemoResultRow MUST NOT truncate key/target names with numberOfLines={1}');
+});
+
+// ── 17. (R4-③ 顺手) 重试后合并保留上一轮已成功/不变/冲突的结果格 ──
+await check('17. retry merges updated cells into previous round results so earlier successes stay visible', async () => {
+  sessionMod.resetAllBatchGrantSessionsForTest();
+  let call = 0;
+  await withFakeHub((req, body, res) => {
+    if (req.url?.startsWith('/api/secrets/grants/batch') && req.method === 'POST') {
+      call++;
+      if (call === 1) {
+        return json(res, 200, {
+          ok: true,
+          network_id: 'net_17',
+          summary: { total: 2, created: 1, unchanged: 0, conflicts: 0, failed: 1, not_attempted: 0 },
+          results: [
+            { vault_key: 'K1', target_type: 'node', target_id: 'n_1', ok: true, created: true, grant_id: 'g_1' },
+            { vault_key: 'K2', target_type: 'node', target_id: 'n_1', ok: false, error: 'grant_write_failed', message: '临时超时' },
+          ],
+          notified_count: 1,
+        });
+      }
+      assert.deepEqual(body.vault_keys, ['K2'], 'retry must only send failed K2');
+      return json(res, 200, {
+        ok: true,
+        network_id: 'net_17',
+        summary: { total: 1, created: 1, unchanged: 0, conflicts: 0, failed: 0, not_attempted: 0 },
+        results: [
+          { vault_key: 'K2', target_type: 'node', target_id: 'n_1', ok: true, created: true, grant_id: 'g_2' },
+        ],
+        notified_count: 1,
+      });
+    }
+    json(res, 404, { ok: false, error: 'not_found' });
+  }, async serverUrl => {
+    const cfg: HubConfig = { serverUrl, token: 'tok_17', networkId: 'net_17', profileId: 'prof_17' };
+    const t1 = targetNode('n_1', 'node-1');
+    await sessionMod.startBatchGrantJob(cfg, { vaultKeys: ['K1', 'K2'], targets: [t1] });
+    const merged = await sessionMod.retryBatchGrantSession(cfg, [t1]);
+    assert.equal(merged.outcome?.results.length, 2, `merged results MUST keep round-1 K1 + retried K2, got ${merged.outcome?.results.length}`);
+    assert.equal(merged.outcome?.summary.total, 2);
+    assert.equal(merged.outcome?.summary.created, 2, 'merged summary.created must include round-1 K1 + retried K2');
+    assert.equal(merged.outcome?.summary.failed, 0);
+  });
+  sessionMod.resetAllBatchGrantSessionsForTest();
 });
 
 console.log(`${passed}/${passed + failed} secret-group-batch-contracts checks passed`);

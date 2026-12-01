@@ -85,6 +85,7 @@ import {
   reconcileBatchGrantSession,
   retryBatchGrantSession,
   startBatchGrantJob,
+  stopBatchGrantScope,
   subscribeBatchGrantSession,
   type BatchGrantSessionState,
   type LegacyPushCellOutcome,
@@ -93,7 +94,6 @@ import {
 import { colors, onThemeChange, radius, spacing, type, weight } from './theme';
 
 const TARGET_ROW_HEIGHT = 48;
-const RESULT_ROW_HEIGHT = 44;
 const MAX_SHOWN_CONFIRM_ITEMS = 8;
 const WEB_NO_OUTLINE = Platform.OS === 'web' ? ({ outlineStyle: 'none' } as any) : null;
 
@@ -283,11 +283,9 @@ const makeStyles = () => StyleSheet.create({
     backgroundColor: colors.card,
   },
   resultRow: {
-    height: RESULT_ROW_HEIGHT,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
+    minHeight: 50,
+    paddingVertical: 8,
+    gap: 4,
     borderBottomWidth: 0.5,
     borderBottomColor: colors.border,
   },
@@ -550,16 +548,16 @@ const MemoResultRow = React.memo(function MemoResultRow({
   styles: Styles;
 }) {
   const toneColor = cell.ok
-    ? (cell.created || cell.reconciled === 'applied' ? colors.running : colors.textSecondary)
+    ? (cell.created || cell.reconciled === 'created' || cell.reconciled === 'applied' ? colors.running : colors.textSecondary)
     : (cell.error === 'target_env_conflict' || cell.error === 'not_attempted' || cell.reconciled === 'uncertain' || cell.error === 'reconcile_uncertain'
       ? colors.blocked
       : colors.failed);
   return (
     <View style={styles.resultRow}>
-      <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: colors.text, fontSize: type.small, fontWeight: weight.strong }}>
+      <Text style={{ color: colors.text, fontSize: type.small, fontWeight: weight.strong, lineHeight: 18 }}>
         {cell.vault_key} → {targetLabel}
       </Text>
-      <Text numberOfLines={1} style={{ flexShrink: 1, color: toneColor, fontSize: type.small }}>
+      <Text style={{ color: toneColor, fontSize: type.small, lineHeight: 18 }}>
         {batchCellOutcomeLabel(cell)}
       </Text>
     </View>
@@ -629,13 +627,33 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
   const [auditLogs, setAuditLogs] = useState<SecretAuditEntry[] | null>(null);
   const distCtrl = useRef<AbortController | null>(null);
   const prevBatchPhaseRef = useRef<string | null>(batchSession?.phase ?? null);
+  const prevScopeCfgRef = useRef<Pick<HubConfig, 'serverUrl' | 'networkId' | 'profileId' | 'username' | 'token'> | null>(null);
   const [themeTick, setThemeTick] = useState(0);
   useEffect(() => onThemeChange(() => setThemeTick(n => n + 1)), []);
   useEffect(() => () => { distCtrl.current?.abort(); }, []);
   const styles = useMemo(() => makeStyles(), [themeTick]);
 
-  // 订阅本账号+本网络的批量授权持久化会话（切页/返回后再进来立即可见进行中进度或已完成结果；换号严格隔离）
+  // 订阅本账号+本网络的批量授权持久化会话（切页/返回后再进来立即可见进行中进度或已完成结果；换号/切网严格隔离并停发旧上下文后续分段）
   useEffect(() => {
+    const prevCfg = prevScopeCfgRef.current;
+    const nextCfgSnap = {
+      serverUrl: cfg.serverUrl,
+      networkId: cfg.networkId,
+      profileId: cfg.profileId,
+      username: cfg.username,
+      token: cfg.token,
+    };
+    if (
+      prevCfg
+      && (prevCfg.serverUrl !== nextCfgSnap.serverUrl
+        || prevCfg.networkId !== nextCfgSnap.networkId
+        || prevCfg.profileId !== nextCfgSnap.profileId
+        || prevCfg.username !== nextCfgSnap.username
+        || prevCfg.token !== nextCfgSnap.token)
+    ) {
+      stopBatchGrantScope(prevCfg);
+    }
+    prevScopeCfgRef.current = nextCfgSnap;
     const cur = getBatchGrantSession(cfg);
     setBatchSession(cur);
     prevBatchPhaseRef.current = cur?.phase ?? null;
@@ -1048,19 +1066,11 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     ),
     [styles, targetLabelBySig],
   );
-  const getResultItemLayout = useCallback(
-    (_: ArrayLike<BatchSecretGrantCellResult> | null | undefined, index: number) => ({
-      length: RESULT_ROW_HEIGHT,
-      offset: RESULT_ROW_HEIGHT * index,
-      index,
-    }),
-    [],
-  );
-
   const runLegacyPushForCells = useCallback(async (
     legacyCells: readonly BatchSecretGrantCellResult[],
     targetsBySig: ReadonlyMap<string, VaultDistributeTarget>,
     onLegacyProgress: (completed: number, total: number, label: string) => void,
+    shouldStop?: () => boolean,
   ): Promise<LegacyPushResult> => {
     const byKey = new Map<string, VaultDistributeTarget[]>();
     const cellOutcomes: Record<string, LegacyPushCellOutcome> = {};
@@ -1082,23 +1092,27 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     let failCount = 0;
     const legacyCtrl = new AbortController();
     for (const [vk, legacyList] of byKey) {
-      onLegacyProgress(doneCount, legacyCells.length, `正在为旧版目标推送 ${vk}（${doneCount}/${legacyCells.length}）…`);
-      const pushed = await distributeVaultKeyBatch(
-        cfg,
-        legacyList,
-        { vaultKey: vk, targetKey: vk },
-        legacyCtrl.signal,
-        { runScopedSecrets: scopedSecrets },
-      );
-      for (const item of pushed) {
-        doneCount++;
-        const cellSig = `${vk}|${item.targetId}`;
-        if (item.ok) {
-          okCount++;
-          cellOutcomes[cellSig] = { ok: true };
-        } else {
-          failCount++;
-          cellOutcomes[cellSig] = { ok: false, error: item.message || '旧版节点推送未确认，请重试' };
+      if (shouldStop?.()) break;
+      for (const targetObj of legacyList) {
+        if (shouldStop?.()) break;
+        onLegacyProgress(doneCount, legacyCells.length, `正在为旧版目标推送 ${vk}（${doneCount}/${legacyCells.length}）…`);
+        const pushed = await distributeVaultKeyBatch(
+          cfg,
+          [targetObj],
+          { vaultKey: vk, targetKey: vk },
+          legacyCtrl.signal,
+          { runScopedSecrets: scopedSecrets },
+        );
+        for (const item of pushed) {
+          doneCount++;
+          const cellSig = `${vk}|${item.targetId}`;
+          if (item.ok) {
+            okCount++;
+            cellOutcomes[cellSig] = { ok: true };
+          } else {
+            failCount++;
+            cellOutcomes[cellSig] = { ok: false, error: item.message || '旧版节点推送未确认，请重试' };
+          }
         }
       }
     }
@@ -1135,6 +1149,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
         vaultKeys: keysToRun,
         targets: chosenTargets,
         ttlSeconds: batchTtlSeconds,
+        preSubmitGrants: allGrantsState === 'ready' ? allGrants : null,
         previewSnapshot: allGrantsState === 'ready'
           ? { toCreate: batchPreview.toCreate, unchanged: batchPreview.unchanged, conflicts: batchPreview.conflicts }
           : null,
@@ -1147,7 +1162,7 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
     } catch (e: any) {
       setLocalBatchError(e instanceof BatchGrantBusyError ? e.message : friendlyNetworkErrorText(e, '批量授权未能启动，请重试'));
     }
-  }, [allGrantsState, batchPreview.conflicts, batchPreview.toCreate, batchPreview.unchanged, batchRunning, batchSelectedKeys, batchSelectedTargetIds, batchTtlSeconds, cfg, isWide, loadTargetsAndContext, runLegacyPushForCells, targets]);
+  }, [allGrants, allGrantsState, batchPreview.conflicts, batchPreview.toCreate, batchPreview.unchanged, batchRunning, batchSelectedKeys, batchSelectedTargetIds, batchTtlSeconds, cfg, isWide, loadTargetsAndContext, runLegacyPushForCells, targets]);
 
   const handleRetryBatch = useCallback(() => {
     if (batchRunning || batchSession?.hasUncertain) return;
@@ -1167,10 +1182,10 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
   const handleReconcileBatch = useCallback(() => {
     if (batchRunning) return;
     setLocalBatchError(null);
-    void reconcileBatchGrantSession(cfg).then(() => {
+    void reconcileBatchGrantSession(cfg, { runLegacyPush: runLegacyPushForCells }).then(() => {
       void loadTargetsAndContext();
     });
-  }, [batchRunning, cfg, loadTargetsAndContext]);
+  }, [batchRunning, cfg, loadTargetsAndContext, runLegacyPushForCells]);
 
   const renderSingleSecretRow = (row: HubSecretKey, insideNamedGroup: boolean) => {
     const when = hubSecretUpdatedAt(row.updated_at);
@@ -1937,10 +1952,28 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
                   有 {uncertainCount} 项还不确定是否生效
                 </Text>
                 <Text style={styles.meta}>
-                  请联网后点击下方「重新核对」，确认服务端状态前不可盲目重试。
+                  {batchSession.reconcileReadyAt && batchSession.reconcileReadyAt > Date.now()
+                    ? `服务端批量写入最长约 20 秒，请约 ${Math.max(1, Math.ceil((batchSession.reconcileReadyAt - Date.now()) / 1000))} 秒后再点击下方「重新核对」确认未生效项。`
+                    : '请联网后点击下方「重新核对」，确认服务端状态前不可盲目重试。'}
                 </Text>
               </View>
             ) : null}
+
+            {(() => {
+              const unknownLegacyRows = activeOutcome.results.filter(r => r.reconcileLegacyUnknown === true);
+              if (unknownLegacyRows.length === 0) return null;
+              const labels = [...new Set(unknownLegacyRows.map(r => targetLabelBySig[`${r.target_type}:${r.target_id}`] ?? r.target_id))];
+              return (
+                <View testID="hub-batch-legacy-unknown-notice" style={styles.driftBox}>
+                  <Text style={{ color: colors.blocked, fontSize: type.small, fontWeight: weight.strong }}>
+                    以下目标暂无法判断是否为旧版节点，请核对是否已自动同步
+                  </Text>
+                  <Text style={styles.meta}>
+                    {labels.join('、')}（服务端已记录授权；若是旧版节点，请进对应节点详情页手动推送一次）
+                  </Text>
+                </View>
+              );
+            })()}
 
             <View style={styles.metricRow}>
               <View style={styles.metricTile}>
@@ -1980,6 +2013,11 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
               )}
             </View>
 
+            {(activeOutcome.summary.applied ?? 0) > 0 ? (
+              <Text style={styles.muted}>
+                另有 {activeOutcome.summary.applied} 项已核对确认生效（无提交前记录，未计入新增）。
+              </Text>
+            ) : null}
             {activeOutcome.legacyProgress ? (
               <Text style={styles.meta}>{activeOutcome.legacyProgress}</Text>
             ) : null}
@@ -2046,7 +2084,6 @@ export default function HubSecretsPane({ cfg, onBack, onOpenTokens }: {
                   data={displayedResultRows}
                   keyExtractor={(item, idx) => `${item.vault_key}-${item.target_type}-${item.target_id}-${idx}`}
                   renderItem={renderResultItem}
-                  getItemLayout={getResultItemLayout}
                   initialNumToRender={16}
                   maxToRenderPerBatch={16}
                   windowSize={5}

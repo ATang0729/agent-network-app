@@ -423,7 +423,11 @@ function AppRoot() {
   // 落到这个账号上(不切当前账号),并换一个新 cfg 对象让各页面按新网络重读。发送路径(api.ts sendTask)
   // 和下面的启动 / 切账号复核都走这里。
   const correctNetworkId = (target: HubConfig, networkId: string) => {
+    const prevNetworkId = target.networkId;
     target.networkId = networkId;
+    if (prevNetworkId && prevNetworkId !== networkId) {
+      clearSwrMemoryCaches();
+    }
     void persistProfileNetworkId(target, networkId).catch(() => { /* 下次启动的复核会再改一次 */ });
     setCfg(prev => (prev && prev.serverUrl === target.serverUrl && prev.token === target.token ? { ...prev, networkId } : prev));
   };

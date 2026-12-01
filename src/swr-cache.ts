@@ -20,7 +20,14 @@
 // the cache backend is unavailable — a cache that cannot load is simply no cache.
 const storage = () => import('./storage');
 import { boardSnapshotFor, historyFile, historyFor, historyWith, type BoardSnapshot, type HistoryFile } from './swr-cache-model';
-import { clearAllBatchGrantSessions } from './secret-batch-session';
+
+const clearMemoryHooks = new Set<() => void>();
+
+/** Register a lightweight cleanup hook invoked on logout / account switch / local data deletion without introducing eager module coupling. */
+export function registerClearMemoryCacheHook(hook: () => void): () => void {
+  clearMemoryHooks.add(hook);
+  return () => { clearMemoryHooks.delete(hook); };
+}
 
 type ChatRow = Record<string, unknown>;
 
@@ -228,7 +235,9 @@ export function trimSwrMemoryCaches(): void {
 
 /** Clear all SWR in-memory mirrors on logout / account switch / local data deletion. */
 export function clearSwrMemoryCaches(): void {
-  clearAllBatchGrantSessions();
+  for (const hook of clearMemoryHooks) {
+    try { hook(); } catch { /* ignore hook errors during logout cleanup */ }
+  }
   lastBoardWrite.clear();
   orgMemory.clear();
   orgStatusMemory.clear();

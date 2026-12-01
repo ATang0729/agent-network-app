@@ -22,6 +22,7 @@ import {
   type BatchExecutionProgress,
 } from './secret-group-batch';
 import type { VaultDistributeTarget } from './vault-distribution';
+import { registerClearMemoryCacheHook } from './swr-cache';
 
 export interface LegacyPushCellOutcome {
   ok: boolean;
@@ -160,6 +161,8 @@ export function clearAllBatchGrantSessions(): void {
   inFlight.clear();
   for (const k of keys) emit(k, null);
 }
+
+registerClearMemoryCacheHook(() => clearAllBatchGrantSessions());
 
 export function resetAllBatchGrantSessionsForTest(): void {
   clearEpoch++;

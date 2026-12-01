@@ -118,9 +118,9 @@ await check('1. retry preserves original ttlSeconds across unmount/re-enter (fak
     assert.equal(seenPayloads[0].ttl_seconds, 86400);
     assert.equal(seenPayloads[1].ttl_seconds, 86400, 'retry HTTP request MUST send original ttl_seconds=86400, not null/forever');
   });
-  const paneSrc = readFileSync(new URL('./HubSecretsPane.tsx', import.meta.url), 'utf8');
-  assert(paneSrc.includes('沿用原有效期'), 'HubSecretsPane retry button/area must display preserved TTL label');
-  assert(paneSrc.includes('retryBatchGrantSession') || paneSrc.includes('batchSession.ttlSeconds'), 'HubSecretsPane must use session ttlSeconds on retry');
+  const paneSrc = readFileSync(new URL('./HubBatchGrantPane.tsx', import.meta.url), 'utf8');
+  assert(paneSrc.includes('沿用原有效期'), 'HubBatchGrantPane retry button/area must display preserved TTL label');
+  assert(paneSrc.includes('retryBatchGrantSession') || paneSrc.includes('batchSession.ttlSeconds'), 'HubBatchGrantPane must use session ttlSeconds on retry');
   sessionMod.resetAllBatchGrantSessionsForTest();
 });
 
@@ -256,7 +256,11 @@ await check('3. session isolates accounts, clears on switch/logout, and rejects 
 
 // ── 4. 现有授权读失败时严禁按 [] 算、必须禁点确认并提示重读 ──
 await check('4. unreadable existing grants disables confirm and never pretends empty []', () => {
-  const paneSrc = readFileSync(new URL('./HubSecretsPane.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const paneSrc = (
+    readFileSync(new URL('./HubSecretsPane.tsx', import.meta.url), 'utf8')
+    + '\n'
+    + readFileSync(new URL('./HubBatchGrantPane.tsx', import.meta.url), 'utf8')
+  ).replace(/\r\n/g, '\n');
   const scopedSrc = readFileSync(new URL('./ScopedSecretsSection.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   assert(paneSrc.includes('读不到现有授权，请重试'), 'HubSecretsPane must show unreadable-grants error copy');
   assert(scopedSrc.includes('读不到现有授权，请重试'), 'ScopedSecretsSection must show unreadable-grants error copy');
@@ -604,7 +608,7 @@ await check('10. result list sorts failures/not_attempted/conflicts first, folds
   );
   assert.deepEqual(successRows.map((r: any) => r.vault_key), ['K_OK1', 'K_OK2']);
 
-  const paneSrc = readFileSync(new URL('./HubSecretsPane.tsx', import.meta.url), 'utf8');
+  const paneSrc = readFileSync(new URL('./HubBatchGrantPane.tsx', import.meta.url), 'utf8');
   assert(!paneSrc.includes('activeOutcome.results.slice(0, 30)'), 'must NOT truncate results at 30 items');
   assert(paneSrc.includes('hub-batch-results-list'), 'must render virtualized FlatList for results');
   assert(paneSrc.includes('hub-batch-success-toggle'), 'must fold successes behind collapsible toggle');
@@ -1007,9 +1011,9 @@ await check('15. reconcile waits full 25s settle window before declaring missing
 
 // ── 16. (R4-#5) 冲突/结果行不截断密钥名和目标名（允许换行，不加 numberOfLines={1}） ──
 await check('16. result row wraps key and target names without single-line ellipsis truncation', () => {
-  const paneSrc = readFileSync(new URL('./HubSecretsPane.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const paneSrc = readFileSync(new URL('./HubBatchGrantPane.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const start = paneSrc.indexOf('const MemoResultRow =');
-  const end = paneSrc.indexOf('export default function HubSecretsPane');
+  const end = paneSrc.indexOf('export interface HubBatchGrantPaneProps');
   assert(start >= 0 && end > start, 'MemoResultRow must exist');
   const memoBlock = paneSrc.slice(start, end);
   assert(!memoBlock.includes('numberOfLines={1}'), 'MemoResultRow MUST NOT truncate key/target names with numberOfLines={1}');

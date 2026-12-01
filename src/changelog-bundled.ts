@@ -5,6 +5,11 @@
 export const BUNDLED_RELEASE_BODY: string = [
   "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.",
   "",
+  "What's new in 0.2.653:",
+  "",
+  "- 改进：手机 / 平板的「服务器 → 操作」里新增「密钥授权」与「密钥库」，在手机上也能看密钥授权情况、进密钥库管理（桌面端仍从左侧栏进入）。",
+  "- 修复：这些服务器子页的系统返回键统一回到「服务器」，并顺手修掉从 Hub Provider 页返回会跳到 Agent 列表的问题。",
+  "",
   "What's new in 0.2.652:",
   "",
   "- 改进：切换 Tab 不再丢搜索词与选中的会话，回来接着看；组织和定时任务切过去不用再等白屏。",

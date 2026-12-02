@@ -197,11 +197,12 @@ const flattenStyle = (style: any): Record<string, any> | undefined => {
   const flat = Array.isArray(style) ? Object.assign({}, ...style.flat(Infinity).filter(Boolean)) : style;
   return flat && typeof flat === 'object' ? flat : undefined;
 };
-const stubTag = (tag: string) => ({ children, testID, style, accessibilityLabel, ...rest }: any) => {
+const stubTag = (tag: string) => ({ children, testID, style, accessibilityLabel, numberOfLines, ...rest }: any) => {
   const resolvedStyle = typeof style === 'function' ? style({ pressed: false }) : style;
   return React.createElement(tag, {
     'data-testid': testID,
     'aria-label': accessibilityLabel,
+    'data-lines': numberOfLines !== undefined ? String(numberOfLines) : undefined,
     style: flattenStyle(resolvedStyle),
     'data-disabled': rest.disabled ? 'true' : undefined,
   }, children);
@@ -284,14 +285,20 @@ assert.ok(revealErrHtml.includes('data-testid="attachment-audio-detail-error"'),
 assert.ok(revealErrHtml.includes('打开文件夹失败：权限不足'), 'revealFailed detail text appears');
 assert.ok(revealErrHtml.includes(themeColors.failed), 'detailError uses failed color');
 
-// 9b. error prop renders attachment-audio-error with failed color
+// 9b. error prop renders attachment-audio-error in full-width bottom row (max 2 lines, failed color) while time slot shows —:—
 const errHtml = renderToStaticMarkup(React.createElement(AttachmentAudioCard, {
   ...baseProps,
-  error: '音频播放失败，请重试',
+  error: '无法播放此音频，请下载后打开',
 }));
+assert.ok(/data-testid="attachment-audio-time"[^>]*>—:—<\/span>/.test(errHtml), 'time slot shows —:— during error');
 assert.ok(errHtml.includes('data-testid="attachment-audio-error"'), 'error prop renders attachment-audio-error');
-assert.ok(errHtml.includes('音频播放失败，请重试'), 'error text appears');
+assert.ok(errHtml.includes('data-testid="attachment-audio-error" data-lines="2"'), 'error renders with up to 2 lines in detail row');
+assert.ok(errHtml.includes('无法播放此音频，请下载后打开'), 'error text including next-step guidance appears untruncated');
 assert.ok(errHtml.includes(themeColors.failed), 'error text uses failed color');
+
+// 9b2. saved path middle ellipsis preserves .mp3 extension
+const savedPathCompact = fitName('已保存到 Downloads/seedaudio15_3_cinematic_dialogue.mp3', 240, measure);
+assert.ok(savedPathCompact.includes('…') && savedPathCompact.endsWith('.mp3'), 'saved path middle ellipsis retains file suffix');
 
 // 9c. saved state promotes reveal to primary button (folder icon) and moves save-as to more menu
 const savedActions = [

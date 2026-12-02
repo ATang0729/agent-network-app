@@ -107,6 +107,7 @@ export default function AttachmentAudioCard({
   const trackWidthRef = useRef(0);
   const [trackWidth, setTrackWidth] = useState(0);
   const [nameWidth, setNameWidth] = useState(0);
+  const [detailWidth, setDetailWidth] = useState(0);
   // React Native Web does not implement middle ellipsis. Measure the actual
   // available title width, keeping the suffix in the same text node.
   const displayName = useMemo(() => {
@@ -116,6 +117,13 @@ export default function AttachmentAudioCard({
     context.font = '500 14px system-ui, sans-serif';
     return measuredAudioName(name, nameWidth, text => context.measureText(text).width);
   }, [name, nameWidth]);
+  const displayDetail = useMemo(() => {
+    if (!detail || detailError || Platform.OS !== 'web' || detailWidth <= 0 || typeof document === 'undefined') return detail;
+    const context = document.createElement('canvas').getContext('2d');
+    if (!context) return detail;
+    context.font = '400 11px system-ui, sans-serif';
+    return measuredAudioName(detail, detailWidth, text => context.measureText(text).width);
+  }, [detail, detailError, detailWidth]);
 
   const onTrackLayout = (e: LayoutChangeEvent) => {
     const w = e.nativeEvent.layout.width;
@@ -132,17 +140,15 @@ export default function AttachmentAudioCard({
     onSeek(Math.max(0, Math.min(1, x / width)));
   };
 
-  const statusLine = error
-    ? error
-    : loading
-      ? (progressText ? `${t('chat.audio.loading')} · ${progressText}` : t('chat.audio.loading'))
-      : loaded && duration > 0
-        ? undefined
-        : undefined;
+  const loadingLine = !error && loading
+    ? (progressText ? `${t('chat.audio.loading')} · ${progressText}` : t('chat.audio.loading'))
+    : undefined;
 
-  const timeText = loaded && duration > 0
-    ? `${formatAudioTime(currentTime)} / ${formatAudioTime(duration)}`
-    : '—:—';
+  const timeText = error
+    ? '—:—'
+    : loaded && duration > 0
+      ? `${formatAudioTime(currentTime)} / ${formatAudioTime(duration)}`
+      : '—:—';
 
   const rateLabel = formatPlaybackRate(playbackRate);
   const [menuAnchor, setMenuAnchor] = useState<SelectAnchor | null>(null);
@@ -228,11 +234,11 @@ export default function AttachmentAudioCard({
 
         <View style={styles.timeRow}>
           <Text
-            style={[styles.timeText, statusLine ? styles.statusText : styles.timeNoShrink, error ? styles.error : undefined]}
+            style={[styles.timeText, loadingLine ? styles.statusText : styles.timeNoShrink]}
             numberOfLines={1}
-            testID={statusLine ? (error ? 'attachment-audio-error' : 'attachment-audio-status') : 'attachment-audio-time'}
+            testID={loadingLine ? 'attachment-audio-status' : 'attachment-audio-time'}
           >
-            {statusLine || timeText}
+            {loadingLine || timeText}
           </Text>
           <Pressable
             testID="attachment-audio-rate"
@@ -295,16 +301,27 @@ export default function AttachmentAudioCard({
           if (action && !action.disabled && menuEvent.current) action.onPress(menuEvent.current);
         }} />
       </View>
-      {detail ? (
-        <View style={styles.detailRow}>
-          <Text
-            testID={detailError ? 'attachment-audio-detail-error' : 'attachment-audio-detail'}
-            style={[styles.footerDetail, detailError ? styles.error : undefined]}
-            numberOfLines={1}
-            ellipsizeMode="middle"
-          >
-            {detail}
-          </Text>
+      {error || detail ? (
+        <View style={styles.detailRow} onLayout={event => setDetailWidth(Math.max(0, event.nativeEvent.layout.width - 28))}>
+          {error ? (
+            <Text
+              testID="attachment-audio-error"
+              style={[styles.footerDetail, styles.error]}
+              numberOfLines={2}
+            >
+              {error}
+            </Text>
+          ) : null}
+          {detail ? (
+            <Text
+              testID={detailError ? 'attachment-audio-detail-error' : 'attachment-audio-detail'}
+              style={[styles.footerDetail, detailError ? styles.error : undefined]}
+              numberOfLines={detailError ? 2 : 1}
+              ellipsizeMode="middle"
+            >
+              {displayDetail}
+            </Text>
+          ) : null}
         </View>
       ) : null}
     </View>

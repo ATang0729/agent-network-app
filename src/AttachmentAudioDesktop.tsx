@@ -339,6 +339,7 @@ export default function AttachmentAudioDesktop({
       progressText={downloading ? job.progress : fetchProgress}
       error={effectiveError}
       detail={footerDetail}
+      detailError={!!note}
       onTogglePlay={() => { void togglePlay(); }}
       onSeek={seek}
       onCycleRate={cycleRate}

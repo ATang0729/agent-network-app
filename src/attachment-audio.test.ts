@@ -1,5 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { readFileSync } from 'node:fs';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
 import {
   activeAudioPlaybackId,
@@ -168,8 +170,162 @@ assert.ok(!audioCard.includes('@expo/vector-icons'), 'AttachmentAudioCard must i
 assert.ok(recorder.includes('stopAllAudioPlayback()'), 'voice recorder pauses inline audio playback on start');
 
 const ionGlyphs = JSON.parse(readFileSync(new URL('../node_modules/@expo/vector-icons/build/vendor/react-native-vector-icons/glyphmaps/Ionicons.json', import.meta.url), 'utf8')) as Record<string, number>;
-for (const icon of ['play', 'pause', 'musical-notes']) {
+for (const icon of ['play', 'pause', 'musical-notes', 'download-outline', 'folder-open-outline', 'share-outline', 'ellipsis-horizontal']) {
   assert.equal(typeof ionGlyphs[icon], 'number', `Ionicons glyph ${icon} must exist`);
 }
 
-console.log('attachment audio: model, bus, i18n, and cross-platform wiring checks passed');
+// 9. Real component render tests for detail, error styling, saved primary reveal button, and mobile share icon
+const cardModule = { exports: {} as Record<string, any> };
+const cardJs = ts.transpileModule(audioCard, {
+  compilerOptions: {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2022,
+    jsx: ts.JsxEmit.ReactJSX,
+  },
+}).outputText;
+const themeColors = {
+  text: '#111111',
+  textSecondary: '#555555',
+  textMuted: '#777777',
+  card: '#ffffff',
+  border: '#dddddd',
+  subtleFill: '#f3f3f3',
+  accent: '#007aff',
+  failed: '#d93025',
+};
+const flattenStyle = (style: any): Record<string, any> | undefined => {
+  const flat = Array.isArray(style) ? Object.assign({}, ...style.flat(Infinity).filter(Boolean)) : style;
+  return flat && typeof flat === 'object' ? flat : undefined;
+};
+const stubTag = (tag: string) => ({ children, testID, style, accessibilityLabel, ...rest }: any) => {
+  const resolvedStyle = typeof style === 'function' ? style({ pressed: false }) : style;
+  return React.createElement(tag, {
+    'data-testid': testID,
+    'aria-label': accessibilityLabel,
+    style: flattenStyle(resolvedStyle),
+    'data-disabled': rest.disabled ? 'true' : undefined,
+  }, children);
+};
+const rnStub = {
+  ActivityIndicator: stubTag('span'),
+  Platform: { OS: 'ios' },
+  Pressable: stubTag('button'),
+  StyleSheet: { create: (s: any) => s, hairlineWidth: 1 },
+  View: stubTag('div'),
+};
+const cardRequire = (id: string) => {
+  if (id === 'react') return React;
+  if (id === 'react/jsx-runtime') {
+    const makeEl = (type: any, props: any, key: any) => {
+      const { children, ...rest } = props ?? {};
+      const nextProps = key !== undefined ? { ...rest, key } : rest;
+      return Array.isArray(children)
+        ? React.createElement(type, nextProps, ...children)
+        : children !== undefined
+          ? React.createElement(type, nextProps, children)
+          : React.createElement(type, nextProps);
+    };
+    return { jsx: makeEl, jsxs: makeEl, Fragment: React.Fragment };
+  }
+  if (id === 'react-native') return rnStub;
+  if (id === './ui-text') return { Text: stubTag('span') };
+  if (id === './icons') return {
+    Ionicons: ({ name, color }: any) => React.createElement('i', { 'data-icon': name, 'data-color': color }),
+  };
+  if (id === './TaskSelectMenu') return {
+    SelectMenu: ({ options, testID }: any) => React.createElement('div', {
+      'data-testid': testID,
+      'data-options': (options ?? []).map((o: any) => o.id).join(','),
+    }),
+  };
+  if (id === './theme') return {
+    colors: themeColors,
+    onThemeChange: () => {},
+    radius: { control: 10, pill: 999, inline: 6 },
+    weight: { strong: '600' },
+  };
+  if (id === './attachment-audio-model') return { clampAudioProgress, formatAudioTime, formatPlaybackRate };
+  if (id === './i18n-react') return { useTranslation: () => ({ t: (k: string) => k }) };
+  if (id === './i18n-chat') return {};
+  throw new Error(`Unexpected import in AttachmentAudioCard.tsx: ${id}`);
+};
+new Function('exports', 'module', 'require', cardJs)(cardModule.exports, cardModule, cardRequire);
+const AttachmentAudioCard = cardModule.exports.default;
+const selectAudioActions = cardModule.exports.selectAudioActions;
+
+const noop = () => {};
+const baseProps = {
+  name: 'seedaudio15_3_cinematic_dialogue.mp3',
+  playing: false,
+  loading: false,
+  loaded: true,
+  currentTime: 12,
+  duration: 64,
+  playbackRate: 1,
+  onTogglePlay: noop,
+  onSeek: noop,
+  onCycleRate: noop,
+};
+
+// 9a. detail renders inside card; detailError uses failed color
+const detailHtml = renderToStaticMarkup(React.createElement(AttachmentAudioCard, {
+  ...baseProps,
+  detail: '已保存到 Downloads/seedaudio15_3_cinematic_dialogue.mp3',
+}));
+assert.ok(detailHtml.includes('data-testid="attachment-audio-detail"'), 'detail prop renders with testID');
+assert.ok(detailHtml.includes('已保存到 Downloads/seedaudio15_3_cinematic_dialogue.mp3'), 'detail text appears in card');
+
+const revealErrHtml = renderToStaticMarkup(React.createElement(AttachmentAudioCard, {
+  ...baseProps,
+  detail: '打开文件夹失败：权限不足',
+  detailError: true,
+}));
+assert.ok(revealErrHtml.includes('data-testid="attachment-audio-detail-error"'), 'detailError renders error testID');
+assert.ok(revealErrHtml.includes('打开文件夹失败：权限不足'), 'revealFailed detail text appears');
+assert.ok(revealErrHtml.includes(themeColors.failed), 'detailError uses failed color');
+
+// 9b. error prop renders attachment-audio-error with failed color
+const errHtml = renderToStaticMarkup(React.createElement(AttachmentAudioCard, {
+  ...baseProps,
+  error: '音频播放失败，请重试',
+}));
+assert.ok(errHtml.includes('data-testid="attachment-audio-error"'), 'error prop renders attachment-audio-error');
+assert.ok(errHtml.includes('音频播放失败，请重试'), 'error text appears');
+assert.ok(errHtml.includes(themeColors.failed), 'error text uses failed color');
+
+// 9c. saved state promotes reveal to primary button (folder icon) and moves save-as to more menu
+const savedActions = [
+  { key: 'reveal', label: '在文件夹中显示', onPress: noop, testID: 'attachment-audio-reveal' },
+  { key: 'save-as', label: '另存为', onPress: noop, testID: 'attachment-audio-save-as' },
+];
+const savedPicked = selectAudioActions(savedActions);
+assert.equal(savedPicked.primary?.key, 'reveal', 'saved state primary action must be reveal');
+assert.equal(savedPicked.primaryIcon, 'folder-open-outline', 'reveal uses folder icon');
+assert.deepEqual(savedPicked.more.map((a: any) => a.key), ['save-as'], 'save-as moves into more menu');
+const savedHtml = renderToStaticMarkup(React.createElement(AttachmentAudioCard, {
+  ...baseProps,
+  detail: '已保存到 Downloads/demo.mp3',
+  actions: savedActions,
+}));
+assert.ok(savedHtml.includes('data-testid="attachment-audio-reveal"'), 'saved card renders reveal as primary button');
+assert.ok(savedHtml.includes('data-icon="folder-open-outline"'), 'saved primary button uses folder icon');
+assert.ok(savedHtml.includes('data-testid="attachment-audio-more-menu" data-options="save-as"'), 'save-as is in overflow menu');
+assert.ok(!savedHtml.includes('data-icon="download-outline"'), 'saved primary button must not use download icon');
+
+// 9d. mobile share action uses share icon (not download icon)
+const shareHtml = renderToStaticMarkup(React.createElement(AttachmentAudioCard, {
+  ...baseProps,
+  actions: [{ key: 'share', label: '保存 / 分享', onPress: noop, testID: 'attachment-audio-save' }],
+}));
+assert.ok(shareHtml.includes('data-icon="share-outline"'), 'mobile share action uses share icon');
+assert.ok(!shareHtml.includes('data-icon="download-outline"'), 'mobile share action must not use download icon');
+
+// 9e. desktop unsaved download action uses download icon
+const dlHtml = renderToStaticMarkup(React.createElement(AttachmentAudioCard, {
+  ...baseProps,
+  actions: [{ key: 'download', label: '下载', onPress: noop, testID: 'attachment-audio-save' }],
+}));
+assert.ok(dlHtml.includes('data-icon="download-outline"'), 'unsaved download action uses download icon');
+assert.ok(desktopAudio.includes('detailError={!!note}'), 'AttachmentAudioDesktop marks reveal failure detail as error');
+
+console.log('attachment audio: model, bus, i18n, render, and cross-platform wiring checks passed');

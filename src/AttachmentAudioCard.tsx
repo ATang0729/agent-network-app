@@ -32,6 +32,30 @@ export interface AttachmentAudioAction {
   testID?: string;
 }
 
+export type AudioPrimaryIcon = 'folder-open-outline' | 'share-outline' | 'download-outline';
+
+export function selectAudioActions(actions?: AttachmentAudioAction[]): {
+  primary?: AttachmentAudioAction;
+  primaryIcon?: AudioPrimaryIcon;
+  more: AttachmentAudioAction[];
+} {
+  if (!actions || actions.length === 0) return { more: [] };
+  const primary = actions.find(action => action.key === 'reveal')
+    ?? actions.find(action => action.key === 'download' || action.key === 'share')
+    ?? actions.find(action => action.key === 'save-as')
+    ?? actions[0];
+  const primaryIcon: AudioPrimaryIcon = primary.key === 'reveal'
+    ? 'folder-open-outline'
+    : primary.key === 'share'
+      ? 'share-outline'
+      : 'download-outline';
+  return {
+    primary,
+    primaryIcon,
+    more: actions.filter(action => action !== primary),
+  };
+}
+
 export interface AttachmentAudioCardProps {
   name: string;
   mime?: string;
@@ -45,6 +69,7 @@ export interface AttachmentAudioCardProps {
   progressText?: string;
   error?: string | null;
   detail?: string;
+  detailError?: boolean;
   onTogglePlay: () => void;
   onSeek: (ratio: number) => void;
   onCycleRate: () => void;
@@ -65,6 +90,7 @@ export default function AttachmentAudioCard({
   progressText,
   error,
   detail,
+  detailError,
   onTogglePlay,
   onSeek,
   onCycleRate,
@@ -121,9 +147,7 @@ export default function AttachmentAudioCard({
   const rateLabel = formatPlaybackRate(playbackRate);
   const [menuAnchor, setMenuAnchor] = useState<SelectAnchor | null>(null);
   const menuEvent = useRef<GestureResponderEvent | null>(null);
-  const downloadAction = actions?.find(action => action.key === 'download' || action.key === 'share')
-    ?? actions?.find(action => action.key === 'save-as');
-  const moreActions = actions?.filter(action => action !== downloadAction) ?? [];
+  const { primary: primaryAction, primaryIcon, more: moreActions } = selectAudioActions(actions);
 
   return (
     <View testID={testID} style={styles.card}>
@@ -203,7 +227,13 @@ export default function AttachmentAudioCard({
         </Pressable>
 
         <View style={styles.timeRow}>
-          <Text style={[styles.timeText, statusLine && styles.statusText]} numberOfLines={1} testID={statusLine ? (error ? 'attachment-audio-error' : 'attachment-audio-status') : 'attachment-audio-time'}>{statusLine || timeText}</Text>
+          <Text
+            style={[styles.timeText, statusLine ? styles.statusText : styles.timeNoShrink, error ? styles.error : undefined]}
+            numberOfLines={1}
+            testID={statusLine ? (error ? 'attachment-audio-error' : 'attachment-audio-status') : 'attachment-audio-time'}
+          >
+            {statusLine || timeText}
+          </Text>
           <Pressable
             testID="attachment-audio-rate"
             accessibilityRole="button"
@@ -222,27 +252,38 @@ export default function AttachmentAudioCard({
       </View>
         </View>
 
-      {downloadAction ? (
-        <Pressable
-          testID={downloadAction.testID}
-          accessibilityRole="button"
-          accessibilityLabel={`${downloadAction.label} ${name}`}
-          accessibilityState={{ disabled: !!downloadAction.disabled }}
-          disabled={downloadAction.disabled}
-          onPress={downloadAction.onPress}
-          style={({ pressed }) => [styles.iconAction, downloadAction.disabled && styles.actionDisabled, pressed && styles.pressed]}
-        >
-          <Ionicons name="download-outline" size={18} color={colors.textSecondary} />
-        </Pressable>
-      ) : null}
-      {moreActions.length > 0 ? (
-        <Pressable accessibilityRole="button" accessibilityLabel={t('chat.more')} onPress={event => {
-          event.persist();
-          menuEvent.current = event;
-          setMenuAnchor({ x: event.nativeEvent.pageX, y: event.nativeEvent.pageY, w: 44, h: 0 });
-        }} style={styles.iconAction}>
-          <Ionicons name="ellipsis-horizontal" size={18} color={colors.textSecondary} />
-        </Pressable>
+      {primaryAction || moreActions.length > 0 ? (
+        <View style={styles.iconActions}>
+          {primaryAction && primaryIcon ? (
+            <Pressable
+              testID={primaryAction.testID}
+              accessibilityRole="button"
+              accessibilityLabel={primaryAction.accessibilityLabel ?? `${primaryAction.label} ${name}`}
+              accessibilityState={{ disabled: !!primaryAction.disabled }}
+              disabled={primaryAction.disabled}
+              onPress={primaryAction.onPress}
+              hitSlop={{ top: 0, bottom: 0, left: 4, right: 4 }}
+              style={({ pressed }) => [styles.iconAction, primaryAction.disabled && styles.actionDisabled, pressed && styles.pressed]}
+            >
+              <Ionicons name={primaryIcon} size={18} color={colors.textSecondary} />
+            </Pressable>
+          ) : null}
+          {moreActions.length > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t('chat.more')}
+              hitSlop={{ top: 0, bottom: 0, left: 4, right: 4 }}
+              onPress={event => {
+                event.persist();
+                menuEvent.current = event;
+                setMenuAnchor({ x: event.nativeEvent.pageX, y: event.nativeEvent.pageY, w: 44, h: 0 });
+              }}
+              style={({ pressed }) => [styles.iconAction, pressed && styles.pressed]}
+            >
+              <Ionicons name="ellipsis-horizontal" size={18} color={colors.textSecondary} />
+            </Pressable>
+          ) : null}
+        </View>
       ) : null}
       <SelectMenu anchor={menuAnchor} touch={Platform.OS !== 'web'} title={t('chat.more')}
         options={moreActions.map(action => ({ id: action.key, label: action.accessibilityLabel ?? action.label, disabled: action.disabled }))}
@@ -254,6 +295,18 @@ export default function AttachmentAudioCard({
           if (action && !action.disabled && menuEvent.current) action.onPress(menuEvent.current);
         }} />
       </View>
+      {detail ? (
+        <View style={styles.detailRow}>
+          <Text
+            testID={detailError ? 'attachment-audio-detail-error' : 'attachment-audio-detail'}
+            style={[styles.footerDetail, detailError ? styles.error : undefined]}
+            numberOfLines={1}
+            ellipsizeMode="middle"
+          >
+            {detail}
+          </Text>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -271,7 +324,9 @@ const makeStyles = () => StyleSheet.create({
     overflow: 'hidden',
   },
   pressed: { opacity: 0.78 },
-  iconAction: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
+  iconActions: { flexDirection: 'row', alignItems: 'center', flexShrink: 0 },
+  iconAction: { width: 36, height: 44, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
+  detailRow: { paddingHorizontal: 14, paddingBottom: 8, marginTop: -2 },
   body: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -308,11 +363,12 @@ const makeStyles = () => StyleSheet.create({
   badgeText: { fontSize: 9, lineHeight: 12, fontWeight: weight.strong, letterSpacing: 0.4 },
   secondary: { fontSize: 11, lineHeight: 15, color: colors.textMuted, flexShrink: 1 },
   error: { color: colors.failed },
-  controls: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  controls: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   statusText: { flexShrink: 1 },
+  timeNoShrink: { flexShrink: 0 },
   trackHit: {
     flex: 1,
-    minWidth: 44,
+    minWidth: 28,
     height: 24,
     justifyContent: 'center',
     ...(Platform.OS === 'web' ? ({ cursor: 'pointer' } as object) : {}),

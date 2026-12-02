@@ -642,6 +642,11 @@ jobs:
           releaseBody: |-
             macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.
 
+            What's new in 0.2.654:
+
+            - 修复：聊天页底部切换模型时，偶尔会绑到旧的会话信息、或读取失败后再点「重试」没反应；现在每次打开都按当前会话重新读取，读取中不再让停止按钮和工具栏闪一下，提示也改成了大白话。
+            - 改进：音频附件卡片更紧凑，长文件名中间省略、保留扩展名；下载后主按钮变成「在文件夹中显示」，保存位置和失败原因直接显示在卡片下方；手机上分享用分享图标。
+
             What's new in 0.2.653:
 
             - 改进：手机 / 平板的「服务器 → 操作」里新增「密钥授权」与「密钥库」，在手机上也能看密钥授权情况、进密钥库管理（桌面端仍从左侧栏进入）。

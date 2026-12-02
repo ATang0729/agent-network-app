@@ -59,6 +59,7 @@ interface Props {
   node: HubNode | null;
   /** node=null 时的真实原因（无绑定 / 歧义 / 读取失败）。 */
   targetError?: string | null;
+  onRetryTarget?: () => void;
   /** 可信当前模型（上报或同 scope config 读回），可能为 null（未知）。 */
   currentModel: string | null;
   /** 可信当前档位：undefined=未知，null=明确默认，string=选中档。 */
@@ -97,7 +98,7 @@ const VARIANT_CONFIRM_MAX_MS = 60 * 60 * 1000;
 
 const INTERNAL_AGENTS = new Set(['compaction', 'title', 'summary']);
 
-export default function ComposerModelPalette({ cfg, node, targetError, currentModel, currentVariant, onReadback, onClose, onOpenModelSettings }: Props) {
+export default function ComposerModelPalette({ cfg, node, targetError, onRetryTarget, currentModel, currentVariant, onReadback, onClose, onOpenModelSettings }: Props) {
   const styles = makeStyles();
   const { height: windowHeight } = useWindowDimensions();
   const [query, setQuery] = useState('');
@@ -986,7 +987,10 @@ export default function ComposerModelPalette({ cfg, node, targetError, currentMo
           <Pressable
             testID="model-palette-retry"
             accessibilityRole="button"
-            onPress={() => setCatalogAttempt(n => n + 1)}
+            onPress={() => {
+              if (targetError && onRetryTarget) onRetryTarget();
+              else setCatalogAttempt(n => n + 1);
+            }}
             style={styles.retryButton}
           >
             <Text style={styles.retryLabel}>{t('chat.modelPicker.retry')}</Text>

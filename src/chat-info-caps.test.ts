@@ -74,7 +74,7 @@ const api = strip(read('api.ts'));
 ck('api: fetchStatus is the light projection, fetchNodeStatus the full one', /fetchStatus = (?:async )?\(cfg: HubConfig\)\s*=>\s*\{?[\s\S]{0,240}?get<[^>]+>\(cfg, '\/api\/status\?light=1'\)/.test(api) && /fetchNodeStatus = \(cfg: HubConfig, alias\?: string\) =>\s*get<[^>]+>\(cfg, nodeStatusPath\(cfg\.networkId, alias\)\)/.test(api));
 ck('api: the agent list read remembers alias -> network (#1974)', api.includes('rememberAliasNetworks(aliasNetworkCache, data?.sessions)'));
 ck('chat: caps come from the full status (fetchNodeStatus → chatInfoCaps → setFullCaps)', /fetchNodeStatus\(cfg, alias\)[\s\S]{0,400}chatInfoCaps\(s\)[\s\S]{0,200}setFullCaps\(/.test(chat));
-ck('chat: the full read re-runs when info/model panels open or session retry is requested', /\}, \[cfg, alias, infoOpen, composerModelScope, modelSheetOpen, controlAttempt\]\);/.test(chat));
+ck('chat: the full read re-runs when info panel opens or model-sheet open/retry bumps controlAttempt', /\}, \[cfg, alias, infoOpen, composerModelScope, controlAttempt\]\);/.test(chat));
 ck('chat: full caps win, light only as fallback', /const sessionCaps = fullCaps \?\? lightCaps;/.test(chat));
 ck('chat: switching chats clears the previous caps and scoped session-control state', /useEffect\(\(\) => \{ setFullCaps\(null\); setControlState\(null\); \}, \[cfg, alias\]\);/.test(chat));
 ck('chat: no inline caps judgement left (one rule, in chat-info-model)', !/rules_file_capable === true/.test(chat) && !/skills_capable === true/.test(chat));

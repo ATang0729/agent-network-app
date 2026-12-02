@@ -2517,7 +2517,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
   const hasActiveTurnTask = useMemo(() => hasActiveInboundTurn(messages, alias), [messages, alias]);
   const stopSuppressed = isStopSuppressed(postStopSuppress, { sessionStatus, activeTaskId: activeInboundTaskId });
   const turnStatus = effectiveTurnStatus({ sessionStatus, hasActiveTurnTask, suppressedAfterStop: stopSuppressed });
-  const [controlState, setControlState] = useState<{ scope: object; kind: 'loading' | 'ready' | 'error'; session: Session | null } | null>(null);
+  const [controlState, setControlState] = useState<{ scope: object; attempt: number; kind: 'loading' | 'ready' | 'error'; session: Session | null } | null>(null);
   const [controlAttempt, setControlAttempt] = useState(0);
   // Vincent 2026-10-19: the chat header had empty space next to the name —
   // show which model this agent is running (same row the 30s poll already has).
@@ -2529,7 +2529,9 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
   // A-B-A gets a fresh scope as well; no credentials enter a serialized key.
   const composerModelScope = useMemo(() => ({}), [cfg, alias]);
   const controlSession = controlState?.scope === composerModelScope ? controlState.session : null;
-  const controlLoad = controlState?.scope === composerModelScope ? controlState.kind : 'loading';
+  const controlLoad = controlState?.scope === composerModelScope && controlState.attempt === controlAttempt
+    ? controlState.kind
+    : 'loading';
   // 聊天信息里「规则文件」「技能」出不出现,口径同节点信息页(visibleNodeSections)。
   // 能力位只在全量 /api/status 里有(chat-info-model.ts chatInfoCaps 顶部):下面 30s 的 light 轮询
   // 只给得出 agent-node 那一半(lightCaps,兜底);全量行在进聊天和每次打开聊天信息时取一次(fullCaps)。
@@ -2538,7 +2540,12 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
   const sessionCaps = fullCaps ?? lightCaps;
   // 输入框底部：同 scope 受权 config 的有效模型/档位优先；否则只显示会话上报模型、档位未知。
   // 未知/过期明确提示，不冒充此刻原生模型回读。点击复用现有节点模型面板。
-  const [modelSheetOpen, setModelSheetOpen] = useState(false);
+  const [modelSheetOpen, setModelSheetOpenRaw] = useState(false);
+  const setModelSheetOpen = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(modelSheetOpen) : next;
+    if (resolved && !modelSheetOpen) setControlAttempt(n => n + 1);
+    setModelSheetOpenRaw(resolved);
+  }, [modelSheetOpen]);
   // 切换：复用现有节点设置路径（fetchNodeConfig / updateNodeConfig(baseRevision) / 回读）。
   // 解析出来的目标绑定：**连同作用域一起存**，渲染时再校验一次当前 scope（key 只能保证 remount，
   // 不能替代首帧门：换账号/网络后第一帧就可能拿到旧 state）。
@@ -2879,12 +2886,17 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
   }, [cfg, alias, matchedControlNodeId, infoOpen, foreground, hasActiveTurnTask]);
   useEffect(() => {
     let live = true;
-    setControlState({ scope: composerModelScope, kind: 'loading', session: null });
+    setControlState(prev => ({
+      scope: composerModelScope,
+      attempt: controlAttempt,
+      kind: 'loading',
+      session: prev?.scope === composerModelScope ? prev.session : null,
+    }));
     fetchNodeStatus(cfg, alias)
       .then(data => {
         if (!live) return;
         const s = (data.sessions ?? []).find(x => x.alias === alias);
-        setControlState({ scope: composerModelScope, kind: 'ready', session: s ?? null });
+        setControlState({ scope: composerModelScope, attempt: controlAttempt, kind: 'ready', session: s ?? null });
         setTurnReport({ cfg, alias, session: s ?? null });
         if (!s) return;
         const next = chatInfoCaps(s);
@@ -2911,10 +2923,17 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
         }
       })
       .catch(() => {
-        if (live) setControlState({ scope: composerModelScope, kind: 'error', session: null });
+        if (live) {
+          setControlState(prev => ({
+            scope: composerModelScope,
+            attempt: controlAttempt,
+            kind: 'error',
+            session: prev?.scope === composerModelScope ? prev.session : null,
+          }));
+        }
       });
     return () => { live = false; };
-  }, [cfg, alias, infoOpen, composerModelScope, modelSheetOpen, controlAttempt]);
+  }, [cfg, alias, infoOpen, composerModelScope, controlAttempt]);
 
   // #4863 —— 打开「聊天信息」时取这台节点的部门归属 + 组织树（用于「所属部门」那一行）。
   // 取不到（旧 Hub / 无部门表）也照样给一行「未归属」——**这一行不能消失**。
@@ -3058,7 +3077,6 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
         onReadback={receiveEffectiveConfig}
         onRetryTarget={() => {
           setSwitchState({ kind: 'idle' });
-          setControlState({ scope: composerModelScope, kind: 'loading', session: null });
           setControlAttempt(n => n + 1);
         }}
         onClose={() => setModelSheetOpen(false)}

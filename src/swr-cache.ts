@@ -21,6 +21,38 @@
 const storage = () => import('./storage');
 import { boardSnapshotFor, historyFile, historyFor, historyWith, type BoardSnapshot, type HistoryFile } from './swr-cache-model';
 
+const clearMemoryHooks = new Set<() => void>();
+
+export interface ScopeStopConfig {
+  serverUrl: string;
+  networkId?: string;
+  profileId?: string;
+  username?: string;
+  token: string;
+}
+
+type StopScopeHook = (cfg: ScopeStopConfig) => void;
+const stopScopeHooks = new Set<StopScopeHook>();
+
+/** Register a lightweight cleanup hook invoked on logout / account switch / local data deletion without introducing eager module coupling. */
+export function registerClearMemoryCacheHook(hook: () => void): () => void {
+  clearMemoryHooks.add(hook);
+  return () => { clearMemoryHooks.delete(hook); };
+}
+
+/** Register a per-scope stop hook (e.g. stopBatchGrantScope) for network correction on the send path, without touching SWR caches. */
+export function registerStopScopeHook(hook: StopScopeHook): () => void {
+  stopScopeHooks.add(hook);
+  return () => { stopScopeHooks.delete(hook); };
+}
+
+/** Stop background per-scope work (such as batch secret grants) for the given scope WITHOUT clearing chat / org / board SWR memory caches. */
+export function stopScopeWork(cfg: ScopeStopConfig): void {
+  for (const hook of stopScopeHooks) {
+    try { hook(cfg); } catch { /* ignore hook errors */ }
+  }
+}
+
 type ChatRow = Record<string, unknown>;
 
 const lastBoardWrite = new Map<string, string>();
@@ -227,6 +259,9 @@ export function trimSwrMemoryCaches(): void {
 
 /** Clear all SWR in-memory mirrors on logout / account switch / local data deletion. */
 export function clearSwrMemoryCaches(): void {
+  for (const hook of clearMemoryHooks) {
+    try { hook(); } catch { /* ignore hook errors during logout cleanup */ }
+  }
   lastBoardWrite.clear();
   orgMemory.clear();
   orgStatusMemory.clear();

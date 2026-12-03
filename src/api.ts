@@ -14,6 +14,7 @@ import { INTERRUPT_MESSAGE } from './turn-interrupt';
 import { clockOffsetFrom, dreqCreatedAt, recordSendTiming, type SendTiming } from './send-timing';
 import { pollUntilTerminal } from './node-rules';
 import { interpretCloneReply, isCloneToolMissing, type CloneNodeArgs } from './node-clone';
+import { stopScopeWork } from './swr-cache';
 
 // Thin CommHub API client. The app talks to the same hub the dashboard
 // proxies (status / tasks / messages); auth is the network token sent
@@ -137,9 +138,9 @@ const TIMEOUT_MS = 12000;
 /** hub MCP 工具调用(含读完响应体)的硬上限。withTimeout 只管到响应头。 */
 const HUB_TOOL_DEADLINE_MS = TIMEOUT_MS + 3_000;
 
-const withTimeout = (run: (signal: AbortSignal) => Promise<Response>): Promise<Response> => {
+const withTimeout = (run: (signal: AbortSignal) => Promise<Response>, timeoutMs = TIMEOUT_MS): Promise<Response> => {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   return run(ctrl.signal).finally(() => clearTimeout(timer));
 };
 
@@ -1357,6 +1358,10 @@ export const sendTask = async (
     for (const networkId of candidates.slice(0, 2)) {
       try {
         const response = await sendTaskOnce(cfg, to, content, attachments, priority, clientRequestId, networkId);
+        const prevNetworkId = cfg.networkId;
+        if (prevNetworkId && prevNetworkId !== networkId) {
+          stopScopeWork({ ...cfg, networkId: prevNetworkId });
+        }
         cfg.networkId = networkId;
         try { void Promise.resolve(networkIdPersister?.(cfg, networkId)).catch(() => {}); } catch { /* persistence is best-effort */ }
         return response;
@@ -2589,11 +2594,12 @@ export type HubSecretKey = {
   fingerprint?: string | null;
   delivery_mode?: SecretDeliveryMode;
   description?: string | null;
+  group_name?: string | null;
   active_grants_count?: number;
   synced_grants_count?: number;
 };
 export type HubSecretsResult =
-  | { ok: true; keys: HubSecretKey[] }
+  | { ok: true; keys: HubSecretKey[]; groupSupported?: boolean }
   | { ok: false; error: string; unsupported?: boolean; forbidden?: boolean };
 
 export type SecretGrantSyncState =
@@ -2658,6 +2664,26 @@ export interface SecretAuditEntry {
   created_at: number;
 }
 
+/** 将 Abort / Timeout / 断网等底层异常转为清晰人话，绝不直接向用户暴露英文 e.message（如 Aborted / Failed to fetch）。 */
+export function friendlyNetworkErrorText(
+  err: unknown,
+  fallback = '网络连接异常，请检查网络或 Hub 连接后重试',
+): string {
+  const name = typeof (err as any)?.name === 'string' ? (err as any).name : '';
+  const msg = typeof (err as any)?.message === 'string'
+    ? (err as any).message
+    : typeof err === 'string'
+      ? err
+      : '';
+  if (name === 'AbortError' || name === 'TimeoutError' || /\b(aborted|abort|timed?\s*out|timeout)\b/i.test(msg)) {
+    return '请求超时，请检查网络或 Hub 连接后重试';
+  }
+  if (/network|fetch|econnrefused|enotfound|econnreset|socket|offline|unreachable/i.test(msg)) {
+    return '暂时连不上服务端，请检查网络后重试';
+  }
+  return fallback;
+}
+
 export const fetchSecretGrants = async (
   cfg: HubConfig,
   opts?: { key?: string; targetId?: string; includeInactive?: boolean },
@@ -2672,14 +2698,14 @@ export const fetchSecretGrants = async (
     const res = await withTimeout(signal =>
       appFetch(`${cfg.serverUrl}/api/secrets/grants${suffix}`, { headers: headers(cfg), signal }),
     );
-    if (res.status === 404 || res.status === 501) return { ok: false, unsupported: true, error: '当前 Hub 尚未升级持久授权接口' };
+    if (res.status === 404 || res.status === 501) return { ok: false, unsupported: true, error: '当前 Hub 版本较旧，暂不支持密钥授权接口' };
     if (res.status === 403) return { ok: false, forbidden: true, error: '需要网络管理员权限' };
-    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+    if (!res.ok) return { ok: false, error: `服务端返回异常（${res.status}）` };
     const body = await readJsonOrNull(res);
-    if (!body || body.ok !== true || !Array.isArray(body.grants)) return { ok: false, error: 'Hub 返回空响应' };
+    if (!body || body.ok !== true || !Array.isArray(body.grants)) return { ok: false, error: '服务端返回数据不完整' };
     return { ok: true, grants: body.grants as SecretGrantRecord[] };
   } catch (e: any) {
-    return { ok: false, error: String(e?.message ?? e) };
+    return { ok: false, error: friendlyNetworkErrorText(e, '读不到现有授权，请检查网络后重试') };
   }
 };
 
@@ -2691,9 +2717,10 @@ export const createSecretGrantsApi = async (
     targets: Array<{ target_type: 'node' | 'daemon'; target_id: string }>;
     ttl_seconds?: number | null;
   },
+  timeoutMs = TIMEOUT_MS,
 ): Promise<
   | { ok: true; grants: SecretGrantRecord[]; notified_count: number; legacy_targets: Array<{ target_type: 'node' | 'daemon'; target_id: string; alias: string }> }
-  | { ok: false; error: string; unsupported?: boolean; forbidden?: boolean }
+  | { ok: false; error: string; status?: number; code?: string; unsupported?: boolean; forbidden?: boolean; outcomeUnknown?: boolean }
 > => {
   const qs = cfg.networkId ? `?network_id=${encodeURIComponent(cfg.networkId)}` : '';
   try {
@@ -2704,16 +2731,22 @@ export const createSecretGrantsApi = async (
         body: JSON.stringify(input),
         signal,
       }),
+      timeoutMs,
     );
     if (res.status === 404) {
       const body = await readJsonOrNull(res);
       if (body?.error === 'vault_key_missing' || body?.error === 'target_node_not_found') {
-        return { ok: false, error: String(body.error) };
+        return {
+          ok: false,
+          status: 404,
+          code: String(body.error),
+          error: body.error === 'vault_key_missing' ? '该密钥已不存在' : '目标节点已不存在',
+        };
       }
-      return { ok: false, unsupported: true, error: '当前 Hub 尚未升级持久授权接口' };
+      return { ok: false, status: 404, code: 'not_found', unsupported: true, error: '当前 Hub 版本较旧，暂不支持密钥授权接口' };
     }
-    if (res.status === 501) return { ok: false, unsupported: true, error: '当前 Hub 尚未升级持久授权接口' };
-    if (res.status === 403) return { ok: false, forbidden: true, error: '需要网络管理员权限' };
+    if (res.status === 501) return { ok: false, status: 501, unsupported: true, error: '当前 Hub 版本较旧，暂不支持密钥授权接口' };
+    if (res.status === 403) return { ok: false, status: 403, forbidden: true, error: '需要网络管理员权限' };
     const body = await readJsonOrNull(res);
     if (!res.ok || !body || body.ok !== true) {
       if (body?.error === 'grant_target_unsupported') {
@@ -2721,9 +2754,17 @@ export const createSecretGrantsApi = async (
         const msg = body.reason === 'external_secret_server_unsupported'
           ? `${who}连接的是外部或共享服务，暂不支持自动下发密钥（请直接到对应服务端配置）`
           : `${who}暂不支持自动下发密钥（可能需要先升级节点程序，或在该节点本地手动配置）`;
-        return { ok: false, error: msg };
+        return { ok: false, status: res.status, code: 'grant_target_unsupported', error: msg };
       }
-      return { ok: false, error: String(body?.error ?? `HTTP ${res.status}`) };
+      const errCode = typeof body?.error === 'string' ? body.error : undefined;
+      return {
+        ok: false,
+        status: res.status,
+        ...(errCode ? { code: errCode } : {}),
+        error: typeof body?.message === 'string' && body.message.trim()
+          ? body.message.trim()
+          : (errCode ? `授权失败（${errCode}）` : `授权失败（${res.status}）`),
+      };
     }
     return {
       ok: true,
@@ -2732,7 +2773,233 @@ export const createSecretGrantsApi = async (
       legacy_targets: Array.isArray(body.legacy_targets) ? body.legacy_targets : [],
     };
   } catch (e: any) {
-    return { ok: false, error: String(e?.message ?? e) };
+    return {
+      ok: false,
+      code: 'outcome_unknown',
+      outcomeUnknown: true,
+      error: friendlyNetworkErrorText(e, '请求超时或连接中断，正在核对是否已生效'),
+    };
+  }
+};
+
+export interface BatchSecretGrantCellResult {
+  vault_key: string;
+  target_type: 'node' | 'daemon';
+  target_id: string;
+  ok: boolean;
+  created?: boolean;
+  unchanged?: boolean;
+  inherited?: boolean;
+  legacy?: boolean;
+  grant_id?: string;
+  error?: string;
+  message?: string;
+  conflict_vault_key?: string;
+  conflict_source?: 'node' | 'daemon';
+  reason?: string;
+  /** 超时/断网后重读服务端核对出的结果标记。 */
+  reconciled?: 'created' | 'unchanged' | 'applied' | 'not_applied' | 'uncertain' | 'conflict';
+  /** 核对出已生效但服务端返回缺少节点能力字段，无法确认是否为旧版节点，需向用户列出提示。 */
+  reconcileLegacyUnknown?: boolean;
+}
+
+export interface BatchSecretGrantSummary {
+  total: number;
+  created: number;
+  unchanged: number;
+  conflicts: number;
+  failed: number;
+  not_attempted: number;
+  /** 无提交前快照时核对出「已生效」但无法区分新增/已有的条数（绝不计入 created）。 */
+  applied?: number;
+}
+
+export type CreateSecretGrantsBatchResult =
+  | {
+      ok: true;
+      network_id: string;
+      summary: BatchSecretGrantSummary;
+      results: BatchSecretGrantCellResult[];
+      notified_count: number;
+    }
+  | {
+      ok: false;
+      code:
+        | 'route_not_found'
+        | 'batch_in_progress'
+        | 'schema_degraded'
+        | 'batch_failed'
+        | 'forbidden'
+        | 'invalid'
+        | 'outcome_unknown'
+        | 'error';
+      fallbackAllowed: boolean;
+      outcomeUnknown?: boolean;
+      error: string;
+      partial?: {
+        summary: BatchSecretGrantSummary;
+        results: BatchSecretGrantCellResult[];
+        notified_count: number;
+      };
+    };
+
+function parseBatchSummary(raw: any): BatchSecretGrantSummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    total: Number(raw.total ?? 0),
+    created: Number(raw.created ?? 0),
+    unchanged: Number(raw.unchanged ?? 0),
+    conflicts: Number(raw.conflicts ?? 0),
+    failed: Number(raw.failed ?? 0),
+    not_attempted: Number(raw.not_attempted ?? 0),
+  };
+}
+
+/** #5924 PR B/C: 批量授权接口 POST /api/secrets/grants/batch（仅 404 + error==='not_found' 允许回退老 Hub 串行接口）。 */
+export const createSecretGrantsBatchApi = async (
+  cfg: HubConfig,
+  input: {
+    vault_keys: string[];
+    targets: Array<{ target_type: 'node' | 'daemon'; target_id: string }>;
+    ttl_seconds?: number | null;
+    delivery_mode?: SecretDeliveryMode | null;
+  },
+  externalSignal?: AbortSignal,
+  timeoutMs = 30_000,
+): Promise<CreateSecretGrantsBatchResult> => {
+  const qs = cfg.networkId ? `?network_id=${encodeURIComponent(cfg.networkId)}` : '';
+  const payload: Record<string, unknown> = {
+    vault_keys: input.vault_keys,
+    targets: input.targets,
+  };
+  if (input.ttl_seconds !== undefined && input.ttl_seconds !== null) payload.ttl_seconds = input.ttl_seconds;
+  if (input.delivery_mode !== undefined && input.delivery_mode !== null) payload.delivery_mode = input.delivery_mode;
+
+  try {
+    const res = await withTimeout(signal => {
+      if (!externalSignal) {
+        return appFetch(`${cfg.serverUrl}/api/secrets/grants/batch${qs}`, {
+          method: 'POST',
+          headers: { ...headers(cfg), 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal,
+        });
+      }
+      const merged = new AbortController();
+      const onAbort = () => merged.abort();
+      if (signal.aborted || externalSignal.aborted) {
+        merged.abort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+        externalSignal.addEventListener('abort', onAbort, { once: true });
+      }
+      return appFetch(`${cfg.serverUrl}/api/secrets/grants/batch${qs}`, {
+        method: 'POST',
+        headers: { ...headers(cfg), 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: merged.signal,
+      }).finally(() => {
+        signal.removeEventListener('abort', onAbort);
+        externalSignal.removeEventListener('abort', onAbort);
+      });
+    }, timeoutMs);
+
+    const body = await readJsonOrNull(res);
+    // 严格回退契约：仅 HTTP 404 且 error === 'not_found' 才允许回退到老 Hub 串行接口。
+    if (res.status === 404 && body?.error === 'not_found') {
+      return {
+        ok: false,
+        code: 'route_not_found',
+        fallbackAllowed: true,
+        error: '当前 Hub 暂不支持批量授权接口，将自动切换兼容模式逐条授权',
+      };
+    }
+    if (res.status === 409 && body?.error === 'batch_in_progress') {
+      return {
+        ok: false,
+        code: 'batch_in_progress',
+        fallbackAllowed: false,
+        error: '当前网络已有批量授权正在进行中（可能是你刚才那一笔还在跑），请稍等几秒后刷新核对结果',
+      };
+    }
+    if (res.status === 503 && body?.error === 'secret_grants_schema_degraded') {
+      return {
+        ok: false,
+        code: 'schema_degraded',
+        fallbackAllowed: false,
+        error: '服务端授权索引状态异常，暂不能批量授权，请稍后重试或联系管理员',
+      };
+    }
+    if (res.status === 500 && body?.error === 'secret_batch_failed') {
+      const partialSummary = parseBatchSummary(body.summary);
+      const partialResults = Array.isArray(body.results) ? (body.results as BatchSecretGrantCellResult[]) : [];
+      return {
+        ok: false,
+        code: 'batch_failed',
+        fallbackAllowed: false,
+        error: '批量授权中途发生异常，已完成的授权已保留，未执行项可一键重试',
+        ...(partialSummary ? {
+          partial: {
+            summary: partialSummary,
+            results: partialResults,
+            notified_count: Number(body.notified_count ?? 0),
+          },
+        } : {}),
+      };
+    }
+    if (res.status === 403) {
+      return {
+        ok: false,
+        code: 'forbidden',
+        fallbackAllowed: false,
+        error: secretForbiddenText(body?.error, false),
+      };
+    }
+    if (res.status === 400 || res.status === 404) {
+      let msg = '批量授权参数不合法，请检查所选密钥和目标';
+      if (body?.error === 'batch_limit_exceeded') {
+        msg = typeof body?.message === 'string' && body.message.trim()
+          ? body.message.trim()
+          : '单段批量授权最多 50 个密钥、100 个目标，总数不超过 200 项';
+      } else if (body?.error === 'batch_alias_not_supported') {
+        msg = '批量授权仅支持同名下发，不支持自定义环境变量名';
+      } else if (body?.error === 'vault_key_missing') {
+        msg = '所选密钥中存在已被删除的条目，请刷新后重试';
+      } else if (body?.error === 'invalid_grant_ttl') {
+        msg = '所选有效期不在允许范围内，请重新选择';
+      } else if (typeof body?.message === 'string' && body.message.trim()) {
+        msg = body.message.trim();
+      }
+      return { ok: false, code: 'invalid', fallbackAllowed: false, error: msg };
+    }
+    if (!res.ok || !body || body.ok !== true) {
+      return {
+        ok: false,
+        code: 'error',
+        fallbackAllowed: false,
+        error: typeof body?.message === 'string' && body.message.trim()
+          ? body.message.trim()
+          : '批量授权未能完成，请稍后重试',
+      };
+    }
+    const summary = parseBatchSummary(body.summary) ?? {
+      total: 0, created: 0, unchanged: 0, conflicts: 0, failed: 0, not_attempted: 0,
+    };
+    return {
+      ok: true,
+      network_id: String(body.network_id ?? cfg.networkId ?? ''),
+      summary,
+      results: Array.isArray(body.results) ? (body.results as BatchSecretGrantCellResult[]) : [],
+      notified_count: Number(body.notified_count ?? 0),
+    };
+  } catch (e: any) {
+    return {
+      ok: false,
+      code: 'outcome_unknown',
+      fallbackAllowed: false,
+      outcomeUnknown: true,
+      error: friendlyNetworkErrorText(e, '请求超时或连接中断，正在核对服务端实际生效状态…'),
+    };
   }
 };
 
@@ -2963,6 +3230,99 @@ export const updateSecretMetaApi = async (
   }
 };
 
+export type UpdateSecretGroupResult =
+  | { ok: true; key: string; group_name: string | null; updated_at: number | null }
+  | { ok: false; code: 'unsupported' | 'forbidden' | 'not_found' | 'invalid' | 'unavailable' | 'error'; error: string };
+
+/** #5924 PR A/C: 独立分组接口 PATCH /api/secrets/:key/group（仅传 group_name，绝不走 /meta）。 */
+export const updateSecretGroupApi = async (
+  cfg: HubConfig,
+  key: string,
+  groupName: string | null,
+  externalSignal?: AbortSignal,
+): Promise<UpdateSecretGroupResult> => {
+  const qs = cfg.networkId ? `?network_id=${encodeURIComponent(cfg.networkId)}` : '';
+  try {
+    const res = await withTimeout(signal => {
+      if (!externalSignal) {
+        return appFetch(`${cfg.serverUrl}/api/secrets/${encodeURIComponent(key)}/group${qs}`, {
+          method: 'PATCH',
+          headers: { ...headers(cfg), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ group_name: groupName }),
+          signal,
+        });
+      }
+      const merged = new AbortController();
+      const onAbort = () => merged.abort();
+      if (signal.aborted || externalSignal.aborted) {
+        merged.abort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+        externalSignal.addEventListener('abort', onAbort, { once: true });
+      }
+      return appFetch(`${cfg.serverUrl}/api/secrets/${encodeURIComponent(key)}/group${qs}`, {
+        method: 'PATCH',
+        headers: { ...headers(cfg), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ group_name: groupName }),
+        signal: merged.signal,
+      }).finally(() => {
+        signal.removeEventListener('abort', onAbort);
+        externalSignal.removeEventListener('abort', onAbort);
+      });
+    });
+    const body = await readJsonOrNull(res);
+    if (res.status === 405 || res.status === 501) {
+      return { ok: false, code: 'unsupported', error: '当前 Hub 暂不支持密钥分组' };
+    }
+    if (res.status === 404) {
+      if (body?.error === 'vault_key_missing') {
+        return { ok: false, code: 'not_found', error: '密钥已不存在，请刷新列表' };
+      }
+      return { ok: false, code: 'unsupported', error: '当前 Hub 暂不支持密钥分组' };
+    }
+    if (res.status === 403) {
+      return { ok: false, code: 'forbidden', error: secretForbiddenText(body?.error, true) };
+    }
+    if (res.status === 503) {
+      return { ok: false, code: 'unavailable', error: '服务端当前无法完成防泄漏校验，已拒绝保存分组名称' };
+    }
+    if (res.status === 400) {
+      if (body?.error === 'group_name_contains_secret') {
+        return { ok: false, code: 'invalid', error: '分组名称中不能包含当前网络中任何密钥的值，请换一个普通分类名' };
+      }
+      if (body?.error === 'group_name_looks_like_secret') {
+        return { ok: false, code: 'invalid', error: '分组名称疑似包含密钥值，请只填普通分类名（不要把密钥贴在这里）' };
+      }
+      if (body?.error === 'group_name_too_long') {
+        return {
+          ok: false,
+          code: 'invalid',
+          error: typeof body?.message === 'string' && body.message.trim() ? body.message.trim() : '分组名称最多 40 个字',
+        };
+      }
+      if (body?.error === 'invalid_group_name') {
+        return {
+          ok: false,
+          code: 'invalid',
+          error: typeof body?.message === 'string' && body.message.trim() ? body.message.trim() : '分组名称包含不允许的特殊字符，请修改后再试',
+        };
+      }
+      return { ok: false, code: 'invalid', error: '分组名称格式不合法，请修改后再试' };
+    }
+    if (!res.ok || !body || body.ok !== true) {
+      return { ok: false, code: 'error', error: String(body?.error ?? `HTTP ${res.status}`) };
+    }
+    return {
+      ok: true,
+      key: String(body.key ?? key),
+      group_name: typeof body.group_name === 'string' && body.group_name.trim() ? body.group_name : null,
+      updated_at: typeof body.updated_at === 'number' ? body.updated_at : null,
+    };
+  } catch (e: any) {
+    return { ok: false, code: 'error', error: friendlyNetworkErrorText(e, '保存分组失败，请检查网络后重试') };
+  }
+};
+
 export const fetchSecretAuditLogs = async (
   cfg: HubConfig,
   opts?: { key?: string; limit?: number },
@@ -2978,10 +3338,10 @@ export const fetchSecretAuditLogs = async (
     );
     if (res.status === 404 || res.status === 501) return { ok: false, unsupported: true, error: '当前 Hub 不支持审计记录' };
     const body = await readJsonOrNull(res);
-    if (!res.ok || !body || body.ok !== true || !Array.isArray(body.logs)) return { ok: false, error: String(body?.error ?? `HTTP ${res.status}`) };
+    if (!res.ok || !body || body.ok !== true || !Array.isArray(body.logs)) return { ok: false, error: `服务端返回异常（${res.status}）` };
     return { ok: true, logs: body.logs as SecretAuditEntry[] };
   } catch (e: any) {
-    return { ok: false, error: String(e?.message ?? e) };
+    return { ok: false, error: friendlyNetworkErrorText(e, '读取记录失败，请检查网络后重试') };
   }
 };
 
@@ -3005,9 +3365,12 @@ export const fetchHubSecrets = async (
     const body = await readJsonOrNull(res);
     if (!body) return { ok: false, unsupported: true, error: '当前 Hub 版本还没有密钥目录接口，请先升级 Hub' };
     if (body.ok !== true || !Array.isArray(body.keys)) return { ok: false, error: 'Hub 返回空响应' };
-    return { ok: true, keys: body.keys as HubSecretKey[] };
+    const keys = body.keys as HubSecretKey[];
+    const groupSupported = keys.some(k => Boolean(k) && Object.prototype.hasOwnProperty.call(k, 'group_name'));
+    return { ok: true, keys, groupSupported };
   } catch (e: any) {
-    return { ok: false, error: String(e?.message ?? e) };
+    const friendly = friendlyNetworkErrorText(e, '');
+    return { ok: false, error: friendly || String(e?.message ?? e) };
   }
 };
 

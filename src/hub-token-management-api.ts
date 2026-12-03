@@ -1,9 +1,11 @@
 import {
   deleteHubSecretApi,
   fetchHubSecrets,
+  updateSecretGroupApi,
   updateSecretMetaApi,
   type DeleteHubSecretResult,
   type HubConfig,
+  type UpdateSecretGroupResult,
   type UpdateSecretMetaResult,
 } from './api';
 import { parseProviderRpc } from './daemon-provider-management';
@@ -26,21 +28,37 @@ export async function readHubTokenNames(cfg: HubConfig, signal: AbortSignal) {
     return result.kind === 'payload' ? parseHubTokenNames(result.value) : null;
   } catch { return null; }
 }
-/** Best-effort read of optional per-key descriptions from GET /api/secrets?include_grants=1 (old Hubs return {}). */
-export async function readHubTokenDescriptions(cfg: HubConfig): Promise<Record<string, string>> {
+/** Best-effort read of optional per-key descriptions & groups from GET /api/secrets?include_grants=1. */
+export async function readHubTokenMetadata(cfg: HubConfig): Promise<{
+  descriptions: Record<string, string>;
+  groups: Record<string, string>;
+  groupSupported: boolean;
+}> {
   try {
     const res = await fetchHubSecrets(cfg, { includeGrants: true });
-    if (!res.ok) return {};
-    const out: Record<string, string> = {};
+    if (!res.ok) return { descriptions: {}, groups: {}, groupSupported: false };
+    const descriptions: Record<string, string> = {};
+    const groups: Record<string, string> = {};
     for (const k of res.keys) {
-      if (k && typeof k.key === 'string' && typeof k.description === 'string' && k.description.trim()) {
-        out[k.key] = k.description.trim();
+      if (k && typeof k.key === 'string') {
+        if (typeof k.description === 'string' && k.description.trim()) {
+          descriptions[k.key] = k.description.trim();
+        }
+        if (typeof k.group_name === 'string' && k.group_name.trim()) {
+          groups[k.key] = k.group_name.trim();
+        }
       }
     }
-    return out;
+    return { descriptions, groups, groupSupported: res.groupSupported === true };
   } catch {
-    return {};
+    return { descriptions: {}, groups: {}, groupSupported: false };
   }
+}
+
+/** Best-effort read of optional per-key descriptions from GET /api/secrets?include_grants=1 (old Hubs return {}). */
+export async function readHubTokenDescriptions(cfg: HubConfig): Promise<Record<string, string>> {
+  const meta = await readHubTokenMetadata(cfg);
+  return meta.descriptions;
 }
 export async function saveHubTokenWithStatus(
   cfg: HubConfig,
@@ -124,6 +142,14 @@ export async function saveHubTokenDescription(
   signal: AbortSignal,
 ): Promise<UpdateSecretMetaResult> {
   return updateSecretMetaApi(cfg, key.trim(), normalizeHubTokenDescription(description), signal);
+}
+export async function saveHubTokenGroup(
+  cfg: HubConfig,
+  key: string,
+  groupName: string | null,
+  signal: AbortSignal,
+): Promise<UpdateSecretGroupResult> {
+  return updateSecretGroupApi(cfg, key.trim(), groupName, signal);
 }
 export async function deleteHubToken(
   cfg: HubConfig,

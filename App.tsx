@@ -4,7 +4,7 @@ import { HttpAddressHint } from './src/HttpAddressHint';
 import { useRailHidden, visibleRailTabs } from './src/rail-prefs';
 import { useTranslation } from './src/i18n-react';
 import { clearConditionalReads, trimConditionalReads } from './src/conditional-get';
-import { clearSwrMemoryCaches, trimSwrMemoryCaches } from './src/swr-cache';
+import { clearSwrMemoryCaches, stopScopeWork, trimSwrMemoryCaches } from './src/swr-cache';
 import { clearWarmResumeState, recallWarmAgentPane, recallWarmScreen, rememberWarmAgentPane, rememberWarmScreen } from './src/warm-resume-state';
 import { installLanguageRuntime } from './src/i18n-runtime';
 import './src/i18n-accounts';
@@ -423,9 +423,21 @@ function AppRoot() {
   // 落到这个账号上(不切当前账号),并换一个新 cfg 对象让各页面按新网络重读。发送路径(api.ts sendTask)
   // 和下面的启动 / 切账号复核都走这里。
   const correctNetworkId = (target: HubConfig, networkId: string) => {
+    const prevNetworkId = target.networkId;
+    if (prevNetworkId && prevNetworkId !== networkId) {
+      stopScopeWork({ ...target, networkId: prevNetworkId });
+    }
     target.networkId = networkId;
     void persistProfileNetworkId(target, networkId).catch(() => { /* 下次启动的复核会再改一次 */ });
-    setCfg(prev => (prev && prev.serverUrl === target.serverUrl && prev.token === target.token ? { ...prev, networkId } : prev));
+    setCfg(prev => {
+      if (prev && prev.serverUrl === target.serverUrl && prev.token === target.token) {
+        if (prev.networkId && prev.networkId !== networkId && prev.networkId !== prevNetworkId) {
+          stopScopeWork({ ...prev, networkId: prev.networkId });
+        }
+        return { ...prev, networkId };
+      }
+      return prev;
+    });
   };
   const correctNetworkIdRef = useRef(correctNetworkId);
   correctNetworkIdRef.current = correctNetworkId;
@@ -667,6 +679,9 @@ function AppRoot() {
   }, [cfg?.profileId, cfg?.serverUrl, trayWindow]);
   const reloadMainSession = useRef<() => Promise<void>>(async () => {});
   reloadMainSession.current = async () => {
+    clearConditionalReads();
+    clearSwrMemoryCaches();
+    clearWarmResumeState();
     const next = await loadConfig();
     await hydrateProfileLocalState(next);
     setCfg(next);
@@ -1097,6 +1112,9 @@ function AppRoot() {
           // 「添加账号」:当前账号还登录着(cfg 在)→ 可以取消,回到设置;登录成功时 saveConfig 新增账号、不动当前这个。
           onCancelAdd={cfg && !reauthProfile ? () => setScreen({ name: 'settings' }) : undefined}
           onLogin={async c => {
+            clearConditionalReads();
+            clearSwrMemoryCaches();
+            clearWarmResumeState();
             const saved = await saveConfig(reauthProfile ? { ...c, profileId: reauthProfile.profileId, displayName: reauthProfile.displayName } : c);
             clearProfileUnauthorized(sessionIdOf(saved));
             setReauthProfile(null);

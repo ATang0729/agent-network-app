@@ -968,6 +968,7 @@ export default function NodeDetailScreen({
           nodeRuntimeVersion={s.version}
           nodeSecretsCapable={s.node_secrets_capable === true}
           secretsHotCapable={s.secrets_hot_capable === true}
+          secretGrantsCapable={node?.secret_grants_capable}
           alias={alias}
           configUpdateCapable={node?.lifecycle_controllable ? true : configUpdateCapable}
           online={online}

@@ -35,6 +35,7 @@ export default function InfoTip({ label, text, hitSlop }: { label: string; text:
       {open ? (
         <View
           accessibilityRole={'note' as any}
+          {...({ dataSet: { glassOpaque: 'true' } } as any)}
           style={{ position: 'absolute', top: 28, left: -8, width: 320, maxWidth: 360, backgroundColor: colors.card, borderRadius: radius.control, padding: spacing.md, ...elevated('floating') }}
         >
           <Text style={{ color: colors.textSecondary, fontSize: 12, lineHeight: 18 }}>{text}</Text>

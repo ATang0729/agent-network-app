@@ -927,6 +927,39 @@ function AppRoot() {
     return () => sub.remove();
   }, [screen, layout]);
 
+  // Phone bottom tab bar. The Android two-pane shows MobileNavRail instead (navChrome).
+  const renderPhoneTabBar = (activeName: string, interactive: boolean) => (
+    <View style={[styles.tabBar, { paddingBottom: tabBarInset }]} testID="mobile-tab-bar">
+      {MOBILE_TABS.map(tab => (
+        <Pressable
+          key={tab.key}
+          style={styles.tab}
+          disabled={!interactive}
+          accessibilityRole="tab"
+          accessibilityLabel={tab.key === 'tasks' && taskUnread ? t('nav.tasksUnread', { label: t(tab.label), count: taskUnread }) : t(tab.label)}
+          accessibilityState={{ selected: activeName === tab.key }}
+          onPress={() => onNavPress(tab.key)}
+          testID={interactive ? `mobile-tab-${tab.key}` : undefined}
+        >
+          <View style={styles.tabIcon}>
+            <Ionicons
+              name={activeName === tab.key ? tab.iconActive : tab.icon}
+              size={26}
+              color={activeName === tab.key ? colors.accent : colors.textSecondary}
+            />
+            {tab.key === 'tasks' && taskUnread ? (
+              <View style={styles.tabBadge} testID={interactive ? 'mobile-tab-badge-tasks' : undefined}><Text style={styles.tabBadgeText}>{taskUnread}</Text></View>
+            ) : null}
+          </View>
+          <Text style={[styles.tabLabel, activeName === tab.key && styles.tabActive]}>
+            {t(tab.label)}
+          </Text>
+        </Pressable>
+      ))}
+    </View>
+  );
+  const mobileTabBar = (activeName: string) => renderPhoneTabBar(activeName, true);
+
   const edgeSwipeBackTarget = layout === 'phone'
     ? (phoneEdgeSwipeBackTarget(screen as EdgeSwipeScreenLike) as Screen | null)
     : null;
@@ -937,15 +970,20 @@ function AppRoot() {
     const cachedSessions = recallLiveSessions<Session>(agentQueryScope(cfg)) ?? [];
     const unreadSnap = getUnreadSnapshot();
     return (
-      <AgentsScreen
-        cfg={cfg}
-        onOpenChat={() => {}}
-        onOpenPicker={() => {}}
-        onOpenNodeDetail={() => {}}
-        pinnedAliases={mobilePins}
-        mutedAliases={mutedAliases}
-        preview={{ sessions: cachedSessions, ledger: unreadSnap.ledger, serverBody: unreadSnap.serverBody }}
-      />
+      <View style={{ flex: 1 }}>
+        <View style={{ flex: 1 }}>
+          <AgentsScreen
+            cfg={cfg}
+            onOpenChat={() => {}}
+            onOpenPicker={() => {}}
+            onOpenNodeDetail={() => {}}
+            pinnedAliases={mobilePins}
+            mutedAliases={mutedAliases}
+            preview={{ sessions: cachedSessions, ledger: unreadSnap.ledger, serverBody: unreadSnap.serverBody, liveUnderlay: true }}
+          />
+        </View>
+        {renderPhoneTabBar('agents', false)}
+      </View>
     );
   };
 
@@ -956,37 +994,6 @@ function AppRoot() {
     routeKey: edgeSwipeRouteKey,
     renderUnderlay: swipeUnderlay,
   };
-
-  // Phone bottom tab bar. The Android two-pane shows MobileNavRail instead (navChrome).
-  const mobileTabBar = (activeName: string) => (
-    <View style={[styles.tabBar, { paddingBottom: tabBarInset }]} testID="mobile-tab-bar">
-      {MOBILE_TABS.map(tab => (
-        <Pressable
-          key={tab.key}
-          style={styles.tab}
-          accessibilityRole="tab"
-          accessibilityLabel={tab.key === 'tasks' && taskUnread ? t('nav.tasksUnread', { label: t(tab.label), count: taskUnread }) : t(tab.label)}
-          accessibilityState={{ selected: activeName === tab.key }}
-          onPress={() => onNavPress(tab.key)}
-          testID={`mobile-tab-${tab.key}`}
-        >
-          <View style={styles.tabIcon}>
-            <Ionicons
-              name={activeName === tab.key ? tab.iconActive : tab.icon}
-              size={26}
-              color={activeName === tab.key ? colors.accent : colors.textSecondary}
-            />
-            {tab.key === 'tasks' && taskUnread ? (
-              <View style={styles.tabBadge} testID="mobile-tab-badge-tasks"><Text style={styles.tabBadgeText}>{taskUnread}</Text></View>
-            ) : null}
-          </View>
-          <Text style={[styles.tabLabel, activeName === tab.key && styles.tabActive]}>
-            {t(tab.label)}
-          </Text>
-        </Pressable>
-      ))}
-    </View>
-  );
 
   if (booting) {
     return (

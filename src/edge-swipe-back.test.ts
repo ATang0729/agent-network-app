@@ -12,6 +12,7 @@ import {
   isEdgeSwipeBackEligible,
   isInLeftEdgeZone,
   phoneEdgeSwipeBackTarget,
+  resolveEdgeSwipeStartX,
   shouldCaptureEdgeSwipe,
   shouldCompleteEdgeSwipe,
 } from './edge-swipe-back-model';
@@ -78,6 +79,25 @@ ck('微小抖动（dx<=12）、向左滑（dx<0）、多指触摸（touches=2）
 );
 ck('eligible=false 时即便满足边缘与方向 → 也不捕获',
   !shouldCaptureEdgeSwipe({ eligible: false, x0: 5, dx: 40, dy: 0, numberActiveTouches: 1 }),
+);
+ck('iOS PanResponder 回归：onResponderGrant 前 gs.x0 恒为 0，用 pageX / moveX-dx 解析真实起滑点，屏中 x=96 气泡横拖绝不误触发',
+  (() => {
+    const bubbleX0 = resolveEdgeSwipeStartX({ trackedStartX: 96, moveX: 126, dx: 30, pageX: 126 });
+    const fallbackX0 = resolveEdgeSwipeStartX({ trackedStartX: null, moveX: 126, dx: 30, pageX: 126 });
+    const staleTrackedX0 = resolveEdgeSwipeStartX({ trackedStartX: 8, moveX: 126, dx: 30, pageX: 126 });
+    const edgeX0 = resolveEdgeSwipeStartX({ trackedStartX: 8, moveX: 28, dx: 20, pageX: 28 });
+    const missingX0 = resolveEdgeSwipeStartX({ trackedStartX: null, moveX: 0, dx: 20, pageX: 0 });
+    return bubbleX0 === 96 &&
+      fallbackX0 === 96 &&
+      staleTrackedX0 === 96 &&
+      edgeX0 === 8 &&
+      Number.isNaN(missingX0) &&
+      !shouldCaptureEdgeSwipe({ eligible: true, x0: bubbleX0, dx: 30, dy: 0, numberActiveTouches: 1 }) &&
+      !shouldCaptureEdgeSwipe({ eligible: true, x0: fallbackX0, dx: 30, dy: 0, numberActiveTouches: 1 }) &&
+      !shouldCaptureEdgeSwipe({ eligible: true, x0: staleTrackedX0, dx: 30, dy: 0, numberActiveTouches: 1 }) &&
+      !shouldCaptureEdgeSwipe({ eligible: true, x0: missingX0, dx: 30, dy: 0, numberActiveTouches: 1 }) &&
+      shouldCaptureEdgeSwipe({ eligible: true, x0: edgeX0, dx: 20, dy: 2, numberActiveTouches: 1 });
+  })(),
 );
 
 // ── 4. 位移钳制、松手阈值与动画参数 ──
@@ -204,20 +224,30 @@ const settings = read('./SettingsScreen.tsx');
 const sched = read('./ScheduledTasksScreen.tsx');
 const nodeDetail = read('./NodeDetailScreen.tsx');
 
-ck('EdgeSwipeBack 纯 RN PanResponder + Animated + useNativeDriver，拖拽时露出上一页并收起键盘',
+ck('EdgeSwipeBack 纯 RN PanResponder + Animated + useNativeDriver，捕获期记录 pageX 并走 resolveEdgeSwipeStartX（禁止裸读 gs.x0）',
   /PanResponder\.create/.test(comp) &&
   /Animated\.View/.test(comp) &&
   /useNativeDriver\s*=\s*Platform\.OS\s*===\s*'ios'/.test(comp) &&
   /ios-edge-swipe-underlay/.test(comp) &&
   /backgroundColor:\s*colors\.bg/.test(comp) &&
   /Keyboard\.dismiss\(\)/.test(comp) &&
+  /onStartShouldSetPanResponderCapture:\s*\(evt\)/.test(comp) &&
+  /resolveEdgeSwipeStartX\(/.test(comp) &&
+  !/x0:\s*gs\.x0/.test(comp) &&
   !/react-native-gesture-handler|react-native-reanimated/.test(comp),
 );
-ck('App.tsx 手机单栏路由包裹 EdgeSwipeBack 并透传上一页 underlay',
-  /<EdgeSwipeBack/.test(app) && /phoneEdgeSwipeBackTarget/.test(app) && /renderUnderlay\s*[:=]/.test(app),
+ck('App.tsx 手机单栏路由包裹 EdgeSwipeBack，聊天返回 underlay 带 liveUnderlay 与底部 tab 栏',
+  /<EdgeSwipeBack/.test(app) &&
+  /phoneEdgeSwipeBackTarget/.test(app) &&
+  /renderUnderlay\s*[:=]/.test(app) &&
+  /liveUnderlay:\s*true/.test(app) &&
+  /renderPhoneTabBar\('agents',\s*false\)/.test(app),
 );
-ck('AgentsScreen 保存并恢复滚动位置（preview 底层预览不覆写真实滚动偏移）',
-  /rememberAgentScroll/.test(agents) && /recallAgentScroll/.test(agents) && /!preview/.test(agents),
+ck('AgentsScreen 保存/恢复滚动位置，且 liveUnderlay 复用实时未读与草稿快照',
+  /rememberAgentScroll/.test(agents) &&
+  /recallAgentScroll/.test(agents) &&
+  /!preview/.test(agents) &&
+  /liveUnderlay/.test(agents),
 );
 ck('ChatScreen / DmChatScreen / ImageViewer / ChatInfoPanel / SettingsScreen / ScheduledTasksScreen 浮层阻断已接线',
   /useEdgeSwipeBackBlock/.test(chat) &&
@@ -227,8 +257,9 @@ ck('ChatScreen / DmChatScreen / ImageViewer / ChatInfoPanel / SettingsScreen / S
   /useEdgeSwipeBackBlock/.test(settings) &&
   /useEdgeSwipeBackBlock/.test(sched),
 );
-ck('SettingsScreen 子页、ScheduledTasksScreen 窄屏详情（含 underlay）与 NodeDetailScreen 草稿守卫已接入 override',
+ck('SettingsScreen 二/三级子页均提供 underlay，ScheduledTasksScreen 与 NodeDetailScreen 已接入 override',
   /useEdgeSwipeBackOverride[\s\S]{0,160}renderUnderlay/.test(settings) &&
+  settings.includes('...phoneCtx, detail: null') &&
   /useEdgeSwipeBackOverride[\s\S]{0,160}renderUnderlay/.test(sched) &&
   /useEdgeSwipeBackOverride\(rulesDirty,.*animate:\s*false/.test(nodeDetail),
 );

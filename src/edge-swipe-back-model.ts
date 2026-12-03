@@ -34,6 +34,52 @@ export function isInLeftEdgeZone(x0: number, zoneWidth: number = EDGE_SWIPE_ZONE
 }
 
 /**
+ * 解析 onMoveShouldSetPanResponderCapture 时刻的真实起滑 X（pt）。
+ *
+ * 背景（iOS Simulator 实测回归）：
+ * React Native PanResponder 在 onStartShouldSetPanResponder* 返回 false 时，
+ * onResponderGrant 尚未触发，gestureState.x0 恒为 0（见 PanResponder._initializeGestureState），
+ * 直接读 gs.x0 会让整屏任意位置横拖都误命中左缘热区。
+ * 因此优先取 onStartShouldSetPanResponderCapture 捕获的 pageX，并与 moveX - dx 交叉校验；
+ * 两者不一致时取较大值（更保守，杜绝陈旧起滑点误放行屏中拖动）；均无效时返回 NaN（安全拒绝）。
+ */
+export function resolveEdgeSwipeStartX(input: {
+  trackedStartX: number | null | undefined;
+  moveX?: number;
+  dx?: number;
+  pageX?: number;
+}): number {
+  const tracked =
+    typeof input.trackedStartX === 'number' && Number.isFinite(input.trackedStartX)
+      ? input.trackedStartX
+      : null;
+  let derived: number | null = null;
+  if (
+    typeof input.moveX === 'number' &&
+    Number.isFinite(input.moveX) &&
+    input.moveX > 0 &&
+    typeof input.dx === 'number' &&
+    Number.isFinite(input.dx)
+  ) {
+    derived = input.moveX - input.dx;
+  } else if (
+    typeof input.pageX === 'number' &&
+    Number.isFinite(input.pageX) &&
+    input.pageX > 0 &&
+    typeof input.dx === 'number' &&
+    Number.isFinite(input.dx)
+  ) {
+    derived = input.pageX - input.dx;
+  }
+  if (tracked !== null && derived !== null) {
+    return Math.abs(tracked - derived) <= 4 ? tracked : Math.max(tracked, derived);
+  }
+  if (tracked !== null) return tracked;
+  if (derived !== null) return derived;
+  return Number.NaN;
+}
+
+/**
  * 是否由左边缘返回手势接管本次触摸移动（用于 onMoveShouldSetPanResponderCapture）。
  * 严格要求：
  *   1. 当前环境/页面允许返回且无上层浮层阻断；

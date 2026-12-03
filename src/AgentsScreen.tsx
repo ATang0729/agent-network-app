@@ -164,8 +164,8 @@ export default function AgentsScreen({
   mutedAliases?: readonly string[];
   /** 桌面右键菜单里的「消息免打扰」开关(手机在会话页右上角)。 */
   onToggleMute?: (alias: string) => void;
-  /** GUI 夹具：跳过 Hub 拉取，用同一套行渲染钉死徽标。 */
-  preview?: { sessions: Session[]; ledger: UnreadState; serverBody: unknown };
+  /** GUI 夹具 / 手势底层预览：跳过 Hub 拉取；liveUnderlay=true 时复用实时未读与草稿快照（#5969）。 */
+  preview?: { sessions: Session[]; ledger: UnreadState; serverBody: unknown; liveUnderlay?: boolean };
   /** 从服务器页的状态卡片 / 分组行进来时带的筛选(server-stats.ts)。每次导航是一个新对象;
    *  undefined 不清除已有筛选 —— 双栏里点开会话时列表不该丢掉筛选。 */
   filter?: AgentListFilter | null;
@@ -178,8 +178,9 @@ export default function AgentsScreen({
   // #632 草稿(微信同款):有没发出去的字的会话,行上用红色「[草稿]」+ 开头几个字代替最后一条消息预览。
   // 正开着的那个会话不画(双栏里一边打字一边看自己的草稿行跳没有意义)。
   useDraftsVersion();
+  const syntheticPreview = Boolean(preview && !preview.liveUnderlay);
   const draftFor = (conversation: DraftConversation, open: boolean): string =>
-    open || preview ? '' : draftTextFor(conversationDraftKey(cfg, conversation));
+    open || syntheticPreview ? '' : draftTextFor(conversationDraftKey(cfg, conversation));
   const draftLine = (text: string, style: any, testID: string) => (
     <Text dense selectable={false} numberOfLines={1} style={style} testID={testID}>
       <Text dense selectable={false} style={{ color: colors.failed }}>{t('chat.draftTag')}</Text>
@@ -194,7 +195,10 @@ export default function AgentsScreen({
   // Hub #3711 —— 机器别名：同一台机器的多个节点按 hostname 去重后各查一次。
   const [machineAliasTick, setMachineAliasTick] = useState(0);
   useEffect(() => subscribeMachineAliases(() => setMachineAliasTick(v => v + 1)), []);
-  useEffect(() => { ensureMachineAliases(cfg, uniqueHostnames(sessions.map(row => row.hostname))); }, [cfg, sessions, machineAliasTick]);
+  useEffect(() => {
+    if (preview) return;
+    ensureMachineAliases(cfg, uniqueHostnames(sessions.map(row => row.hostname)));
+  }, [cfg, sessions, machineAliasTick, preview]);
   const machineLineFor = (row: Session) => {
     const alias = machineAliasFor(cfg, row.hostname);
     const label = machineAliasLabel(row.hostname, alias ?? null);
@@ -342,17 +346,17 @@ export default function AgentsScreen({
   // 「新消息」组(Vincent 2026-09-25「有消息的那些节点,你要置顶」):未读数取自 agentUnreadCounts ——
   // 托盘角标用的同一个函数,列表和托盘永远是同一组会话。
   const liveUnread = useMemo(() => {
-    const src = preview
+    const src = preview && !preview.liveUnderlay
       ? { serverBody: preview.serverBody, ledger: preview.ledger, replyRows: [], replyUsername: '', replyWatermarks: {} }
       : unreadSnap;
     return { counts: agentUnreadCounts(src), lastAt: latestMessageAtByAgent(src) };
     // rolesVersion:守护节点不计未读(agent-unread-counts.ts),名单变了要重算「新消息」组。
   }, [preview, unreadSnap, rolesVersion]);
   // Row right column + preview line (phone / two-pane rows): the same snapshot as the counts.
-  const latestByAgent = useMemo(() => latestMessageByAgent(preview
+  const latestByAgent = useMemo(() => latestMessageByAgent(preview && !preview.liveUnderlay
     ? { serverBody: preview.serverBody, replyRows: [], replyUsername: '' }
     : unreadSnap), [preview, unreadSnap]);
-  const chatLatest = preview ? undefined : unreadSnap.chatLatest;
+  const chatLatest = preview && !preview.liveUnderlay ? undefined : unreadSnap.chatLatest;
   const rowLatest = useCallback(
     (s: Pick<Session, 'alias' | 'network_id'>) => latestForAgentRow(latestByAgent, chatLatest, s.alias, s.network_id ?? cfg.networkId),
     [latestByAgent, chatLatest, cfg.networkId],

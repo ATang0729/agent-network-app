@@ -18,6 +18,7 @@ import {
   EDGE_SWIPE_UNDERLAY_PARALLAX,
   edgeSwipeCompleteDurationMs,
   isEdgeSwipeBackEligible,
+  resolveEdgeSwipeStartX,
   shouldCaptureEdgeSwipe,
   shouldCompleteEdgeSwipe,
 } from './edge-swipe-back-model';
@@ -60,6 +61,7 @@ export default function EdgeSwipeBack({
   const translateX = useRef(new Animated.Value(0)).current;
   const [dragging, setDragging] = useState(false);
   const completingRef = useRef(false);
+  const startPageXRef = useRef<number | null>(null);
 
   const live = useRef({
     eligible,
@@ -76,6 +78,7 @@ export default function EdgeSwipeBack({
 
   useLayoutEffect(() => {
     completingRef.current = false;
+    startPageXRef.current = null;
     translateX.stopAnimation();
     translateX.setValue(0);
     setDragging(false);
@@ -87,16 +90,29 @@ export default function EdgeSwipeBack({
   const panResponder = useMemo(
     () =>
       PanResponder.create({
-        // 不拦截点击与长按，让列表、消息气泡和按钮自然响应。
+        // 不拦截点击与长按，但在捕获期记录单指落点 pageX（RN PanResponder 在 grant 前 gs.x0 恒为 0）。
         onStartShouldSetPanResponder: () => false,
-        onStartShouldSetPanResponderCapture: () => false,
+        onStartShouldSetPanResponderCapture: (evt) => {
+          const touches = evt.nativeEvent?.touches?.length ?? 1;
+          if (touches <= 1) {
+            const px = evt.nativeEvent?.pageX;
+            startPageXRef.current = typeof px === 'number' && Number.isFinite(px) ? px : null;
+          }
+          return false;
+        },
         onMoveShouldSetPanResponder: () => false,
-        // 仅在左边缘窄带内明确向右滑动时捕获，避免抢占纵向滚动或横向代码块滚动。
+        // 仅在左边缘窄带（<= 20pt）内明确向右滑动时捕获，避免抢占纵向滚动、气泡选中或横向代码块滚动。
         onMoveShouldSetPanResponderCapture: (evt, gs) => {
           if (completingRef.current) return false;
+          const x0 = resolveEdgeSwipeStartX({
+            trackedStartX: startPageXRef.current,
+            moveX: gs.moveX,
+            dx: gs.dx,
+            pageX: evt.nativeEvent?.pageX,
+          });
           return shouldCaptureEdgeSwipe({
             eligible: live.current.eligible,
-            x0: gs.x0,
+            x0,
             dx: gs.dx,
             dy: gs.dy,
             numberActiveTouches: evt.nativeEvent?.touches?.length ?? gs.numberActiveTouches,
@@ -110,6 +126,7 @@ export default function EdgeSwipeBack({
           translateX.setValue(clampSwipeTranslateX(gs.dx, live.current.viewportWidth));
         },
         onPanResponderRelease: (_evt, gs) => {
+          startPageXRef.current = null;
           const w = live.current.viewportWidth;
           const clamped = clampSwipeTranslateX(gs.dx, w);
           const complete = shouldCompleteEdgeSwipe({ dx: clamped, vx: gs.vx, viewportWidth: w });
@@ -155,6 +172,7 @@ export default function EdgeSwipeBack({
           });
         },
         onPanResponderTerminate: () => {
+          startPageXRef.current = null;
           Animated.spring(translateX, {
             toValue: 0,
             useNativeDriver,

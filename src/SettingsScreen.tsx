@@ -639,12 +639,6 @@ export default function SettingsScreen({
   );
   const subPageCat = subPage ? SETTINGS_CATEGORIES.find(c => c.key === active) : undefined;
   const openDetailKey = subPage && settingsBackTarget(subPage, detail) === 'detail' ? detail : null;
-  phoneUnderlayRef.current = subPage && !openDetailKey ? (
-    <View style={[styles.root, styles.rootPhone]}>
-      {listHeader}
-      {phoneList}
-    </View>
-  ) : null;
   const headerAction = headerOverride?.action;
   const phoneHeader = (
     <View style={[styles.phoneHeader, mobileGlowActive() && { backgroundColor: 'transparent' }]} testID="settings-subpage-header">
@@ -778,6 +772,27 @@ export default function SettingsScreen({
         <SettingsPhonePage page={subPage} ctx={phoneCtx} />
       </View>
     </ScrollView>
+  ) : null;
+  phoneUnderlayRef.current = subPage && !openDetailKey ? (
+    <View style={[styles.root, styles.rootPhone]}>
+      {listHeader}
+      {phoneList}
+    </View>
+  ) : subPage && openDetailKey && subPage !== 'users' ? (
+    <View style={[styles.root, styles.rootPhone]}>
+      <View style={[styles.phoneHeader, mobileGlowActive() && { backgroundColor: 'transparent' }]}>
+        <View style={styles.phoneHeaderSide}>
+          <Ionicons name="chevron-back" size={24} color={colors.text} />
+        </View>
+        <Text style={styles.phoneHeaderTitle} numberOfLines={1}>
+          {settingsText(subPageCat ? phoneRowLabel(subPageCat) : tr('settings.copy.1'))}
+        </Text>
+        <View style={styles.phoneHeaderSide} />
+      </View>
+      <ScrollView style={styles.phoneScroll} contentContainerStyle={settingsPageContentStyle()}>
+        <SettingsPhonePage page={subPage} ctx={{ ...phoneCtx, detail: null }} />
+      </ScrollView>
+    </View>
   ) : null;
 
   // 宽屏「登录设备」:本机一行在最上;其余按设备名(client_label / UA)合并成组 —— 组头写「N 个登录 · 最近使用」,

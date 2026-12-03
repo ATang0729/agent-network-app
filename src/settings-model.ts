@@ -104,6 +104,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
       // 0.2.107 手机系统通知(安卓优先):总开关、提醒方式、按 agent 免打扰、后台保持连接、小米指引、测试。
       { key: 'enabled', label: '新消息通知', keywords: ['系统通知', '通知权限', '推送', 'notification', 'push', 'permission'] },
       { key: 'mode', label: '提醒方式', keywords: ['仅新消息', '每条消息', '频率', 'mode'], platforms: ['android', 'ios'] },
+      { key: 'showPreview', label: '通知显示正文预览', keywords: ['正文', '预览', '隐私', '推送', 'apns', 'preview', 'privacy'], platforms: ['ios'] },
       { key: 'sound', label: '消息提示音', keywords: ['声音', '铃声', 'sound', 'chime'] },
       { key: 'quiet', label: '免打扰时段', keywords: ['勿扰', '静音', 'quiet', 'dnd'] },
       { key: 'muted', label: '消息免打扰的 agent', keywords: ['屏蔽', '不提醒', 'mute'] },

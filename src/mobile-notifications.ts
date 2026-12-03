@@ -4,9 +4,10 @@
 //
 // 什么时候发、发什么在 mobile-notify-model.ts / notify-policy.ts(纯逻辑、有测试)。
 
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { ANDROID_PACKAGE } from './android-update-core';
 import { AnetKeepAlive } from '../modules/anet-keepalive';
+import { normalizeApnsDeviceToken, shouldSuppressNotificationInForeground } from './apns-push-model';
 import { loadNotifySettings } from './notify-settings';
 import {
   harmonyCancelNotification,
@@ -53,9 +54,16 @@ export function ensureNotificationSetup(): Promise<void> {
   if (setupPromise) return setupPromise;
   setupPromise = (async () => {
     const N = await mod();
-    // 该不该发由我们自己判(decide),发出来的一律展示 —— 应用在前台时系统默认不弹横幅。
+    // 该不该发由我们自己判(decide),本地发出来的一律展示 —— 应用在前台时系统默认不弹横幅。
+    // #5966:前台收到远程 APNs 推送(data.v === 1)时抑制系统横幅与提示音,统一走本地 notifier-runtime 避免双弹。
     N.setNotificationHandler({
-      handleNotification: async () => ({ shouldShowBanner: true, shouldShowList: true, shouldPlaySound: true, shouldSetBadge: false }),
+      handleNotification: async notification => {
+        const data = notification?.request?.content?.data;
+        if (shouldSuppressNotificationInForeground({ appActive: AppState.currentState === 'active', data })) {
+          return { shouldShowBanner: false, shouldShowList: false, shouldPlaySound: false, shouldSetBadge: false };
+        }
+        return { shouldShowBanner: true, shouldShowList: true, shouldPlaySound: true, shouldSetBadge: false };
+      },
     });
     if (Platform.OS === 'android') await applyAndroidChannels(N);
   })().catch(error => {
@@ -174,6 +182,35 @@ export async function clearLastNotificationTap(): Promise<void> {
   if (!mobileNotificationsSupported() || isHarmonyNotifications()) return;
   const N = await mod();
   try { N.clearLastNotificationResponse(); } catch { /* 老版本没有 */ }
+}
+
+/** #5966:获取原生 Apple APNs hex device token（非 Expo Push Token）。非 iOS 或取不到时返回 null。 */
+export async function getNativeApnsDeviceToken(): Promise<string | null> {
+  if (Platform.OS !== 'ios') return null;
+  const N = await mod();
+  const res = await N.getDevicePushTokenAsync();
+  return normalizeApnsDeviceToken(res?.data);
+}
+
+/** #5966:监听 iOS APNs device token 轮换。返回取消订阅函数。 */
+export async function subscribeApnsPushToken(onToken: (token: string) => void): Promise<() => void> {
+  if (Platform.OS !== 'ios') return () => {};
+  const N = await mod();
+  if (typeof N.addPushTokenListener !== 'function') return () => {};
+  const sub = N.addPushTokenListener(event => {
+    const token = normalizeApnsDeviceToken((event as { data?: unknown } | null)?.data);
+    if (token) onToken(token);
+  });
+  return () => sub.remove();
+}
+
+/** #5966:iOS 回到前台时清零应用角标（aps.badge）。 */
+export async function clearBadgeCount(): Promise<void> {
+  if (Platform.OS !== 'ios') return;
+  const N = await mod();
+  if (typeof N.setBadgeCountAsync === 'function') {
+    await N.setBadgeCountAsync(0).catch(() => undefined);
+  }
 }
 
 // ── 系统设置页 ──

@@ -55,6 +55,15 @@ export type NotifyDiagnostics = {
   appState: string | null;
   /** #499 上一条「任务提醒」到期提醒的处理(真机核对用:没弹时看这一行)。 */
   lastDueReminder: { at: number; source: 'stream' | 'poll'; outcome: DecisionOutcome; requirementId: string | null } | null;
+  /** #5966 iOS APNs 设备推送注册状态（绝不记录明文 device_token）。 */
+  apnsPush?: {
+    tokenReady: boolean;
+    registered: boolean;
+    pushEnabled: boolean | null;
+    hubSupported: boolean | null;
+    lastSyncedAt: number | null;
+    lastError: string | null;
+  } | null;
 };
 
 const initial = (): NotifyDiagnostics => ({
@@ -185,6 +194,17 @@ export function diagnosticsRows(d: NotifyDiagnostics, now = Date.now()): Array<{
   add('已发通知', `${d.postedCount} 条(最近 ${hhmmss(d.lastPostedAt)})`);
   add('后台保持连接', `设置 ${yn(d.keepAliveSetting)} · 服务在跑 ${yn(d.keepAliveRunning)} · 后台任务 ${yn(d.keepAliveTaskActive)}`, d.platform === 'android' && d.keepAliveSetting === false);
   if (d.platform === 'android' && d.keepAliveSetting === false) add('提示', '后台保持连接关着:锁屏或切到后台后不会拉消息,也就不会提醒', true);
+  if (d.platform === 'ios' && d.apnsPush) {
+    const p = d.apnsPush;
+    const parts = [
+      `令牌 ${yn(p.tokenReady)}`,
+      `已注册 ${yn(p.registered)}`,
+      `Hub 推送 ${p.hubSupported === false ? '未支持' : yn(p.pushEnabled)}`,
+      p.lastSyncedAt ? `同步 ${hhmmss(p.lastSyncedAt)}` : '未同步',
+      ...(p.lastError ? [`错误:${p.lastError}`] : []),
+    ];
+    add('iOS 后台推送(APNs)', parts.join(' · '), !p.registered || p.pushEnabled === false || !!p.lastError);
+  }
   add('应用状态', d.appState ?? '—');
   add('最近错误', d.lastError ? `${hhmmss(d.lastError.at)} ${d.lastError.message}` : '无', !!d.lastError);
   // #518「发消息要很久」:最近一次发送每一段的耗时(send-timing.ts),和通知诊断一起复制给维护者。

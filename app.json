@@ -64,7 +64,6 @@
           "enableBackgroundPlayback": false
         }
       ],
-      "./plugins/with-no-aps-environment",
       [
         "expo-notifications",
         {

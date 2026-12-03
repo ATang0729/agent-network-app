@@ -32,6 +32,10 @@ export type NotifySettings = {
    * 但它只有在用户授予「勿扰权限」(ACCESS_NOTIFICATION_POLICY)后才真的生效,没授权时等于没开。
    */
   dndBypass: boolean;
+  /**
+   * #5966 通知正文预览（默认关）：关闭时 APNs 仅提示「你有 1 条新消息（来自 X）」，正文不出 Hub。
+   */
+  showPreview: boolean;
 };
 
 export const DEFAULT_NOTIFY_SETTINGS: NotifySettings = {
@@ -43,6 +47,7 @@ export const DEFAULT_NOTIFY_SETTINGS: NotifySettings = {
   keepAlive: false,
   permissionPrompted: false,
   dndBypass: true,
+  showPreview: false,
 };
 
 const desktopStorage = (): Storage | null => {
@@ -79,6 +84,7 @@ export function parseNotifySettings(raw: string | null | undefined): NotifySetti
       keepAlive: (parsed as any).keepAlive === true,
       permissionPrompted: (parsed as any).permissionPrompted === true,
       dndBypass: (parsed as any).dndBypass !== false,
+      showPreview: (parsed as any).showPreview === true,
     };
   } catch {
     return DEFAULT_NOTIFY_SETTINGS;

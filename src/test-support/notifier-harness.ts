@@ -12,6 +12,7 @@ import { splitSystemNotices } from '../system-notice';
 
 export const H = {
   now: Date.parse('2026-09-26T01:10:00Z'),
+  platform: 'android' as 'android' | 'ios',
   timers: [] as Array<{ id: number; at: number; ms: number; fn: () => void }>,
   appState: 'active' as 'active' | 'background',
   posted: [] as Array<{ identifier: string; content: any; trigger: any }>,
@@ -21,6 +22,13 @@ export const H = {
   scheduleError: null as Error | null,
   permission: 'granted' as string,
   handlerSet: false,
+  notificationHandler: null as ((n: any) => Promise<any>) | null,
+  apnsDeviceToken: 'a'.repeat(64) as string | null,
+  apnsTokenListener: null as ((ev: { data: string }) => void) | null,
+  badgeCounts: [] as number[],
+  pushRegisterCalls: [] as Array<{ cfg: any; payload: any }>,
+  pushUnregisterCalls: [] as Array<{ cfg: any; body: any }>,
+  pushRegisterResponse: { supported: true, ok: true, device_key: 'pdev_1', push_enabled: true, show_preview: false } as any,
   keepAliveNativeRunning: false,
   dndAccess: false as boolean,
   interruptionFilter: 2,
@@ -62,7 +70,9 @@ export const hubTs = (ms: number) => new Date(ms).toISOString().replace('T', ' '
 
 const appListeners = new Set<(s: string) => void>();
 const rn = {
-  Platform: { OS: 'android' },
+  Platform: {
+    get OS() { return H.platform; },
+  },
   AppState: {
     get currentState() { return H.appState; },
     addEventListener: (_: string, fn: (s: string) => void) => { appListeners.add(fn); return { remove: () => appListeners.delete(fn) }; },
@@ -77,7 +87,7 @@ mock.module('expo-notifications', () => ({
   AndroidNotificationVisibility: { UNKNOWN: 0, PUBLIC: 1, PRIVATE: 2, SECRET: 3 },
   AndroidAudioUsage: { NOTIFICATION: 5 },
   AndroidAudioContentType: { SONIFICATION: 4 },
-  setNotificationHandler: () => { H.handlerSet = true; },
+  setNotificationHandler: (h: any) => { H.handlerSet = true; H.notificationHandler = h?.handleNotification ?? null; },
   setNotificationChannelAsync: async (id: string, input: any) => {
     H.channelSets.push({ id, input });
     const prev = H.channels.get(id);
@@ -100,6 +110,15 @@ mock.module('expo-notifications', () => ({
   addNotificationResponseReceivedListener: (fn: (r: any) => void) => { H.tapListener = fn; return { remove: () => { if (H.tapListener === fn) H.tapListener = null; } }; },
   getLastNotificationResponse: () => null,
   clearLastNotificationResponse: () => {},
+  getDevicePushTokenAsync: async () => ({ type: 'ios', data: H.apnsDeviceToken }),
+  addPushTokenListener: (fn: (ev: { data: string }) => void) => {
+    H.apnsTokenListener = fn;
+    return { remove: () => { if (H.apnsTokenListener === fn) H.apnsTokenListener = null; } };
+  },
+  setBadgeCountAsync: async (count: number) => { H.badgeCounts.push(count); return true; },
+}));
+mock.module('expo-crypto', () => ({
+  randomUUID: () => '11111111-2222-4333-8444-555555555555',
 }));
 mock.module('expo-file-system/legacy', () => ({
   documentDirectory: null,
@@ -152,6 +171,15 @@ mock.module('../api', () => ({
   replyUnreadSince: () => hubTs(H.now - 7 * 86400_000),
   fetchReplyInbox: (c: { serverUrl?: string; token?: string; networkId?: string }) =>
     replyInbox.read(`${c.serverUrl}\u0000${c.token}\u0000${c.networkId ?? ''}`, inboxPage, H.now),
+  registerPushDevice: async (c: any, payload: any) => {
+    H.pushRegisterCalls.push({ cfg: c, payload });
+    return H.pushRegisterResponse;
+  },
+  unregisterPushDevice: async (c: any, body: any) => {
+    H.pushUnregisterCalls.push({ cfg: c, body });
+    return { supported: true, ok: true, removed: 1 };
+  },
+  fetchPushCapabilities: async () => ({ supported: true, ok: true, ios_apns: true, status: 'ready' as const }),
 }));
 
 let rowSeq = 1;

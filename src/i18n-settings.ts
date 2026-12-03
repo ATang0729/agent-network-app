@@ -314,6 +314,8 @@ const copy = [
   ['服务器统一语音服务', 'Hub-managed voice service'],
   ['服务器统一语音', 'Hub voice service'],
   ['文件存储中转', 'External file storage relay'],
+  // 末尾追加(编号按位置):#5966 iOS APNs 通知正文预览开关（默认关）。
+  ['通知显示正文预览', 'Show message preview'],
 ] as const;
 export const settingsTranslations = Object.fromEntries(copy.map((pair, index) => [`settings.copy.${index}`, pair]));
 registerTranslations(settingsTranslations);
@@ -335,6 +337,8 @@ const languageOptionCopy = {
   'settings.language.system': ['跟随系统', 'Follow system'],
   'settings.language.zh': ['中文', '中文'],
   'settings.language.en': ['English', 'English'],
+  'settings.notify.showPreview': ['通知显示正文预览', 'Show message preview'],
+  'settings.notify.showPreviewSub': ['默认关闭：后台推送仅提示「你有新消息」，不经推送通道传输正文。', 'Off by default: background pushes only alert you of new messages without sending message content.'],
 } as const;
 Object.assign(settingsTranslations, languageOptionCopy);
 registerTranslations(languageOptionCopy);

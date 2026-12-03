@@ -441,6 +441,17 @@ function NotificationsPage({ ctx }: { ctx: PhonePagesCtx }) {
           ))}
         </SettingsGroup>
       ) : null}
+      {show('notifications', 'showPreview') ? (
+        <SettingsGroup footer={tr('settings.notify.showPreviewSub')}>
+          <SettingsSwitchRow
+            testID="notify-show-preview-row"
+            label={tr('settings.notify.showPreview')}
+            value={notify.showPreview}
+            disabled={!notify.enabled}
+            onValueChange={value => saveNotify({ ...notify, showPreview: value })}
+          />
+        </SettingsGroup>
+      ) : null}
       {show('notifications', 'sound') || show('notifications', 'quiet') ? (
         <SettingsGroup footer={notify.quiet.enabled ? tr('settings.copy.187', { v0: notify.quiet.start, v1: notify.quiet.end }) : undefined}>
           {show('notifications', 'sound') ? <SettingsSwitchRow label={tr('settings.copy.49')} value={notify.soundEnabled} onValueChange={ctx.onSoundChange} /> : null}

@@ -176,14 +176,14 @@ ck('列表刚拉过 → 这一拍跳过;从没拉过 / 已过 → 拉', shouldSk
 const rowsOf = (platform: any, q = '') => filterSettings(q, {}, undefined, platform).find(c => c.key === 'notifications')?.rows.map(r => r.key) ?? [];
 ck('安卓:总开关/提醒方式/免打扰/后台保持连接/小米指引/测试都在', ['enabled', 'mode', 'muted', 'keepAlive', 'xiaomiGuide', 'test'].every(k => rowsOf('android').includes(k)));
 ck('桌面:没有安卓专属行,提示音/免打扰时段/总开关/按 agent 免打扰还在', !rowsOf('desktop').some(k => ['keepAlive', 'xiaomiGuide', 'test', 'mode'].includes(k)) && ['enabled', 'sound', 'quiet', 'muted'].every(k => rowsOf('desktop').includes(k)));
-ck('iOS:有测试通知,没有前台服务和小米指引', rowsOf('ios').includes('test') && !rowsOf('ios').includes('keepAlive') && !rowsOf('ios').includes('xiaomiGuide'));
+ck('iOS:有测试通知和正文预览开关,没有前台服务和小米指引', rowsOf('ios').includes('test') && rowsOf('ios').includes('showPreview') && !rowsOf('ios').includes('keepAlive') && !rowsOf('ios').includes('xiaomiGuide') && !rowsOf('android').includes('showPreview') && !rowsOf('desktop').includes('showPreview'));
 ck('搜「小米」「自启动」能找到指引', rowsOf('android', '小米').join() === 'xiaomiGuide' && rowsOf('android', '自启动').join() === 'xiaomiGuide');
 ck('指引写了自启动与省电策略「无限制」', XIAOMI_GUIDE_STEPS.some(s => s.title.includes('自启动')) && XIAOMI_GUIDE_STEPS.some(s => s.title.includes('无限制')));
 
 // ── 10. 接线 / 原生清单契约 ──
 const app = norm('../App.tsx'), index = norm('../index.ts'), runtime = norm('notifier-runtime.ts'), listener = norm('DesktopMessageListener.tsx');
 const settingsSrc = norm('SettingsScreen.tsx'), chat = norm('ChatScreen.tsx');
-ck('App:安卓/iOS 挂 MobileNotifier(cfg 可为 null → 登出时停),点通知走 setScreen 进会话(#1543 带 messageId → focusTaskId+focusSilent)', app.includes("{Platform.OS === 'android' || Platform.OS === 'ios' ? <MobileNotifier cfg={cfg} onOpenChat={(alias, messageId) => setScreen({ name: 'chat', alias, ...(messageId ? { focusTaskId: messageId, focusSilent: true } : {}) })} onOpenTask={taskId => setScreen({ name: 'taskDetail', taskId })} onOpenRequirement={(requirementId, networkId) => openTaskRef(requirementId, networkId, cfg, setScreen)} /> : null}"));
+ck('App:安卓/iOS 挂 MobileNotifier(cfg 可为 null → 登出时停),点通知走 setScreen 进会话(#1543 带 messageId → focusTaskId+focusSilent; #5966 支持远程推送直达)', app.includes("{Platform.OS === 'android' || Platform.OS === 'ios' ? <MobileNotifier cfg={cfg} onOpenChat={(alias, messageId) => setScreen({ name: 'chat', alias, ...(messageId ? { focusTaskId: messageId, focusSilent: true } : {}) })} onOpenTask={taskId => setScreen({ name: 'taskDetail', taskId })} onOpenRequirement={(requirementId, networkId) => openTaskRef(requirementId, networkId, cfg, setScreen)} onOpenRemotePush={target => {"));
 ck('入口顶层登记 headless 任务', index.includes('registerKeepAliveTask();'));
 // 0.2.109:运行时用 decideWithReason(与 decide 同一条判据,多带原因给诊断);decide 本身只是丢掉原因的包装。
 ck('运行时用与桌面同一条判据(decideWithReason)+ incomingFromSnapshot', runtime.includes('decideWithReason(g.agent, presence, settings, minutes)') && runtime.includes('incomingFromSnapshot(snap)') && fs.readFileSync(path.join(__dirname, 'notify-policy.ts'), 'utf8').includes('const d = decideWithReason(agent, presence, settings, nowMinutes);'));
@@ -199,10 +199,9 @@ ck('前台服务:清单类型 = 代码里传的类型 = 声明的权限(remoteMe
 ck('服务不导出;headless 任务名与 JS 登记的一致', manifest.includes('android:exported="false"') && service.includes('const val TASK_NAME = "AnetKeepAlive"') && norm('keep-alive.ts').includes("export const KEEPALIVE_TASK_NAME = 'AnetKeepAlive';"));
 ck('app.json:POST_NOTIFICATIONS 与前台服务权限都声明了,expo-notifications 插件已挂', ['android.permission.POST_NOTIFICATIONS', 'android.permission.FOREGROUND_SERVICE', 'android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING'].every(x => appJson.expo.android.permissions.includes(x)) && appJson.expo.plugins.some((x: any) => Array.isArray(x) && x[0] === 'expo-notifications'));
 
-// iOS 只发本地通知,描述文件没有推送能力:expo-notifications 插件会写 aps-environment,我们的插件要排在它前面把它删掉
-// (Expo 先执行后登记的插件的 entitlements mod)。
+// #5966 iOS 启用 APNs 推送：移除 with-no-aps-environment，由 expo-notifications 写入 aps-environment。
 const plugins: any[] = appJson.expo.plugins;
 const idx = (name: string) => plugins.findIndex(x => (Array.isArray(x) ? x[0] : x) === name);
-ck('iOS:去 aps-environment 的插件排在 expo-notifications 之前', idx('./plugins/with-no-aps-environment') >= 0 && idx('./plugins/with-no-aps-environment') < idx('expo-notifications') && norm('../plugins/with-no-aps-environment.js').includes("delete cfg.modResults['aps-environment']"));
+ck('iOS:已移除 with-no-aps-environment 插件,保留 expo-notifications 写入 aps-environment', idx('./plugins/with-no-aps-environment') === -1 && idx('expo-notifications') >= 0 && !fs.existsSync(path.join(__dirname, '../plugins/with-no-aps-environment.js')));
 
 console.log(`\n${p}/${t} passed`); process.exit(p === t ? 0 : 1);

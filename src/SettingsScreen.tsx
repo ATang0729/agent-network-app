@@ -58,7 +58,7 @@ import { dndAccessGranted, mobileNotificationsSupported, notificationPermission,
 import NotifyDiagnosticsPanel from './NotifyDiagnosticsPanel';
 import { getNotifyDiagnostics, subscribeNotifyDiagnostics } from './notify-diagnostics';
 import { keepAliveAvailable, keepAliveLastError, keepAliveRunning, subscribeKeepAlive } from './keep-alive';
-import { refreshNotifyDiagnostics, sendTestNotification } from './notifier-runtime';
+import { refreshNotifyDiagnostics, sendTestNotification, syncPushDeviceNow } from './notifier-runtime';
 import { useEdgeSwipeBackBlock, useEdgeSwipeBackOverride } from './edge-swipe-back-store';
 import XiaomiGuideModal from './XiaomiGuideModal';
 import VoiceSettingsSection from './VoiceSettingsSection';
@@ -242,6 +242,7 @@ export default function SettingsScreen({
     if (action === 'open-settings') { await openAppNotificationSettings(); refreshPermission(); return false; }
     const status = await requestNotificationPermission();
     refreshPermission();
+    if (status === 'granted') void syncPushDeviceNow().catch(() => {});
     return status === 'granted';
   };
   const [quietStart, setQuietStart] = useState(notify.quiet.start);
@@ -1234,6 +1235,16 @@ export default function SettingsScreen({
                       ))}
                     </View>
                   </SettingsControlRow>
+                ) : null}
+                {show('notifications', 'showPreview') ? (
+                  <SettingsSwitchRow
+                    label={tr('settings.notify.showPreview')}
+                    subtitle={tr('settings.notify.showPreviewSub')}
+                    value={notify.showPreview}
+                    disabled={!notify.enabled}
+                    onValueChange={value => { saveNotify({ ...notify, showPreview: value }); }}
+                    testID="notify-show-preview-row"
+                  />
                 ) : null}
                 {show('notifications', 'sound') ? (
                   <SettingsSwitchRow

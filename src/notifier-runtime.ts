@@ -13,8 +13,27 @@
 //    人在应用里看 A,B 来了消息 —— 这是最常见的情形,必须弹。
 
 import { AppState, Platform, type AppStateStatus } from 'react-native';
-import { ackUserMessages, fetchReplyInbox, fetchTasks, fetchUserMessagesWithSystemRows, type HubConfig } from './api';
+import {
+  ackUserMessages,
+  fetchReplyInbox,
+  fetchTasks,
+  fetchUserMessagesWithSystemRows,
+  registerPushDevice,
+  unregisterPushDevice,
+  type HubConfig,
+} from './api';
 import { loadConfig } from './storage';
+import { currentLanguage } from './i18n';
+import {
+  buildPushDevicePayload,
+  localTzOffsetMinutes,
+  pushLocaleFromLanguage,
+  pushRegistrationFingerprint,
+  remotePushTargetFromNotificationData,
+  shouldSyncPushDevice,
+  type RemotePushTarget,
+} from './apns-push-model';
+import { getPushDeviceId } from './push-device-id';
 import {
   decideWithReason,
   groupByAgent,
@@ -55,17 +74,20 @@ import {
   type TapQueue,
 } from './mobile-notify-model';
 import {
+  clearBadgeCount,
   clearLastNotificationTap,
   currentInterruptionFilter,
   dismissNotification,
   dndAccessGranted,
   ensureNotificationSetup,
+  getNativeApnsDeviceToken,
   mobileNotificationsSupported,
   notificationPermission,
   postNotification,
   readNotificationChannels,
   reapplyNotificationChannels,
   requestNotificationPermission,
+  subscribeApnsPushToken,
   subscribeNotificationTaps,
 } from './mobile-notifications';
 import {
@@ -108,6 +130,16 @@ import { getUnreadSnapshot, ingestInboxMessagesBody, ingestUserMessagesBody, sub
 type RouteHandler = (alias: string, taskId?: string | null, messageId?: string | null) => void;
 /** #499 点到期提醒的通知 → 打开那张任务卡片。 */
 type RequirementHandler = (requirementId: string, networkId: string | null) => void;
+/** #5966 点远程 APNs 推送通知 → 按会话类型（agent/dm/group）直达。 */
+type RemotePushHandler = (target: RemotePushTarget) => void;
+
+type ApnsRegisteredState = {
+  cfg: HubConfig;
+  deviceId: string;
+  deviceToken: string;
+  fingerprint: string;
+  syncedAt: number;
+};
 
 let cfg: HubConfig | null = null;
 let profileKey = '';
@@ -118,6 +150,7 @@ let fetching = false;
 let unsubs: Array<() => void> = [];
 let routeHandler: RouteHandler | null = null;
 let requirementHandler: RequirementHandler | null = null;
+let remotePushHandler: RemotePushHandler | null = null;
 let dueSeen: DueSeen = initialDueSeen();
 let taps: TapQueue = initialTapQueue();
 let tapsBound = false;
@@ -126,6 +159,12 @@ let firstRoundDone = false;
 let taskSeen: TaskSeen = initialTaskSeen();
 let pairs: PairState = initialPairState();
 let lastDndBypass: boolean | null = null;
+let apnsToken: string | null = null;
+let apnsRegistered: ApnsRegisteredState | null = null;
+let apnsEpoch = 0;
+let apnsSyncInFlight: Promise<void> | null = null;
+let apnsPendingSync = false;
+let apnsPendingForce = false;
 
 const appActive = () => AppState.currentState === 'active';
 
@@ -391,6 +430,12 @@ function deliverRoute(): void {
     if (requirementHandler) requirementHandler(due.requirementId, due.networkId);
     return;
   }
+  const remote = remotePushTargetFromNotificationData(taken.data, cfg?.networkId ?? null);
+  if (remote) {
+    if (remotePushHandler) remotePushHandler(remote);
+    else if (remote.type === 'chat' && handler) handler(remote.alias, remote.taskId, remote.messageId);
+    return;
+  }
   if (taken.alias && handler) handler(taken.alias, taken.taskId, taken.messageId);
 }
 
@@ -405,6 +450,128 @@ function bindTaps(): void {
   void subscribeNotificationTaps(onTap).catch(() => { tapsBound = false; });
 }
 
+// ── #5966 iOS APNs 设备令牌注册 / 24h 保活 / 退登注销 ──
+function patchApnsDiag(patch: Partial<NonNullable<ReturnType<typeof getDiag>['apnsPush']>>): void {
+  const prev = getDiag().apnsPush ?? {
+    tokenReady: false,
+    registered: false,
+    pushEnabled: null,
+    hubSupported: null,
+    lastSyncedAt: null,
+    lastError: null,
+  };
+  patchNotifyDiagnostics({ apnsPush: { ...prev, ...patch } });
+}
+
+function unregisterCurrentApnsDevice(): void {
+  if (Platform.OS !== 'ios' || !apnsRegistered) return;
+  const prev = apnsRegistered;
+  apnsRegistered = null;
+  patchApnsDiag({ registered: false });
+  const body = prev.deviceToken
+    ? ({ platform: 'ios' as const, device_token: prev.deviceToken })
+    : ({ device_id: prev.deviceId });
+  void unregisterPushDevice(prev.cfg, body).catch(e => recordError(e, 'push_unregister'));
+}
+
+async function syncApnsDevice(opts?: { force?: boolean }): Promise<void> {
+  if (Platform.OS !== 'ios' || !cfg) return;
+  if (apnsSyncInFlight) {
+    apnsPendingSync = true;
+    if (opts?.force) apnsPendingForce = true;
+    return apnsSyncInFlight;
+  }
+  const epoch = apnsEpoch;
+  const c = cfg;
+  const run = (async () => {
+    let status: string = 'denied';
+    try { status = (await notificationPermission()).status; } catch (e) { recordError(e, 'getPermissionsAsync'); return; }
+    if (status !== 'granted' || apnsEpoch !== epoch || cfg !== c) return;
+
+    if (!apnsToken) {
+      try {
+        apnsToken = await getNativeApnsDeviceToken();
+      } catch (e) {
+        patchApnsDiag({ tokenReady: false, lastError: errorText(e) });
+        recordError(e, 'getDevicePushTokenAsync');
+        return;
+      }
+    }
+    if (!apnsToken) {
+      patchApnsDiag({ tokenReady: false });
+      return;
+    }
+    patchApnsDiag({ tokenReady: true });
+    if (apnsEpoch !== epoch || cfg !== c) return;
+
+    const deviceId = await getPushDeviceId();
+    if (apnsEpoch !== epoch || cfg !== c) return;
+
+    const payload = buildPushDevicePayload({
+      deviceToken: apnsToken,
+      deviceId,
+      networkId: c.networkId,
+      profileKey,
+      settings: loadNotifySettings(),
+      isDev: typeof __DEV__ !== 'undefined' && !!__DEV__,
+      locale: pushLocaleFromLanguage(currentLanguage()),
+      tzOffsetMinutes: localTzOffsetMinutes(),
+    });
+    const fingerprint = pushRegistrationFingerprint(c, payload);
+    const sameAccount = apnsRegistered && configKey(apnsRegistered.cfg) === configKey(c);
+    const now = Date.now();
+    if (!shouldSyncPushDevice({
+      fingerprint,
+      lastFingerprint: sameAccount ? apnsRegistered!.fingerprint : null,
+      lastSyncedAt: sameAccount ? apnsRegistered!.syncedAt : null,
+      now,
+      force: opts?.force,
+    })) {
+      return;
+    }
+
+    try {
+      const res = await registerPushDevice(c, payload);
+      if (apnsEpoch !== epoch || cfg !== c) return;
+      if (!res.supported) {
+        apnsRegistered = { cfg: c, deviceId, deviceToken: apnsToken, fingerprint, syncedAt: now };
+        patchApnsDiag({ registered: false, hubSupported: false, pushEnabled: false, lastSyncedAt: now, lastError: null });
+        return;
+      }
+      apnsRegistered = { cfg: c, deviceId, deviceToken: apnsToken, fingerprint, syncedAt: now };
+      patchApnsDiag({
+        registered: true,
+        hubSupported: true,
+        pushEnabled: res.push_enabled ?? null,
+        lastSyncedAt: now,
+        lastError: null,
+      });
+    } catch (e) {
+      if (apnsEpoch !== epoch || cfg !== c) return;
+      patchApnsDiag({ lastError: errorText(e) });
+      recordError(e, 'push_register');
+    }
+  })().finally(() => {
+    apnsSyncInFlight = null;
+    if (apnsPendingSync && apnsEpoch === epoch && cfg === c) {
+      const force = apnsPendingForce;
+      apnsPendingSync = false;
+      apnsPendingForce = false;
+      void syncApnsDevice({ force });
+    } else {
+      apnsPendingSync = false;
+      apnsPendingForce = false;
+    }
+  });
+  apnsSyncInFlight = run;
+  return run;
+}
+
+/** #5966 设置页完成授权后立即触发一次 APNs 设备注册。 */
+export function syncPushDeviceNow(): Promise<void> {
+  return syncApnsDevice({ force: true });
+}
+
 // ── 前台服务 ──
 function onSettingsChanged(): void {
   const s = loadNotifySettings();
@@ -413,6 +580,7 @@ function onSettingsChanged(): void {
   }
   lastDndBypass = s.dndBypass;
   syncKeepAlive();
+  if (Platform.OS === 'ios' && cfg) void syncApnsDevice();
 }
 
 function syncKeepAlive(): void {
@@ -431,7 +599,10 @@ async function maybeAutoRequestPermission(): Promise<void> {
   const { status } = await notificationPermission();
   if (!shouldAutoRequestPermission({ platform: Platform.OS, loggedIn: !!cfg, enabled: s.enabled, prompted: s.permissionPrompted, status })) return;
   saveNotifySettings({ ...loadNotifySettings(), permissionPrompted: true });
-  await requestNotificationPermission();
+  const nextStatus = await requestNotificationPermission();
+  if (Platform.OS === 'ios' && nextStatus === 'granted') {
+    void syncApnsDevice({ force: true });
+  }
 }
 
 function stopRuntime(): void {
@@ -448,6 +619,10 @@ function stopRuntime(): void {
 export async function setNotifierConfig(next: HubConfig | null): Promise<void> {
   if (!mobileNotificationsSupported()) return;
   if (configKey(next) === configKey(cfg)) return;
+  apnsEpoch++;
+  apnsPendingSync = false;
+  apnsPendingForce = false;
+  unregisterCurrentApnsDevice();
   stopRuntime();
   const nextProfile = notifyProfileKey(next);
   if (nextProfile !== profileKey) {
@@ -481,6 +656,10 @@ export async function setNotifierConfig(next: HubConfig | null): Promise<void> {
       clearViewed();
       // 从系统「勿扰权限」页回来:权限可能刚授予,bypassDnd 要再下发一次才生效。
       if (Platform.OS === 'android' && loadNotifySettings().dndBypass) void reapplyNotificationChannels().catch(e => recordError(e, 'setNotificationChannelAsync'));
+      if (Platform.OS === 'ios') {
+        void clearBadgeCount();
+        void syncApnsDevice();
+      }
       void fetchOnce(true).finally(schedule);
     } else schedule();
   };
@@ -489,6 +668,19 @@ export async function setNotifierConfig(next: HubConfig | null): Promise<void> {
   unsubs.push(subscribeUnread(onSnapshot));
   unsubs.push(subscribeNotifySettings(onSettingsChanged));
   unsubs.push(subscribeSystemNotice(onSystemNoticeEvent));
+  if (Platform.OS === 'ios') {
+    const tokenSubPromise = subscribeApnsPushToken(nextToken => {
+      apnsToken = nextToken;
+      void syncApnsDevice({ force: true });
+    });
+    let cancelled = false;
+    unsubs.push(() => {
+      cancelled = true;
+      void tokenSubPromise.then(u => u()).catch(() => {});
+    });
+    void tokenSubPromise.then(u => { if (cancelled) u(); }).catch(() => {});
+    if (appActive()) void clearBadgeCount();
+  }
   patchNotifyDiagnostics({ runtimeRunning: true, runtimeStartedAt: Date.now(), appState: AppState.currentState ?? null });
   setNotifierRefreshHandler(() => { void fetchOnce(true); });
   onSnapshot();
@@ -498,20 +690,27 @@ export async function setNotifierConfig(next: HubConfig | null): Promise<void> {
   void fetchOnce(true).finally(schedule);
   deliverRoute();
   void maybeAutoRequestPermission().catch(() => { /* 权限框没弹出来不是错误 */ });
+  if (Platform.OS === 'ios') void syncApnsDevice();
 }
 
 /**
  * 界面挂上来:登记「跳到某个会话」的回调,并把冷启动时那次点通知交给它。
  * 返回卸载函数 —— 只摘回调,不停运行时(停不停由 setNotifierConfig(null) / 「保持连接」决定)。
  */
-export function attachNotifierUi(onRoute: RouteHandler, onOpenRequirement?: RequirementHandler): () => void {
+export function attachNotifierUi(
+  onRoute: RouteHandler,
+  onOpenRequirement?: RequirementHandler,
+  onRemotePush?: RemotePushHandler,
+): () => void {
   routeHandler = onRoute;
   requirementHandler = onOpenRequirement ?? null;
+  remotePushHandler = onRemotePush ?? null;
   bindTaps();
   deliverRoute();
   return () => {
     if (routeHandler === onRoute) routeHandler = null;
     if (onOpenRequirement && requirementHandler === onOpenRequirement) requirementHandler = null;
+    if (onRemotePush && remotePushHandler === onRemotePush) remotePushHandler = null;
   };
 }
 

@@ -1094,7 +1094,11 @@ function AppRoot() {
       />
       {screen.name !== 'login' && cfg ? <DesktopMessageListener cfg={cfg} onOpenTask={id => openTaskNotice(id, cfg, setScreen)} /> : null}
       {/* 0.2.107 手机系统通知:登出(cfg=null)也要挂着,好让运行时停掉轮询和前台服务。 */}
-      {Platform.OS === 'android' || Platform.OS === 'ios' ? <MobileNotifier cfg={cfg} onOpenChat={(alias, messageId) => setScreen({ name: 'chat', alias, ...(messageId ? { focusTaskId: messageId, focusSilent: true } : {}) })} onOpenTask={taskId => setScreen({ name: 'taskDetail', taskId })} onOpenRequirement={(requirementId, networkId) => openTaskRef(requirementId, networkId, cfg, setScreen)} /> : null}
+      {Platform.OS === 'android' || Platform.OS === 'ios' ? <MobileNotifier cfg={cfg} onOpenChat={(alias, messageId) => setScreen({ name: 'chat', alias, ...(messageId ? { focusTaskId: messageId, focusSilent: true } : {}) })} onOpenTask={taskId => setScreen({ name: 'taskDetail', taskId })} onOpenRequirement={(requirementId, networkId) => openTaskRef(requirementId, networkId, cfg, setScreen)} onOpenRemotePush={target => {
+        if (target.type === 'chat') setScreen({ name: 'chat', alias: target.alias, ...(target.networkId ? { networkId: target.networkId } : {}), ...(target.messageId || target.taskId ? { focusTaskId: target.messageId ?? target.taskId ?? undefined, focusSilent: true } : {}) });
+        else if (target.type === 'dm') setScreen({ name: 'dm', alias: target.senderName || target.userId, userId: target.userId, displayName: target.senderName ?? null });
+        else setScreen({ name: 'group', alias: target.groupId });
+      }} /> : null}
       {screen.name === 'login' || !cfg ? (
         tauriDesktop && !reauthProfile && !showRemoteLogin ? (
           <FirstRunScreen

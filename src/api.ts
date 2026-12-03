@@ -149,6 +149,12 @@ const withTimeout = (run: (signal: AbortSignal) => Promise<Response>, timeoutMs 
 // 其他非 2xx(401/403/404…)说明服务器是连得上的,不算"连不上"(readStatusCountsAsFailure)。
 // 只挂在 get()(全部轮询读)上;写路径有各自显式失败 UI,不进此口径。
 import { readEpoch, readStatusCountsAsFailure, reportReadFailure, reportReadSuccess } from './connectivity';
+import type {
+  PushCapabilitiesResponse,
+  PushDeviceRegistrationPayload,
+  PushDeviceRegisterResponse,
+  PushDeviceUnregisterResponse,
+} from './apns-push-model';
 import { conditionalHeaders, readConditionalText } from './conditional-get';
 import { classifyLoginFailure, type LoginFailureKind } from './login-flow';
 import { isTokenExpiredBody } from './login-sessions';
@@ -3670,4 +3676,84 @@ export const login = async (
     // fetch 抛了 = 压根没拿到 HTTP 响应(连接拒绝/DNS/超时)→ unreachable。
     return { ok: false, kind: classifyLoginFailure(true, null), error: e instanceof Error ? e.message : 'network error' };
   }
+};
+
+// ── #5966 iOS 后台推送（Apple APNs）设备注册与能力查询 ──
+
+const PUSH_UNSUPPORTED_STATUSES = new Set([403, 404, 405, 501]);
+
+/** PUT /api/push/devices —— 幂等注册/更新设备推送令牌与通知偏好。老 Hub（404/405/501）或非用户令牌（403）静默降级。 */
+export const registerPushDevice = async (
+  cfg: HubConfig,
+  payload: PushDeviceRegistrationPayload,
+): Promise<PushDeviceRegisterResponse> => {
+  const res = await withTimeout(signal =>
+    appFetch(`${cfg.serverUrl}/api/push/devices`, {
+      method: 'PUT',
+      headers: headers(cfg),
+      signal,
+      body: JSON.stringify(payload),
+    }),
+  );
+  if (PUSH_UNSUPPORTED_STATUSES.has(res.status)) {
+    return { supported: false, ok: false, push_enabled: false };
+  }
+  if (!res.ok) throw new Error(`push device register failed: HTTP ${res.status}`);
+  const d = await res.json().catch(() => ({}));
+  return {
+    supported: true,
+    ok: d?.ok !== false,
+    device_key: typeof d?.device_key === 'string' ? d.device_key : undefined,
+    push_enabled: typeof d?.push_enabled === 'boolean' ? d.push_enabled : undefined,
+    show_preview: typeof d?.show_preview === 'boolean' ? d.show_preview : undefined,
+  };
+};
+
+/** DELETE /api/push/devices —— 退登/切账号前注销设备推送令牌。老 Hub 静默降级。 */
+export const unregisterPushDevice = async (
+  cfg: HubConfig,
+  body: { platform: 'ios'; device_token: string } | { device_id: string },
+): Promise<PushDeviceUnregisterResponse> => {
+  const res = await withTimeout(signal =>
+    appFetch(`${cfg.serverUrl}/api/push/devices`, {
+      method: 'DELETE',
+      headers: headers(cfg),
+      signal,
+      body: JSON.stringify(body),
+    }),
+  );
+  if (PUSH_UNSUPPORTED_STATUSES.has(res.status)) {
+    return { supported: false, ok: false, removed: 0 };
+  }
+  if (!res.ok) throw new Error(`push device unregister failed: HTTP ${res.status}`);
+  const d = await res.json().catch(() => ({}));
+  return {
+    supported: true,
+    ok: d?.ok !== false,
+    removed: typeof d?.removed === 'number' ? d.removed : 0,
+  };
+};
+
+/** GET /api/push/capabilities —— 查询当前 Hub 的 iOS APNs 推送能力状态。 */
+export const fetchPushCapabilities = async (cfg: HubConfig): Promise<PushCapabilitiesResponse> => {
+  const res = await withTimeout(signal =>
+    appFetch(`${cfg.serverUrl}/api/push/capabilities`, {
+      method: 'GET',
+      headers: headers(cfg),
+      signal,
+    }),
+  );
+  if (PUSH_UNSUPPORTED_STATUSES.has(res.status)) {
+    return { supported: false, ok: false, ios_apns: false, status: 'disabled' };
+  }
+  if (!res.ok) throw new Error(`push capabilities failed: HTTP ${res.status}`);
+  const d = await res.json().catch(() => ({}));
+  const status = d?.status === 'ready' || d?.status === 'degraded' || d?.status === 'disabled' ? d.status : 'disabled';
+  return {
+    supported: true,
+    ok: d?.ok !== false,
+    ios_apns: d?.ios_apns === true,
+    status,
+    message: typeof d?.message === 'string' ? d.message : undefined,
+  };
 };

@@ -200,8 +200,8 @@ export function SettingsLetterAvatar({ name, size, avatarUrl, hubUrl, token }: {
   // 加载一律走 UserAvatarImage：受保护路径带 token 取，失败时保留底层字标。
   const showImage = !!avatarUrl && !!hubUrl && !failed;
   return (
-    <View style={{ width: size, height: size, borderRadius: radius.pill, overflow: 'hidden', alignItems: 'center', justifyContent: 'center', backgroundColor: colors.card }}>
-      <Text style={{ fontSize: Math.round(size * 0.4), fontWeight: '600', color: colors.textSecondary }}>
+    <View style={{ width: size, height: size, borderRadius: radius.pill, overflow: 'hidden', alignItems: 'center', justifyContent: 'center', backgroundColor: colors.tonalBg, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.railActiveBg }}>
+      <Text style={{ fontSize: Math.round(size * 0.42), fontWeight: '600', color: colors.accent }}>
         {(name || '?').trim().slice(0, 1).toUpperCase()}
       </Text>
       {showImage ? (
@@ -468,12 +468,12 @@ export function SettingsProfileCard({ name, subtitle, pill, extraPill, warning, 
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel ?? name}
       onPress={onPress}
-      style={({ pressed }) => [styles.profileCard, { minHeight: Math.max(76, ds(84)) }, pressed && { opacity: 0.88 }]}
+      style={({ pressed }) => [styles.profileCard, { minHeight: Math.max(72, ds(78)) }, pressed && { opacity: 0.88 }]}
     >
       {/* admin 2026-11-23：设置页不再用随机卡通插画（AliasAvatar 会按 alias 哈希到插画池），
           统一成克制的字标；用户自设头像仍在「头像」小节里编辑。 */}
       <View style={styles.profileAvatar}>
-        <SettingsLetterAvatar name={name} size={52} avatarUrl={avatarUrl} hubUrl={hubUrl} token={token} />
+        <SettingsLetterAvatar name={name} size={48} avatarUrl={avatarUrl} hubUrl={hubUrl} token={token} />
       </View>
       <View style={styles.accountCopy}>
         <View style={styles.accountNameLine}>
@@ -556,7 +556,7 @@ const makeStyles = () => StyleSheet.create({
   cardHighlight: { borderWidth: 1, borderColor: colors.accent },
   lead: { width: SETTINGS_LEAD, alignItems: 'flex-start', justifyContent: 'center', flexShrink: 0 },
   iconTile: { width: 30, height: 30, borderRadius: radius.item, alignItems: 'center', justifyContent: 'center' },
-  accountCopy: { flex: 1, minWidth: 0, gap: 2 },
+  accountCopy: { flex: 1, minWidth: 0, gap: 3 },
   accountNameLine: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, minWidth: 0 },
   accountNameLarge: { fontSize: 17, fontWeight: '600' },
   pill: { fontSize: 11, fontWeight: '600', paddingHorizontal: 6, paddingVertical: 1, borderRadius: radius.pill, overflow: 'hidden', flexShrink: 0 },
@@ -577,15 +577,15 @@ const makeStyles = () => StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', gap: spacing.md,
     marginHorizontal: SETTINGS_GUTTER, marginTop: spacing.md,
     paddingHorizontal: SETTINGS_ROW_PAD_X, paddingVertical: spacing.md,
-    // 2026-11-19 admin「这个也有点难看」：不再铺一整块饱和蓝 + 装饰圆，改成和下面分组同一种卡片底，头像和名字自己说话。
+    // 2026-11-19 admin「这个也有点难看」：不再铺一整块饱和蓝 + 装饰圆，改成和下面分组同一种卡片底与阴影层次，头像和名字自己说话。
     borderRadius: radius.surface, backgroundColor: colors.groupedRow, overflow: 'hidden',
-    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.border,
+    ...elevated('raised'),
   },
   profileAvatar: { flexShrink: 0 },
-  profileName: { color: colors.text, fontSize: 19, fontWeight: '600', flexShrink: 1, minWidth: 0 },
+  profileName: { color: colors.text, fontSize: 18, fontWeight: '600', flexShrink: 1, minWidth: 0 },
   profilePill: { color: colors.accent, backgroundColor: colors.railActiveBg },
   profileChevron: { width: ACCESSORY, height: ACCESSORY, marginLeft: 'auto', alignItems: 'center', justifyContent: 'center' },
-  profileSub: { color: colors.textSecondary, fontSize: 13, lineHeight: 18 },
+  profileSub: { color: colors.textMuted, fontSize: 13, lineHeight: 18 },
   profileWarning: { color: colors.failed, fontWeight: '600' },
   profileMore: { borderRadius: radius.pill },
   profileMoreHover: { backgroundColor: colors.groupedRowPressed },

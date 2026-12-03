@@ -76,6 +76,8 @@ export type PhonePagesCtx = {
   tauriDesktop: boolean;
   /** 列表里当前账号的 id(手机上迁移过来的账号 cfg 没有 profileId,它的 id 是 legacy)。 */
   currentProfileId: string | undefined;
+  /** 当前账号自设头像（Hub 上的 avatar_url）。 */
+  currentAvatarUrl?: string | null;
   onPickProfile: (profile: HubProfile) => void;
   onOpenProfileWindow: (profile: HubProfile) => void;
   onRemoveProfile: (profile: HubProfile) => void;
@@ -180,6 +182,9 @@ function AccountPage({ ctx }: { ctx: PhonePagesCtx }) {
       current={isCurrent ? tr('accounts.currentPill') : undefined}
       badge={profile.profileId === LOCAL_HUB_PROFILE_ID ? tr('accounts.localPill') : undefined}
       large={isCurrent}
+      avatarUrl={isCurrent ? ctx.currentAvatarUrl : undefined}
+      hubUrl={isCurrent ? cfg.serverUrl : undefined}
+      token={isCurrent ? cfg.token : undefined}
       onPress={() => ctx.onPickProfile(profile)}
       onMore={el => ctx.onProfileMore(profile, el)}
       moreLabel={tr('accounts.more', { name: profileName(profile) })}

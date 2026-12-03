@@ -21,6 +21,18 @@ ck('不使用卡通插画兜底（不引入 human-avatar / 不调 sourceForFile�
 ck('行/卡片把 hubUrl + token 透传到头像组件',
   /SettingsLetterAvatar[^>]*hubUrl=\{hubUrl\}[^>]*token=\{token\}/.test(kit));
 ck('设置页给当前账号传 hubUrl + token', screen.includes('hubUrl={cfg.serverUrl}') && screen.includes('token={cfg.token}'));
+ck('手机设置首页身份卡透传 avatarUrl + hubUrl + token',
+  /<SettingsProfileCard\s+testID="settings-row-account"[\s\S]{0,450}?avatarUrl=\{authMe\?\.user\?\.avatar_url[\s\S]{0,200}?hubUrl=\{cfg\.serverUrl\}[\s\S]{0,120}?token=\{cfg\.token\}/.test(screen));
+const avatarFn = kit.slice(kit.indexOf('export function SettingsLetterAvatar'), kit.indexOf('export function SettingsAccountRow'));
+const profileCardStyle = kit.slice(kit.indexOf('profileCard:'), kit.indexOf('profileAvatar:'));
+ck('字标头像底色不与白底卡片撞色（用 tonalBg + accent，不用 colors.card）',
+  avatarFn.includes('backgroundColor: colors.tonalBg') &&
+  avatarFn.includes('color: colors.accent') &&
+  !avatarFn.includes('backgroundColor: colors.card'));
+ck('手机设置首页顶栏在 mobileGlowActive 时透明，不裁出白条',
+  /mobileGlowActive\(\)\s*&&\s*\{\s*backgroundColor:\s*'transparent'\s*\}\s*\]\}\s*testID="settings-list-header"/.test(screen));
+ck('身份卡与分组卡片保持一致的 raised 层次',
+  profileCardStyle.includes("...elevated('raised')"));
 
 console.log(`${p}/${t} passed`);
 if (p !== t) process.exit(1);

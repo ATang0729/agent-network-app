@@ -577,6 +577,9 @@ export default function SettingsScreen({
                 name={accountName}
                 pill={usersAvailable ? tr('users.role.admin') : undefined}
                 subtitle={profileSub || undefined}
+                avatarUrl={authMe?.user?.avatar_url ?? undefined}
+                hubUrl={cfg.serverUrl}
+                token={cfg.token}
                 accessibilityLabel={`${settingsText(phoneRowLabel(accountCat))} ${accountName}${host ? `，Hub ${host}` : ''}`}
                 onPress={() => openPage('account')}
               />
@@ -627,7 +630,7 @@ export default function SettingsScreen({
   );
   // 顶栏(列表与子页同一高度、同一底色 = 状态栏那条的底色,和微信一样看不出接缝;标题位置切页不跳)。
   const listHeader = (
-    <View style={styles.phoneHeader} testID="settings-list-header">
+    <View style={[styles.phoneHeader, mobileGlowActive() && { backgroundColor: 'transparent' }]} testID="settings-list-header">
       <View style={styles.phoneHeaderSide} />
       <Text style={styles.phoneHeaderTitle} numberOfLines={1}>{tr('settings.copy.1')}</Text>
       <View style={styles.phoneHeaderSide} />
@@ -681,6 +684,7 @@ export default function SettingsScreen({
     storageDiagnostics,
     tauriDesktop,
     currentProfileId: currentId,
+    currentAvatarUrl: authMe?.user?.avatar_url ?? undefined,
     onPickProfile: pickProfile,
     onOpenProfileWindow: profile => { void openWorkspaceWindow(profile).catch(reportError); },
     onRemoveProfile: profile => setRemoveTarget(profile),

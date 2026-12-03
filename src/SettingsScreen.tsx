@@ -59,6 +59,7 @@ import NotifyDiagnosticsPanel from './NotifyDiagnosticsPanel';
 import { getNotifyDiagnostics, subscribeNotifyDiagnostics } from './notify-diagnostics';
 import { keepAliveAvailable, keepAliveLastError, keepAliveRunning, subscribeKeepAlive } from './keep-alive';
 import { refreshNotifyDiagnostics, sendTestNotification } from './notifier-runtime';
+import { useEdgeSwipeBackBlock, useEdgeSwipeBackOverride } from './edge-swipe-back-store';
 import XiaomiGuideModal from './XiaomiGuideModal';
 import VoiceSettingsSection from './VoiceSettingsSection';
 import { HubStorageSettingsCard } from './HubStorageSettingsCard';
@@ -337,6 +338,9 @@ export default function SettingsScreen({
   // 同 ScheduledTasksScreen 的窄屏详情);网页(验收用的 web 导出)没有返回键,听 Esc。
   // 弹窗开着时让弹窗自己的 onRequestClose 处理(安卓的 Modal 会先吞掉返回键;网页的 Esc 两边都会收到)。
   const dialogOpen = !!removeTarget || localDeleteVisible || guideVisible || logoutConfirm || switcherOpen || !!sessions.confirm || !!editTarget || !!sheetTarget || !!menuFor;
+  const phoneUnderlayRef = useRef<ReactNode>(null);
+  useEdgeSwipeBackBlock(dialogOpen);
+  useEdgeSwipeBackOverride(!!subPage && !dialogOpen, () => goBack(), { renderUnderlay: () => phoneUnderlayRef.current });
   useEffect(() => {
     if (!subPage || dialogOpen) return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => { goBack(); return true; });
@@ -768,6 +772,27 @@ export default function SettingsScreen({
         <SettingsPhonePage page={subPage} ctx={phoneCtx} />
       </View>
     </ScrollView>
+  ) : null;
+  phoneUnderlayRef.current = subPage && !openDetailKey ? (
+    <View style={[styles.root, styles.rootPhone]}>
+      {listHeader}
+      {phoneList}
+    </View>
+  ) : subPage && openDetailKey && subPage !== 'users' ? (
+    <View style={[styles.root, styles.rootPhone]}>
+      <View style={[styles.phoneHeader, mobileGlowActive() && { backgroundColor: 'transparent' }]}>
+        <View style={styles.phoneHeaderSide}>
+          <Ionicons name="chevron-back" size={24} color={colors.text} />
+        </View>
+        <Text style={styles.phoneHeaderTitle} numberOfLines={1}>
+          {settingsText(subPageCat ? phoneRowLabel(subPageCat) : tr('settings.copy.1'))}
+        </Text>
+        <View style={styles.phoneHeaderSide} />
+      </View>
+      <ScrollView style={styles.phoneScroll} contentContainerStyle={settingsPageContentStyle()}>
+        <SettingsPhonePage page={subPage} ctx={{ ...phoneCtx, detail: null }} />
+      </ScrollView>
+    </View>
   ) : null;
 
   // 宽屏「登录设备」:本机一行在最上;其余按设备名(client_label / UA)合并成组 —— 组头写「N 个登录 · 最近使用」,

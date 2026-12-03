@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Ionicons } from './icons';
 import { ActivityIndicator, Alert, BackHandler, FlatList, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { Text, TextInput } from './ui-text';
+import { useEdgeSwipeBackBlock, useEdgeSwipeBackOverride } from './edge-swipe-back-store';
 import {
   cancelScheduledTask,
   createExternalScheduleEdit,
@@ -331,6 +332,12 @@ export default function ScheduledTasksScreen({ cfg, onOpenChat, open }: {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => { setSelectedId(null); return true; });
     return () => sub.remove();
   }, [wide, selected]);
+  const listUnderlayRef = useRef<ReactNode>(null);
+  const modalOpen = showForm || !!cancelCandidate || !!cronEdit || !!intents || nodePicker !== null || !!contentOpen;
+  useEdgeSwipeBackBlock(modalOpen);
+  useEdgeSwipeBackOverride(!wide && !!selected && !modalOpen, () => setSelectedId(null), {
+    renderUnderlay: () => listUnderlayRef.current,
+  });
 
   const act = async (row: HubScheduledTask, action: ScheduleAction) => {
     setBusy(true); setError('');
@@ -475,6 +482,12 @@ export default function ScheduledTasksScreen({ cfg, onOpenChat, open }: {
       </View>
     </View>
   );
+
+  listUnderlayRef.current = !wide && !!selected ? (
+    <View style={styles.root}>
+      {hubBody}
+    </View>
+  ) : null;
 
   return (
     <View style={[styles.root, mobileGlowActive() && { backgroundColor: 'transparent' }]} onLayout={e => setMeasuredWidth(e.nativeEvent.layout.width)}>

@@ -8,6 +8,7 @@ import { taskExecutionState } from './task-execution';
 import ModalKeyboardAvoider from './ModalKeyboardAvoider';
 import { PanResponder, ActivityIndicator, Alert, BackHandler, FlatList, Image, Keyboard, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StatusBar, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { isHarmonyShell, registerHarmonyBackHandler } from './harmony-bridge';
+import { useEdgeSwipeBackBlock } from './edge-swipe-back-store';
 import { Text, TextInput } from './ui-text';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { layoutOs, useModalSafePadding } from './safe-area-runtime';
@@ -1519,6 +1520,10 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
     return registerHarmonyBackHandler(() => { closeSearch(); return true; });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchOpen]);
+  // #5969 iOS 左边缘右滑返回：上层打开搜索/加号面板/聊天信息/图片预览/弹窗时避让，不穿透误退会话。
+  useEdgeSwipeBackBlock(
+    searchOpen || plusMenuOpen || infoOpen || !!viewer || !!menuFor || !!expandFor || !!forwardFor || deptPickerOpen || !!forkOpenScope,
+  );
   // 桌面 Ctrl/⌘+F:直接打开「查找聊天内容」(已开就把光标放回搜索框)。登记在 设置 → 快捷键
   // (shortcuts-model.ts FIXED_SHORTCUTS 'chatFind')。只在会话页挂着时生效(节点页的规则文件有自己的 Ctrl/⌘+F)。
   const openSearchRef = useRef(openSearch);

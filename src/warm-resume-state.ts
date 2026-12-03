@@ -32,12 +32,14 @@ const RESUMABLE_SCREEN_NAMES = new Set([
 const MAX_LIVE_SESSION_SCOPES = 2;
 const MAX_TASK_TIME_SCOPES = 2;
 const MAX_AGENT_QUERY_SCOPES = 4;
+const MAX_AGENT_SCROLL_SCOPES = 4;
 
 let warmScreen: { scope: string; screen: { name: string } } | null = null;
 let warmAgentPane: AgentPaneMemory<{ name: string }> | null = null;
 const liveSessionsByScope = new Map<string, unknown[]>();
 const taskTimeResolvers = new Map<string, TaskTimeResolver>();
 const agentQueriesByScope = new Map<string, string>();
+const agentScrollByScope = new Map<string, number>();
 
 export function isResumableScreenName(name: string): boolean {
   return RESUMABLE_SCREEN_NAMES.has(name);
@@ -136,12 +138,35 @@ export function recallAgentQuery(scope: string): string {
   return agentQueriesByScope.get(scope) ?? '';
 }
 
+/** Remember AgentsScreen vertical scroll offset for `scope` (bounded LRU, cleared on logout/account switch, #5969). */
+export function rememberAgentScroll(scope: string, offsetY: number): void {
+  if (!scope) return;
+  const clamped = Number.isFinite(offsetY) && offsetY > 0 ? Math.round(offsetY) : 0;
+  if (clamped <= 0) {
+    agentScrollByScope.delete(scope);
+    return;
+  }
+  agentScrollByScope.delete(scope);
+  agentScrollByScope.set(scope, clamped);
+  while (agentScrollByScope.size > MAX_AGENT_SCROLL_SCOPES) {
+    const oldest = agentScrollByScope.keys().next().value;
+    if (oldest !== undefined) agentScrollByScope.delete(oldest);
+  }
+}
+
+/** Recall the remembered AgentsScreen scroll offset for `scope`, or 0 if none. */
+export function recallAgentScroll(scope: string): number {
+  if (!scope) return 0;
+  return agentScrollByScope.get(scope) ?? 0;
+}
+
 /** Clear all warm-resume state (call on logout, account switch, reauth, local data deletion). */
 export function clearWarmResumeState(): void {
   warmScreen = null;
   warmAgentPane = null;
   liveSessionsByScope.clear();
   agentQueriesByScope.clear();
+  agentScrollByScope.clear();
   taskTimeResolvers.clear();
 }
 

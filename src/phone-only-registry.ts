@@ -136,6 +136,7 @@ export const SWIPE_FILES: Readonly<Record<string, { alternative: RegExp | null; 
   'src/ChatScreen.tsx': { alternative: null, why: '桌面输入框上沿的拖高把手 —— 鼠标拖动本来就是桌面手势' },
   'src/TaskSwipeRow.tsx': { alternative: null, why: '只在手机(窄屏 + 触屏,RequirementBoard swipeable)挂;同样的改状态桌面走右键菜单「移到 …」,手机也能长按「改状态…」' },
   'src/SplitEditorParts.tsx': { alternative: /accessibilityRole="adjustable"[\s\S]*onAccessibilityAction=/, why: '规则文件 / 任务描述全屏的左右分栏分隔条:鼠标拖动本来就是桌面手势;读屏 / 键盘按步调比例,双击回 50/50' },
+  'src/EdgeSwipeBack.tsx': { alternative: null, why: '仅在 iOS 手机单栏(Platform.OS === ios && layout === phone)启用；各二级页均有左上角 ‹ 返回按钮，桌面/网页走按钮与 Esc，安卓走系统 BackHandler' },
 };
 
 /** 手势词:出现在界面文案里就是在叫用户用手指。「点按钮」「节点按…」不是手势词,其余照字面。 */

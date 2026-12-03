@@ -76,6 +76,7 @@ import { fetchOrg } from './org-api';
 import NodeDescriptionCard from './NodeDescriptionCard';
 import PromptPendingCard from './PromptPendingCard';
 import { promptPendingFromNode } from './prompt-pending';
+import { useEdgeSwipeBackOverride } from './edge-swipe-back-store';
 import { fetchHostSupervisors, fetchHubNodes, fetchNodeConfig, fetchNodeStatus, runNodeLifecycleAction, type HostSupervisorDaemon, type HubConfig, type HubNode, type NodeLifecycleAction, type Session } from './api';
 import { styles } from './app-styles';
 import { colors, onThemeChange, radius, spacing, statusColor, type as typeScale, weight } from './theme';
@@ -335,6 +336,8 @@ export default function NodeDetailScreen({
     });
     return () => sub.remove();
   }, [rulesDirty]);
+  // #5969 iOS 左边缘右滑返回同样遵守未保存草稿确认守卫（不直接滑离屏幕）。
+  useEdgeSwipeBackOverride(rulesDirty, () => guardedBack(), { animate: false });
   const { width: windowWidth } = useWindowDimensions();
   // The two confirm dialogs below are Modals = their own window (safe-area rule 2). The page itself
   // gets NO inset: it renders inside the root / a pane that already applied it (rule 1).

@@ -111,6 +111,7 @@ import { isAliasInViewport, sameAliasSet } from './avatar-motion';
 import { agentQueryScope } from './nav-chrome';
 import { descriptionByAlias } from './node-description';
 import { getSharedTaskTimeResolver, recallAgentQuery, recallAgentScroll, recallLiveSessions, rememberAgentQuery, rememberAgentScroll, rememberLiveSessions, shouldApplyDiskSessionsCache } from './warm-resume-state';
+import { agentListInitialRenderCount, shouldPersistAgentScroll } from './edge-swipe-back-model';
 
 // 受限成员的空态文案比「还没有 agent」长,窄屏会折行:居中并留出与列表同宽的边距。
 const restrictedEmptyCopy = () => ({ textAlign: 'center' as const, paddingHorizontal: spacing.xl });
@@ -216,15 +217,47 @@ export default function AgentsScreen({
   const [query, setQueryState] = useState(() => recallAgentQuery(queryScope));
   const setQuery = useCallback((q: string) => { rememberAgentQuery(queryScope, q); setQueryState(q); }, [queryScope]);
   const listRef = useRef<any>(null);
+  const initialScrollYRef = useRef<number>(recallAgentScroll(queryScope));
+  const pendingRestoreYRef = useRef<number | null>(initialScrollYRef.current > 0 ? initialScrollYRef.current : null);
+  const userScrolledRef = useRef(false);
+  const listLayoutHRef = useRef(0);
+  const listContentHRef = useRef(0);
+  const applyPendingScrollRestore = useCallback((contentH?: number, layoutH?: number) => {
+    if (typeof contentH === 'number' && contentH > 0) listContentHRef.current = contentH;
+    if (typeof layoutH === 'number' && layoutH > 0) listLayoutHRef.current = layoutH;
+    const targetY = pendingRestoreYRef.current;
+    if (userScrolledRef.current || targetY === null || targetY <= 0) return;
+    listRef.current?.getScrollResponder?.()?.scrollTo?.({ y: targetY, animated: false });
+    if (
+      listContentHRef.current > 0 &&
+      listLayoutHRef.current > 0 &&
+      listContentHRef.current >= targetY + listLayoutHRef.current - 2
+    ) {
+      pendingRestoreYRef.current = null;
+    }
+  }, []);
   const lastQueryScope = useRef(queryScope);
   useEffect(() => {
     const savedY = recallAgentScroll(queryScope);
-    if (savedY <= 0) return;
-    const raf = requestAnimationFrame(() => {
-      listRef.current?.getScrollResponder?.()?.scrollTo?.({ y: savedY, animated: false });
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [queryScope]);
+    initialScrollYRef.current = savedY;
+    if (savedY <= 0) {
+      pendingRestoreYRef.current = null;
+      return;
+    }
+    pendingRestoreYRef.current = savedY;
+    userScrolledRef.current = false;
+    const raf = requestAnimationFrame(() => applyPendingScrollRestore());
+    const timer = setTimeout(() => {
+      if (!userScrolledRef.current && pendingRestoreYRef.current !== null) {
+        applyPendingScrollRestore();
+        pendingRestoreYRef.current = null;
+      }
+    }, 600);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(timer);
+    };
+  }, [queryScope, applyPendingScrollRestore]);
   useEffect(() => {
     if (lastQueryScope.current === queryScope) return;
     lastQueryScope.current = queryScope;
@@ -1281,9 +1314,20 @@ export default function AgentsScreen({
       ref={listRef}
       sections={shownSections}
       keyExtractor={s => s.alias}
+      contentOffset={Platform.OS === 'ios' && initialScrollYRef.current > 0 ? { x: 0, y: initialScrollYRef.current } : undefined}
+      onLayout={e => applyPendingScrollRestore(undefined, e.nativeEvent.layout.height)}
+      onContentSizeChange={(_w, h) => applyPendingScrollRestore(h)}
+      onScrollBeginDrag={() => { userScrolledRef.current = true; pendingRestoreYRef.current = null; }}
+      onMomentumScrollBegin={() => { userScrolledRef.current = true; pendingRestoreYRef.current = null; }}
       onScroll={e => {
         markListActive();
-        if (!preview) rememberAgentScroll(queryScope, e.nativeEvent?.contentOffset?.y ?? 0);
+        if (shouldPersistAgentScroll({
+          isPreview: Boolean(preview),
+          userScrolled: userScrolledRef.current,
+          hasPendingRestore: pendingRestoreYRef.current !== null,
+        })) {
+          rememberAgentScroll(queryScope, e.nativeEvent?.contentOffset?.y ?? 0);
+        }
       }}
       scrollEventThrottle={100}
       viewabilityConfig={viewabilityConfig}
@@ -1366,7 +1410,7 @@ export default function AgentsScreen({
       // batch to ~one screenful and shrink the retained window. (Deliberately
       // NOT using removeClippedSubviews — it can blank rows / break taps on
       // some RN versions, and correctness beats the marginal extra saving.)
-      initialNumToRender={12}
+      initialNumToRender={agentListInitialRenderCount(initialScrollYRef.current)}
       maxToRenderPerBatch={12}
       windowSize={Platform.OS === 'android' ? 5 : 9}
       updateCellsBatchingPeriod={50}

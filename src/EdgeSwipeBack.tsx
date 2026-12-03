@@ -216,7 +216,7 @@ export default function EdgeSwipeBack({
 
   return (
     <View style={styles.root} testID="ios-edge-swipe-container" {...panResponder.panHandlers}>
-      {dragging ? (
+      {dragging && activeUnderlay ? (
         <Animated.View
           pointerEvents="none"
           testID="ios-edge-swipe-underlay"

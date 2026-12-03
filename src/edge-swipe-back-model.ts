@@ -80,6 +80,30 @@ export function resolveEdgeSwipeStartX(input: {
 }
 
 /**
+ * 恢复滚动位置时首帧预渲染行数（#5969）：
+ * 默认 SectionList 仅渲染 10 行，当 savedScrollY 位于列表中下部时会导致 iOS 首帧把偏移钳回顶部（0）。
+ * 按单行约 56pt 估算首屏 + savedScrollY 所需行数，收在 [12, 48] 之间，保证底层预览与返回落位零跳变。
+ */
+export function agentListInitialRenderCount(savedScrollY: number, estimatedRowHeight = 56): number {
+  if (!Number.isFinite(savedScrollY) || savedScrollY <= 0) return 12;
+  const rowH = Number.isFinite(estimatedRowHeight) && estimatedRowHeight > 0 ? estimatedRowHeight : 56;
+  return Math.max(12, Math.min(48, Math.ceil((savedScrollY + 1000) / rowH)));
+}
+
+/**
+ * 仅在非预览态、且已完成初始滚动恢复（或用户已主动开始拖动）时才写回滚动偏移，
+ * 避免挂载/键盘收起/内容尚未量完时的 onScroll(y=0) 把已保存的滚动位置覆盖清零。
+ */
+export function shouldPersistAgentScroll(input: {
+  isPreview: boolean;
+  userScrolled: boolean;
+  hasPendingRestore: boolean;
+}): boolean {
+  if (input.isPreview) return false;
+  return input.userScrolled || !input.hasPendingRestore;
+}
+
+/**
  * 是否由左边缘返回手势接管本次触摸移动（用于 onMoveShouldSetPanResponderCapture）。
  * 严格要求：
  *   1. 当前环境/页面允许返回且无上层浮层阻断；

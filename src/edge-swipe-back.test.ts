@@ -1,6 +1,7 @@
 // #5969 iOS 手机单栏「左边缘右滑返回」手势判定、浮层避让栈、路由映射与接线守卫单测。
 import { readFileSync } from 'node:fs';
 import {
+  agentListInitialRenderCount,
   clampSwipeTranslateX,
   EDGE_SWIPE_COMPLETE_RATIO,
   EDGE_SWIPE_MAX_SCRIM_OPACITY,
@@ -15,6 +16,7 @@ import {
   resolveEdgeSwipeStartX,
   shouldCaptureEdgeSwipe,
   shouldCompleteEdgeSwipe,
+  shouldPersistAgentScroll,
 } from './edge-swipe-back-model';
 import {
   __resetEdgeSwipeStoreForTest,
@@ -209,6 +211,15 @@ ck('server 返回 settings；hubTokens / wizard / scheduled 遵循 back 上一�
     (() => { rememberAgentScroll('acct1|hubA|net1', 0); return recallAgentScroll('acct1|hubA|net1') === 0; })() &&
     (() => { clearWarmResumeState(); return recallAgentScroll('acct2|hubA|net1') === 0; })(),
   );
+  ck('滚动恢复保护：挂载/恢复未完成时的 onScroll 不覆写已保存偏移，首帧按偏移量预渲染防钳回顶部',
+    agentListInitialRenderCount(0) === 12 &&
+    agentListInitialRenderCount(420) >= 24 &&
+    agentListInitialRenderCount(99999) === 48 &&
+    !shouldPersistAgentScroll({ isPreview: true, userScrolled: true, hasPendingRestore: false }) &&
+    !shouldPersistAgentScroll({ isPreview: false, userScrolled: false, hasPendingRestore: true }) &&
+    shouldPersistAgentScroll({ isPreview: false, userScrolled: true, hasPendingRestore: true }) &&
+    shouldPersistAgentScroll({ isPreview: false, userScrolled: false, hasPendingRestore: false }),
+  );
 }
 
 // ── 7. 接线与零新增原生依赖守卫 ──
@@ -224,10 +235,11 @@ const settings = read('./SettingsScreen.tsx');
 const sched = read('./ScheduledTasksScreen.tsx');
 const nodeDetail = read('./NodeDetailScreen.tsx');
 
-ck('EdgeSwipeBack 纯 RN PanResponder + Animated + useNativeDriver，捕获期记录 pageX 并走 resolveEdgeSwipeStartX（禁止裸读 gs.x0）',
+ck('EdgeSwipeBack 纯 RN PanResponder + Animated + useNativeDriver，捕获期记录 pageX 并走 resolveEdgeSwipeStartX（禁止裸读 gs.x0），无 underlay 时退回纯遮罩',
   /PanResponder\.create/.test(comp) &&
   /Animated\.View/.test(comp) &&
   /useNativeDriver\s*=\s*Platform\.OS\s*===\s*'ios'/.test(comp) &&
+  /dragging && activeUnderlay/.test(comp) &&
   /ios-edge-swipe-underlay/.test(comp) &&
   /backgroundColor:\s*colors\.bg/.test(comp) &&
   /Keyboard\.dismiss\(\)/.test(comp) &&
@@ -243,10 +255,13 @@ ck('App.tsx 手机单栏路由包裹 EdgeSwipeBack，聊天返回 underlay 带 l
   /liveUnderlay:\s*true/.test(app) &&
   /renderPhoneTabBar\('agents',\s*false\)/.test(app),
 );
-ck('AgentsScreen 保存/恢复滚动位置，且 liveUnderlay 复用实时未读与草稿快照',
+ck('AgentsScreen 首帧 contentOffset + onContentSizeChange 稳态恢复滚动位置，且 liveUnderlay 复用实时未读与草稿快照',
   /rememberAgentScroll/.test(agents) &&
   /recallAgentScroll/.test(agents) &&
-  /!preview/.test(agents) &&
+  /agentListInitialRenderCount/.test(agents) &&
+  /shouldPersistAgentScroll/.test(agents) &&
+  /contentOffset=/.test(agents) &&
+  /onContentSizeChange=/.test(agents) &&
   /liveUnderlay/.test(agents),
 );
 ck('ChatScreen / DmChatScreen / ImageViewer / ChatInfoPanel / SettingsScreen / ScheduledTasksScreen 浮层阻断已接线',

@@ -176,7 +176,7 @@ ck('列表刚拉过 → 这一拍跳过;从没拉过 / 已过 → 拉', shouldSk
 const rowsOf = (platform: any, q = '') => filterSettings(q, {}, undefined, platform).find(c => c.key === 'notifications')?.rows.map(r => r.key) ?? [];
 ck('安卓:总开关/提醒方式/免打扰/后台保持连接/小米指引/测试都在', ['enabled', 'mode', 'muted', 'keepAlive', 'xiaomiGuide', 'test'].every(k => rowsOf('android').includes(k)));
 ck('桌面:没有安卓专属行,提示音/免打扰时段/总开关/按 agent 免打扰还在', !rowsOf('desktop').some(k => ['keepAlive', 'xiaomiGuide', 'test', 'mode'].includes(k)) && ['enabled', 'sound', 'quiet', 'muted'].every(k => rowsOf('desktop').includes(k)));
-ck('iOS:有测试通知和正文预览开关,没有前台服务和小米指引', rowsOf('ios').includes('test') && rowsOf('ios').includes('showPreview') && !rowsOf('ios').includes('keepAlive') && !rowsOf('ios').includes('xiaomiGuide') && !rowsOf('android').includes('showPreview') && !rowsOf('desktop').includes('showPreview'));
+ck('iOS:有测试通知,没有前台服务和小米指引,一期界面不暴露正文预览开关', rowsOf('ios').includes('test') && !rowsOf('ios').includes('keepAlive') && !rowsOf('ios').includes('xiaomiGuide') && !rowsOf('ios').includes('showPreview') && !rowsOf('android').includes('showPreview') && !rowsOf('desktop').includes('showPreview'));
 ck('搜「小米」「自启动」能找到指引', rowsOf('android', '小米').join() === 'xiaomiGuide' && rowsOf('android', '自启动').join() === 'xiaomiGuide');
 ck('指引写了自启动与省电策略「无限制」', XIAOMI_GUIDE_STEPS.some(s => s.title.includes('自启动')) && XIAOMI_GUIDE_STEPS.some(s => s.title.includes('无限制')));
 

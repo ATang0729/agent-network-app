@@ -1236,16 +1236,6 @@ export default function SettingsScreen({
                     </View>
                   </SettingsControlRow>
                 ) : null}
-                {show('notifications', 'showPreview') ? (
-                  <SettingsSwitchRow
-                    label={tr('settings.notify.showPreview')}
-                    subtitle={tr('settings.notify.showPreviewSub')}
-                    value={notify.showPreview}
-                    disabled={!notify.enabled}
-                    onValueChange={value => { saveNotify({ ...notify, showPreview: value }); }}
-                    testID="notify-show-preview-row"
-                  />
-                ) : null}
                 {show('notifications', 'sound') ? (
                   <SettingsSwitchRow
                     label={tr('settings.copy.49')}

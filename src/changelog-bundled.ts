@@ -5,6 +5,10 @@
 export const BUNDLED_RELEASE_BODY: string = [
   "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.",
   "",
+  "What's new in 0.2.655:",
+  "- 新增：iOS 聊天页支持从左边缘右滑返回会话列表，半途松手可取消；键盘弹出时也可右滑收起并返回。",
+  "- 改进：返回时保留会话列表滚动位置和聊天草稿，设置子页支持逐级右滑返回；气泡与代码块中部横拖不会误触返回。",
+  "",
   "What's new in 0.2.654:",
   "",
   "- 修复：聊天页底部切换模型时，偶尔会绑到旧的会话信息、或读取失败后再点「重试」没反应；现在每次打开都按当前会话重新读取，读取中不再让停止按钮和工具栏闪一下，提示也改成了大白话。",

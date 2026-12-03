@@ -679,6 +679,9 @@ function AppRoot() {
   }, [cfg?.profileId, cfg?.serverUrl, trayWindow]);
   const reloadMainSession = useRef<() => Promise<void>>(async () => {});
   reloadMainSession.current = async () => {
+    clearConditionalReads();
+    clearSwrMemoryCaches();
+    clearWarmResumeState();
     const next = await loadConfig();
     await hydrateProfileLocalState(next);
     setCfg(next);
@@ -1109,6 +1112,9 @@ function AppRoot() {
           // 「添加账号」:当前账号还登录着(cfg 在)→ 可以取消,回到设置;登录成功时 saveConfig 新增账号、不动当前这个。
           onCancelAdd={cfg && !reauthProfile ? () => setScreen({ name: 'settings' }) : undefined}
           onLogin={async c => {
+            clearConditionalReads();
+            clearSwrMemoryCaches();
+            clearWarmResumeState();
             const saved = await saveConfig(reauthProfile ? { ...c, profileId: reauthProfile.profileId, displayName: reauthProfile.displayName } : c);
             clearProfileUnauthorized(sessionIdOf(saved));
             setReauthProfile(null);

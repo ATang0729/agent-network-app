@@ -758,5 +758,56 @@ await check('R5-6. TypeScript AST invariant: batch execution/merge/legacy/reconc
   }
 });
 
+await check('R5-7. Desktop cross-window session reload (reloadMainSession) and onLogin clear SWR caches & stop in-flight batch chunks', () => {
+  const appAst = parseAst(fileURLToPath(new URL('../App.tsx', import.meta.url)));
+  const hasCall = (root: ts.Node, fnName: string): boolean => {
+    let found = false;
+    const walk = (n: ts.Node) => {
+      if (found) return;
+      if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === fnName) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(root);
+    return found;
+  };
+  let reloadNode: ts.Node | null = null;
+  let onLoginNode: ts.Node | null = null;
+  const findTargets = (n: ts.Node) => {
+    if (
+      ts.isBinaryExpression(n)
+      && n.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      && ts.isPropertyAccessExpression(n.left)
+      && ts.isIdentifier(n.left.expression)
+      && n.left.expression.text === 'reloadMainSession'
+      && n.left.name.text === 'current'
+    ) {
+      reloadNode = n.right;
+    }
+    if (
+      ts.isJsxAttribute(n)
+      && ts.isIdentifier(n.name)
+      && n.name.text === 'onLogin'
+      && n.initializer
+    ) {
+      onLoginNode = n.initializer;
+    }
+    ts.forEachChild(n, findTargets);
+  };
+  findTargets(appAst);
+  assert(reloadNode, 'reloadMainSession.current assignment must exist in App.tsx');
+  assert(
+    hasCall(reloadNode, 'clearSwrMemoryCaches'),
+    'reloadMainSession.current MUST call clearSwrMemoryCaches() so desktop cross-window account switches stop in-flight batch chunks',
+  );
+  assert(onLoginNode, 'LoginScreen onLogin JSX attribute must exist in App.tsx');
+  assert(
+    hasCall(onLoginNode, 'clearSwrMemoryCaches'),
+    'onLogin MUST call clearSwrMemoryCaches() when switching/adding an account',
+  );
+});
+
 console.log(`\n${passed}/${passed + failed} Round-5 checks passed`);
 if (failed > 0) process.exit(1);

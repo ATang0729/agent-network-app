@@ -1,12 +1,14 @@
 // #5969 iOS 左边缘右滑返回的浮层阻断与二级子页接管栈。
 // - 浮层阻断（Modal / ImageViewer / ChatInfoPanel / 搜索态 / 加号面板 / 设置弹窗）：引用计数 > 0 时禁用左滑，防止穿透误退底层会话；
 // - 子页接管（SettingsScreen 手机子页、ScheduledTasksScreen 窄屏详情、NodeDetailScreen 未保存草稿守卫）：LIFO 栈，优先于 App.tsx 路由返回。
+import type { ReactNode } from 'react';
 import { useEffect, useRef } from 'react';
 
 export type EdgeSwipeOverrideEntry = {
   readonly id: number;
   readonly onBack: () => void;
   readonly animate: boolean;
+  readonly renderUnderlay?: () => ReactNode;
 };
 
 let nextToken = 1;
@@ -49,10 +51,15 @@ export function registerEdgeSwipeBlock(): () => void {
 
 export function registerEdgeSwipeOverride(
   onBack: () => void,
-  opts?: { animate?: boolean },
+  opts?: { animate?: boolean; renderUnderlay?: () => ReactNode },
 ): () => void {
   const id = nextToken++;
-  overrides.push({ id, onBack, animate: opts?.animate !== false });
+  overrides.push({
+    id,
+    onBack,
+    animate: opts?.animate !== false,
+    renderUnderlay: opts?.renderUnderlay,
+  });
   emit();
   return () => {
     const idx = overrides.findIndex(e => e.id === id);
@@ -75,15 +82,21 @@ export function useEdgeSwipeBackBlock(active: boolean): void {
 export function useEdgeSwipeBackOverride(
   active: boolean,
   onBack: () => void,
-  opts?: { animate?: boolean },
+  opts?: { animate?: boolean; renderUnderlay?: () => ReactNode },
 ): void {
   const ref = useRef(onBack);
   ref.current = onBack;
+  const underlayRef = useRef(opts?.renderUnderlay);
+  underlayRef.current = opts?.renderUnderlay;
   const animate = opts?.animate !== false;
+  const hasUnderlay = Boolean(opts?.renderUnderlay);
   useEffect(() => {
     if (!active) return;
-    return registerEdgeSwipeOverride(() => ref.current(), { animate });
-  }, [active, animate]);
+    return registerEdgeSwipeOverride(() => ref.current(), {
+      animate,
+      renderUnderlay: hasUnderlay ? () => underlayRef.current?.() ?? null : undefined,
+    });
+  }, [active, animate, hasUnderlay]);
 }
 
 /** 测试用：清空全部阻断与接管状态。 */

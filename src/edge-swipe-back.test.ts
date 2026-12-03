@@ -2,10 +2,13 @@
 import { readFileSync } from 'node:fs';
 import {
   clampSwipeTranslateX,
+  EDGE_SWIPE_COMPLETE_RATIO,
   EDGE_SWIPE_MAX_SCRIM_OPACITY,
+  EDGE_SWIPE_UNDERLAY_PARALLAX,
   EDGE_SWIPE_ZONE_PT,
   edgeSwipeCompleteDurationMs,
   edgeSwipeScrimOpacity,
+  edgeSwipeUnderlayTranslateX,
   isEdgeSwipeBackEligible,
   isInLeftEdgeZone,
   phoneEdgeSwipeBackTarget,
@@ -19,6 +22,7 @@ import {
   registerEdgeSwipeOverride,
   subscribeEdgeSwipeOverlay,
 } from './edge-swipe-back-store';
+import { clearWarmResumeState, recallAgentScroll, rememberAgentScroll } from './warm-resume-state';
 
 let p = 0, t = 0;
 const ck = (name: string, ok: boolean, extra?: unknown) => {
@@ -44,12 +48,13 @@ ck('顶层根页（canGoBack=false）或上层浮层打开（blocked=true）→ 
   !isEdgeSwipeBackEligible({ platform: 'ios', layout: 'phone', canGoBack: true, blocked: true }),
 );
 
-// ── 2. 左边缘热区（0 <= x0 <= 30pt）──
-ck('左边缘热区 0..30pt 命中，>30pt 或负值/NaN 拒绝',
+// ── 2. 左边缘热区（严格收口至 0 <= x0 <= 20pt）──
+ck('左边缘热区 0..20pt 命中，>20pt 或负值/NaN 拒绝',
+  EDGE_SWIPE_ZONE_PT === 20 &&
   isInLeftEdgeZone(0) &&
-  isInLeftEdgeZone(15) &&
-  isInLeftEdgeZone(EDGE_SWIPE_ZONE_PT) &&
-  !isInLeftEdgeZone(EDGE_SWIPE_ZONE_PT + 1) &&
+  isInLeftEdgeZone(12) &&
+  isInLeftEdgeZone(20) &&
+  !isInLeftEdgeZone(21) &&
   !isInLeftEdgeZone(120) &&
   !isInLeftEdgeZone(-1) &&
   !isInLeftEdgeZone(Number.NaN),
@@ -81,25 +86,29 @@ ck('位移钳制在 [0, viewportWidth]',
   clampSwipeTranslateX(120, 390) === 120 &&
   clampSwipeTranslateX(500, 390) === 390,
 );
-ck('位移 >= 屏宽 30%（117/390）→ 完成返回',
-  shouldCompleteEdgeSwipe({ dx: 117, vx: 0, viewportWidth: 390 }),
+ck('位移 >= 屏宽 1/3（130/390）→ 完成返回',
+  Math.abs(EDGE_SWIPE_COMPLETE_RATIO - 1 / 3) < 1e-6 &&
+  shouldCompleteEdgeSwipe({ dx: 130, vx: 0, viewportWidth: 390 }),
 );
-ck('位移不足 30% 且速度慢 → 回弹复位',
-  !shouldCompleteEdgeSwipe({ dx: 100, vx: 0.2, viewportWidth: 390 }),
+ck('位移不足 1/3（120/390）且速度慢 → 回弹复位',
+  !shouldCompleteEdgeSwipe({ dx: 120, vx: 0.2, viewportWidth: 390 }),
 );
 ck('快速向右轻甩（vx=0.6, dx=30）→ 完成返回；微小位移高速抖动（dx=10）→ 不误触',
   shouldCompleteEdgeSwipe({ dx: 30, vx: 0.6, viewportWidth: 390 }) &&
   !shouldCompleteEdgeSwipe({ dx: 10, vx: 1.2, viewportWidth: 390 }),
 );
-ck('松手前明显向左回甩（vx=-0.5，即使位移已超 30%）→ 取消返回',
+ck('松手前明显向左回甩（vx=-0.5，即使位移已超 1/3）→ 取消返回',
   !shouldCompleteEdgeSwipe({ dx: 180, vx: -0.5, viewportWidth: 390 }),
 );
-ck('压暗不透明度随滑出单调递减到 0，时长收敛在 [110, 220]ms',
+ck('压暗不透明度与底层视差随滑出线性收敛，时长收敛在 [110, 220]ms',
   Math.abs(edgeSwipeScrimOpacity(0, 390) - EDGE_SWIPE_MAX_SCRIM_OPACITY) < 1e-6 &&
   edgeSwipeScrimOpacity(195, 390) < EDGE_SWIPE_MAX_SCRIM_OPACITY &&
   edgeSwipeScrimOpacity(390, 390) === 0 &&
-  edgeSwipeCompleteDurationMs(120, 390, 0.4) >= 110 &&
-  edgeSwipeCompleteDurationMs(120, 390, 0.4) <= 220,
+  Math.abs(edgeSwipeUnderlayTranslateX(0, 390) - -390 * EDGE_SWIPE_UNDERLAY_PARALLAX) < 1e-6 &&
+  Math.abs(edgeSwipeUnderlayTranslateX(195, 390) - -195 * EDGE_SWIPE_UNDERLAY_PARALLAX) < 1e-6 &&
+  edgeSwipeUnderlayTranslateX(390, 390) === 0 &&
+  edgeSwipeCompleteDurationMs(130, 390, 0.4) >= 110 &&
+  edgeSwipeCompleteDurationMs(130, 390, 0.4) <= 220,
 );
 
 // ── 5. 手机单栏路由返回目标（与 App.tsx 返回逻辑一致）──
@@ -153,12 +162,14 @@ ck('server 返回 settings；hubTokens / wizard / scheduled 遵循 back 上一�
     changes >= 2,
   );
   const calls: string[] = [];
-  const o1 = registerEdgeSwipeOverride(() => calls.push('settings-subpage'));
+  const sentinel = 'settings-root-underlay';
+  const o1 = registerEdgeSwipeOverride(() => calls.push('settings-subpage'), { renderUnderlay: () => sentinel });
   const o2 = registerEdgeSwipeOverride(() => calls.push('node-dirty-guard'), { animate: false });
-  ck('LIFO 接管栈：顶层优先触发且保留 animate 选项，弹出后回退下一层',
+  ck('LIFO 接管栈：顶层优先触发且保留 animate / renderUnderlay，弹出后回退下一层',
     getEdgeSwipeOverlaySnapshot().override?.animate === false &&
+    getEdgeSwipeOverlaySnapshot().override?.renderUnderlay === undefined &&
     (() => { getEdgeSwipeOverlaySnapshot().override?.onBack(); return calls.join(',') === 'node-dirty-guard'; })() &&
-    (() => { o2(); return getEdgeSwipeOverlaySnapshot().override?.animate === true; })() &&
+    (() => { o2(); return getEdgeSwipeOverlaySnapshot().override?.animate === true && getEdgeSwipeOverlaySnapshot().override?.renderUnderlay?.() === sentinel; })() &&
     (() => { getEdgeSwipeOverlaySnapshot().override?.onBack(); return calls.join(',') === 'node-dirty-guard,settings-subpage'; })() &&
     (() => { o1(); return getEdgeSwipeOverlaySnapshot().override === null; })(),
   );
@@ -166,10 +177,25 @@ ck('server 返回 settings；hubTokens / wizard / scheduled 遵循 back 上一�
   __resetEdgeSwipeStoreForTest();
 }
 
+// ── 6b. 返回后会话列表滚动位置保留与跨账号隔离 ──
+{
+  clearWarmResumeState();
+  rememberAgentScroll('acct1|hubA|net1', 428.4);
+  rememberAgentScroll('acct2|hubA|net1', 910);
+  ck('会话列表滚动位置按 scope 独立记忆且清零/登出后不串号',
+    recallAgentScroll('acct1|hubA|net1') === 428 &&
+    recallAgentScroll('acct2|hubA|net1') === 910 &&
+    recallAgentScroll('acct1|hubA|net2') === 0 &&
+    (() => { rememberAgentScroll('acct1|hubA|net1', 0); return recallAgentScroll('acct1|hubA|net1') === 0; })() &&
+    (() => { clearWarmResumeState(); return recallAgentScroll('acct2|hubA|net1') === 0; })(),
+  );
+}
+
 // ── 7. 接线与零新增原生依赖守卫 ──
 const read = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8');
 const comp = read('./EdgeSwipeBack.tsx');
 const app = read('../App.tsx');
+const agents = read('./AgentsScreen.tsx');
 const chat = read('./ChatScreen.tsx');
 const dm = read('./DmChatScreen.tsx');
 const viewer = read('./ImageViewer.tsx');
@@ -178,23 +204,32 @@ const settings = read('./SettingsScreen.tsx');
 const sched = read('./ScheduledTasksScreen.tsx');
 const nodeDetail = read('./NodeDetailScreen.tsx');
 
-ck('EdgeSwipeBack 纯 RN PanResponder + Animated 实现，触发滑动时调用 Keyboard.dismiss()',
+ck('EdgeSwipeBack 纯 RN PanResponder + Animated + useNativeDriver，拖拽时露出上一页并收起键盘',
   /PanResponder\.create/.test(comp) &&
   /Animated\.View/.test(comp) &&
+  /useNativeDriver\s*=\s*Platform\.OS\s*===\s*'ios'/.test(comp) &&
+  /ios-edge-swipe-underlay/.test(comp) &&
+  /backgroundColor:\s*colors\.bg/.test(comp) &&
   /Keyboard\.dismiss\(\)/.test(comp) &&
   !/react-native-gesture-handler|react-native-reanimated/.test(comp),
 );
-ck('App.tsx 手机单栏路由包裹 EdgeSwipeBack', /<EdgeSwipeBack/.test(app) && /phoneEdgeSwipeBackTarget/.test(app));
-ck('ChatScreen / DmChatScreen / ImageViewer / ChatInfoPanel / SettingsScreen 浮层阻断已接线',
+ck('App.tsx 手机单栏路由包裹 EdgeSwipeBack 并透传上一页 underlay',
+  /<EdgeSwipeBack/.test(app) && /phoneEdgeSwipeBackTarget/.test(app) && /renderUnderlay\s*[:=]/.test(app),
+);
+ck('AgentsScreen 保存并恢复滚动位置（preview 底层预览不覆写真实滚动偏移）',
+  /rememberAgentScroll/.test(agents) && /recallAgentScroll/.test(agents) && /!preview/.test(agents),
+);
+ck('ChatScreen / DmChatScreen / ImageViewer / ChatInfoPanel / SettingsScreen / ScheduledTasksScreen 浮层阻断已接线',
   /useEdgeSwipeBackBlock/.test(chat) &&
   /useEdgeSwipeBackBlock/.test(dm) &&
   /useEdgeSwipeBackBlock/.test(viewer) &&
   /useEdgeSwipeBackBlock/.test(info) &&
-  /useEdgeSwipeBackBlock/.test(settings),
+  /useEdgeSwipeBackBlock/.test(settings) &&
+  /useEdgeSwipeBackBlock/.test(sched),
 );
-ck('SettingsScreen 子页、ScheduledTasksScreen 窄屏详情、NodeDetailScreen 草稿守卫已接入 override',
-  /useEdgeSwipeBackOverride/.test(settings) &&
-  /useEdgeSwipeBackOverride/.test(sched) &&
+ck('SettingsScreen 子页、ScheduledTasksScreen 窄屏详情（含 underlay）与 NodeDetailScreen 草稿守卫已接入 override',
+  /useEdgeSwipeBackOverride[\s\S]{0,160}renderUnderlay/.test(settings) &&
+  /useEdgeSwipeBackOverride[\s\S]{0,160}renderUnderlay/.test(sched) &&
   /useEdgeSwipeBackOverride\(rulesDirty,.*animate:\s*false/.test(nodeDetail),
 );
 

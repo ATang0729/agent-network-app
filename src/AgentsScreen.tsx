@@ -110,7 +110,7 @@ import AvatarStatusRing from './AvatarStatusRing';
 import { isAliasInViewport, sameAliasSet } from './avatar-motion';
 import { agentQueryScope } from './nav-chrome';
 import { descriptionByAlias } from './node-description';
-import { getSharedTaskTimeResolver, recallAgentQuery, recallLiveSessions, rememberAgentQuery, rememberLiveSessions, shouldApplyDiskSessionsCache } from './warm-resume-state';
+import { getSharedTaskTimeResolver, recallAgentQuery, recallAgentScroll, recallLiveSessions, rememberAgentQuery, rememberAgentScroll, rememberLiveSessions, shouldApplyDiskSessionsCache } from './warm-resume-state';
 
 // 受限成员的空态文案比「还没有 agent」长,窄屏会折行:居中并留出与列表同宽的边距。
 const restrictedEmptyCopy = () => ({ textAlign: 'center' as const, paddingHorizontal: spacing.xl });
@@ -211,7 +211,16 @@ export default function AgentsScreen({
   const [failed, setFailed] = useState(false);
   const [query, setQueryState] = useState(() => recallAgentQuery(queryScope));
   const setQuery = useCallback((q: string) => { rememberAgentQuery(queryScope, q); setQueryState(q); }, [queryScope]);
+  const listRef = useRef<any>(null);
   const lastQueryScope = useRef(queryScope);
+  useEffect(() => {
+    const savedY = recallAgentScroll(queryScope);
+    if (savedY <= 0) return;
+    const raf = requestAnimationFrame(() => {
+      listRef.current?.getScrollResponder?.()?.scrollTo?.({ y: savedY, animated: false });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [queryScope]);
   useEffect(() => {
     if (lastQueryScope.current === queryScope) return;
     lastQueryScope.current = queryScope;
@@ -1265,9 +1274,13 @@ export default function AgentsScreen({
       ) : null}
       </View>
       <SectionList
+      ref={listRef}
       sections={shownSections}
       keyExtractor={s => s.alias}
-      onScroll={markListActive}
+      onScroll={e => {
+        markListActive();
+        if (!preview) rememberAgentScroll(queryScope, e.nativeEvent?.contentOffset?.y ?? 0);
+      }}
       scrollEventThrottle={100}
       viewabilityConfig={viewabilityConfig}
       onViewableItemsChanged={onViewableItemsChanged}

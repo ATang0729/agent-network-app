@@ -1,20 +1,22 @@
 // #5969 iOS 手机端「左边缘右滑返回」手势纯判定模型。
 // 不 import react-native / expo —— 副作用与动画在 EdgeSwipeBack.tsx，状态栈在 edge-swipe-back-store.ts。
 
-/** 左边缘起滑热区宽度（pt）：28–32pt 区间取 30pt，舒适且不抢占气泡长按/横向滚动。 */
-export const EDGE_SWIPE_ZONE_PT = 30;
+/** 左边缘起滑热区宽度（pt）：严格收口到左边缘 ~20pt，避免误触气泡长按、横向滚动与输入光标拖拽。 */
+export const EDGE_SWIPE_ZONE_PT = 20;
 /** 触发捕获的最小向右水平位移（pt）。 */
 export const EDGE_SWIPE_START_DX = 12;
 /** 横向主导比：dx > |dy| * 1.5 才捕获，避免抢占聊天列表纵向滚动。 */
 export const EDGE_SWIPE_DIRECTION_RATIO = 1.5;
-/** 松手完成返回的位移阈值（占屏宽比例）。 */
-export const EDGE_SWIPE_COMPLETE_RATIO = 0.30;
+/** 松手完成返回的位移阈值（占屏宽 1/3）。 */
+export const EDGE_SWIPE_COMPLETE_RATIO = 1 / 3;
 /** 松手完成返回的向右水平速度阈值（pt/ms），需同时满足最小位移防止微小抖动误触发。 */
 export const EDGE_SWIPE_COMPLETE_VX = 0.55;
 /** 快速轻甩完成返回时的最小水平位移（pt）。 */
 export const EDGE_SWIPE_FLICK_MIN_DX = 24;
 /** 松手前明显向左甩回时取消返回的速度阈值（pt/ms）。 */
 export const EDGE_SWIPE_CANCEL_VX = -0.35;
+/** 拖拽时底层上一页的原生视差比例（-25% → 0）。 */
+export const EDGE_SWIPE_UNDERLAY_PARALLAX = 0.25;
 /** 拖拽时左侧背景压暗的最大不透明度。 */
 export const EDGE_SWIPE_MAX_SCRIM_OPACITY = 0.22;
 
@@ -36,7 +38,7 @@ export function isInLeftEdgeZone(x0: number, zoneWidth: number = EDGE_SWIPE_ZONE
  * 严格要求：
  *   1. 当前环境/页面允许返回且无上层浮层阻断；
  *   2. 单指触摸（多指缩放不抢）；
- *   3. 起滑点在屏幕左边缘热区内（0 <= x0 <= 30pt）；
+ *   3. 起滑点在屏幕左边缘热区内（0 <= x0 <= 20pt）；
  *   4. 明确向右移动（dx > 12pt）且横向主导（dx > |dy| * 1.5）。
  */
 export function shouldCaptureEdgeSwipe(input: {
@@ -64,7 +66,7 @@ export function clampSwipeTranslateX(dx: number, viewportWidth: number): number 
 /**
  * 松手时判定「完成返回」还是「回弹复位」：
  * - 向左明显回甩（vx <= -0.35）→ 取消返回，回弹；
- * - 位移 >= 屏宽 30% → 完成返回；
+ * - 位移 >= 屏宽 1/3 → 完成返回；
  * - 向右甩手速度 >= 0.55 pt/ms 且位移 >= 24pt → 完成返回；
  * - 其余 → 回弹复位。
  */
@@ -80,6 +82,14 @@ export function shouldCompleteEdgeSwipe(input: {
   if (dx >= width * EDGE_SWIPE_COMPLETE_RATIO) return true;
   if (vx >= EDGE_SWIPE_COMPLETE_VX && dx >= EDGE_SWIPE_FLICK_MIN_DX) return true;
   return false;
+}
+
+/** 拖拽过程中底层上一页的视差偏移（px）：起始 -25% 屏宽，随滑出线性回到 0。 */
+export function edgeSwipeUnderlayTranslateX(dx: number, viewportWidth: number): number {
+  const width = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 390;
+  const progress = clampSwipeTranslateX(dx, width) / width;
+  const offset = -width * EDGE_SWIPE_UNDERLAY_PARALLAX * (1 - progress);
+  return Object.is(offset, -0) ? 0 : offset;
 }
 
 /** 拖拽过程中底层过渡压暗的透明度：刚开始最明显，越接近完全滑出越透亮。 */

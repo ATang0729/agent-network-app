@@ -338,8 +338,9 @@ export default function SettingsScreen({
   // 同 ScheduledTasksScreen 的窄屏详情);网页(验收用的 web 导出)没有返回键,听 Esc。
   // 弹窗开着时让弹窗自己的 onRequestClose 处理(安卓的 Modal 会先吞掉返回键;网页的 Esc 两边都会收到)。
   const dialogOpen = !!removeTarget || localDeleteVisible || guideVisible || logoutConfirm || switcherOpen || !!sessions.confirm || !!editTarget || !!sheetTarget || !!menuFor;
+  const phoneUnderlayRef = useRef<ReactNode>(null);
   useEdgeSwipeBackBlock(dialogOpen);
-  useEdgeSwipeBackOverride(!!subPage && !dialogOpen, () => goBack());
+  useEdgeSwipeBackOverride(!!subPage && !dialogOpen, () => goBack(), { renderUnderlay: () => phoneUnderlayRef.current });
   useEffect(() => {
     if (!subPage || dialogOpen) return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => { goBack(); return true; });
@@ -638,6 +639,12 @@ export default function SettingsScreen({
   );
   const subPageCat = subPage ? SETTINGS_CATEGORIES.find(c => c.key === active) : undefined;
   const openDetailKey = subPage && settingsBackTarget(subPage, detail) === 'detail' ? detail : null;
+  phoneUnderlayRef.current = subPage && !openDetailKey ? (
+    <View style={[styles.root, styles.rootPhone]}>
+      {listHeader}
+      {phoneList}
+    </View>
+  ) : null;
   const headerAction = headerOverride?.action;
   const phoneHeader = (
     <View style={[styles.phoneHeader, mobileGlowActive() && { backgroundColor: 'transparent' }]} testID="settings-subpage-header">

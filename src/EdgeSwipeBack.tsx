@@ -15,18 +15,21 @@ import {
 import {
   clampSwipeTranslateX,
   EDGE_SWIPE_MAX_SCRIM_OPACITY,
+  EDGE_SWIPE_UNDERLAY_PARALLAX,
   edgeSwipeCompleteDurationMs,
   isEdgeSwipeBackEligible,
   shouldCaptureEdgeSwipe,
   shouldCompleteEdgeSwipe,
 } from './edge-swipe-back-model';
 import { getEdgeSwipeOverlaySnapshot, subscribeEdgeSwipeOverlay } from './edge-swipe-back-store';
+import { colors, onThemeChange } from './theme';
 
 export default function EdgeSwipeBack({
   layout,
   canGoBack,
   onBack,
   routeKey,
+  renderUnderlay,
   children,
 }: {
   layout: string;
@@ -34,6 +37,8 @@ export default function EdgeSwipeBack({
   onBack: () => void;
   /** 顶层路由变化键：切屏后立即归零 translateX，避免新页面闪烁。 */
   routeKey: string;
+  /** 拖拽过程中在底层露出的上一页视图（仅拖拽时挂载，平时零开销）。 */
+  renderUnderlay?: () => ReactNode;
   children: ReactNode;
 }) {
   const overlay = useSyncExternalStore(
@@ -172,13 +177,39 @@ export default function EdgeSwipeBack({
     [translateX, viewportWidth],
   );
 
+  const underlayTranslateX = useMemo(
+    () =>
+      translateX.interpolate({
+        inputRange: [0, viewportWidth],
+        outputRange: [-viewportWidth * EDGE_SWIPE_UNDERLAY_PARALLAX, 0],
+        extrapolate: 'clamp',
+      }),
+    [translateX, viewportWidth],
+  );
+
   // 非 iOS 或非手机单栏态：直接透传，不增加任何容器节点或手势开销。
   if (Platform.OS !== 'ios' || layout !== 'phone') {
     return <>{children}</>;
   }
 
+  const activeUnderlay = dragging
+    ? (overlay.override?.renderUnderlay ? overlay.override.renderUnderlay() : renderUnderlay?.() ?? null)
+    : null;
+
   return (
     <View style={styles.root} testID="ios-edge-swipe-container" {...panResponder.panHandlers}>
+      {dragging ? (
+        <Animated.View
+          pointerEvents="none"
+          testID="ios-edge-swipe-underlay"
+          style={[
+            styles.underlay,
+            { backgroundColor: colors.bg, transform: [{ translateX: underlayTranslateX }] },
+          ]}
+        >
+          {activeUnderlay}
+        </Animated.View>
+      ) : null}
       {dragging ? (
         <Animated.View
           pointerEvents="none"
@@ -188,6 +219,7 @@ export default function EdgeSwipeBack({
       <Animated.View
         style={[
           styles.sheet,
+          dragging && { backgroundColor: colors.bg },
           dragging && styles.sheetShadow,
           { transform: [{ translateX }] },
         ]}
@@ -198,10 +230,17 @@ export default function EdgeSwipeBack({
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = () => StyleSheet.create({
   root: {
     flex: 1,
     overflow: 'hidden',
+  },
+  underlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
   },
   scrim: {
     position: 'absolute',
@@ -221,3 +260,6 @@ const styles = StyleSheet.create({
     shadowRadius: 12,
   },
 });
+
+let styles = makeStyles();
+onThemeChange(() => { styles = makeStyles(); });

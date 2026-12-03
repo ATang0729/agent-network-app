@@ -5,7 +5,7 @@ import { useRailHidden, visibleRailTabs } from './src/rail-prefs';
 import { useTranslation } from './src/i18n-react';
 import { clearConditionalReads, trimConditionalReads } from './src/conditional-get';
 import { clearSwrMemoryCaches, stopScopeWork, trimSwrMemoryCaches } from './src/swr-cache';
-import { clearWarmResumeState, recallWarmAgentPane, recallWarmScreen, rememberWarmAgentPane, rememberWarmScreen } from './src/warm-resume-state';
+import { clearWarmResumeState, recallLiveSessions, recallWarmAgentPane, recallWarmScreen, rememberWarmAgentPane, rememberWarmScreen } from './src/warm-resume-state';
 import { installLanguageRuntime } from './src/i18n-runtime';
 import './src/i18n-accounts';
 import { ActivityIndicator, AppState, BackHandler, Image, KeyboardAvoidingView, Platform, Pressable, ScrollView, StatusBar, StyleSheet, useWindowDimensions, View } from 'react-native';
@@ -18,7 +18,7 @@ import { HARMONY_INSETS_EVENT, installHarmonyBackHandlerShim, installHarmonyClip
 if (Platform.OS === 'web') installHarmonyBackHandlerShim(BackHandler);
 import { mainWindowTopPadding, rootDirectContentInsets, rootSafeAreaEdges } from './src/modal-safe-area';
 import { purgeLegacyAttachmentCache } from './src/AuthedThumb';
-import { prefetchStatus, login, fetchHubNodes, fetchNetworkId, setNetworkIdPersister, HubConfig } from './src/api';
+import { prefetchStatus, login, fetchHubNodes, fetchNetworkId, setNetworkIdPersister, HubConfig, type Session } from './src/api';
 import { fetchAuthMe, registerHubAccount } from './src/user-admin-api';
 import { clientLabelForLogin } from './src/login-sessions';
 import { isWindowsTauriShell, popoutChatChrome, tauriShellPlatform } from './src/window-shell';
@@ -116,7 +116,7 @@ import { otherProfilePins, loadPinnedChats, requestedChatAlias, requestedChatPro
 import { SETTINGS_CATEGORY_EVENT, SETTINGS_SESSION_EVENT, closeSettingsWindow, followThemeInSettingsTitleBar, notifySessionChanged, openSettingsWindow, requestedSettingsCategory, requestedSettingsDetail, requestedSettingsWindow, settingsCategoryFromQuery } from './src/desktop-settings-window';
 import { loadChatPins, saveChatPins, togglePinned } from './src/chat-pins';
 import { ROW_MENU_EMPTY_HINT } from './src/agent-row-menu';
-import { bindUnreadProfile } from './src/unread-store';
+import { bindUnreadProfile, getUnreadSnapshot } from './src/unread-store';
 import { openRememberedChatWindow } from './src/desktop-chat-windows';
 import { NEED_COMPOSER_NOTICE } from './src/voice-shortcut-model';
 import { ShortcutToast } from './src/ShortcutToast';
@@ -932,6 +932,30 @@ function AppRoot() {
     : null;
   const edgeSwipeRouteKey = `${screen.name}:${'alias' in screen ? screen.alias : 'taskId' in screen ? screen.taskId : ''}:${settingsSubPage ? 'sub' : 'root'}`;
   const onEdgeSwipeBack = () => { if (edgeSwipeBackTarget) setScreen(edgeSwipeBackTarget); };
+  const swipeUnderlay = () => {
+    if (!cfg || edgeSwipeBackTarget?.name !== 'agents') return null;
+    const cachedSessions = recallLiveSessions<Session>(agentQueryScope(cfg)) ?? [];
+    const unreadSnap = getUnreadSnapshot();
+    return (
+      <AgentsScreen
+        cfg={cfg}
+        onOpenChat={() => {}}
+        onOpenPicker={() => {}}
+        onOpenNodeDetail={() => {}}
+        pinnedAliases={mobilePins}
+        mutedAliases={mutedAliases}
+        preview={{ sessions: cachedSessions, ledger: unreadSnap.ledger, serverBody: unreadSnap.serverBody }}
+      />
+    );
+  };
+
+  const edgeSwipeProps = {
+    layout,
+    canGoBack: edgeSwipeBackTarget !== null,
+    onBack: onEdgeSwipeBack,
+    routeKey: edgeSwipeRouteKey,
+    renderUnderlay: swipeUnderlay,
+  };
 
   // Phone bottom tab bar. The Android two-pane shows MobileNavRail instead (navChrome).
   const mobileTabBar = (activeName: string) => (
@@ -1152,7 +1176,7 @@ function AppRoot() {
               />
             ) : null}
             <View style={[styles.navContent, railShown ? { paddingRight: insets.right } : { paddingLeft: insets.left, paddingRight: insets.right }, { paddingBottom: contentBottomInset }]}>
-              <EdgeSwipeBack layout={layout} canGoBack={edgeSwipeBackTarget !== null} onBack={onEdgeSwipeBack} routeKey={edgeSwipeRouteKey}>
+              <EdgeSwipeBack {...edgeSwipeProps}>
               {/* #653 弱密码横幅:只在各 tab 的首页(会话 / 设置 / 聊天页不放:聊天的键盘避让按「聊天是内容区第一个子节点」算)。 */}
               {PHONE_BANNER_SCREENS.has(screen.name) ? (
                 <WeakPasswordBanner cfg={cfg} onOpen={() => { requestSettingsDetail('changePassword'); setScreen({ name: 'settings' }); }} />

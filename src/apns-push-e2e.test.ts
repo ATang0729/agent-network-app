@@ -127,11 +127,14 @@ ck('切账号先注销旧账号设备令牌，再向新 Hub 注册',
   H.pushRegisterCalls[4].cfg.serverUrl === 'https://hub2.example',
   { unreg: H.pushUnregisterCalls, regCount: H.pushRegisterCalls.length },
 );
-ck('老 Hub 返回 supported:false 时静默降级，不记错误',
-  diagMod.getNotifyDiagnostics().apnsPush?.hubSupported === false &&
-  diagMod.getNotifyDiagnostics().apnsPush?.lastError === null,
-  diagMod.getNotifyDiagnostics().apnsPush,
-);
+ck('老 Hub 返回 supported:false 时静默降级，不记错误且诊断行不标红并显示人话', (() => {
+  const d = diagMod.getNotifyDiagnostics();
+  const row = diagMod.diagnosticsRows(d, H.now).find(r => r.label === 'iOS 后台推送(APNs)');
+  return d.apnsPush?.hubSupported === false &&
+    d.apnsPush?.lastError === null &&
+    row?.warn === false &&
+    row?.value === '这台 Hub 还没开启后台推送，切到后台时不会提醒';
+})(), diagMod.getNotifyDiagnostics().apnsPush);
 
 // 8. 退登 → 注销当前账号设备令牌
 await runtime.setNotifierConfig(null);

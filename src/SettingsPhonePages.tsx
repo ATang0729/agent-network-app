@@ -118,6 +118,7 @@ export type PhonePagesCtx = {
   sendTest: () => void;
   onSoundChange: (value: boolean) => void;
   notifyPreview: boolean;
+  showPreviewDiagnostics?: boolean;
   quietStart: string;
   quietEnd: string;
   setQuietStart: (v: string) => void;
@@ -486,7 +487,7 @@ function NotificationsPage({ ctx }: { ctx: PhonePagesCtx }) {
       ) : null}
       {show('notifications', 'diagnostics') ? (
         <SettingsGroup title={tr('settings.copy.73')} footer={tr('settings.copy.193', { v0: ctx.nativeNotify ? tr('settings.copy.75') : tr('settings.copy.76') })}>
-          {ctx.notifyPreview ? null : <SettingsCardContent><NotifyDiagnosticsPanel /></SettingsCardContent>}
+          {ctx.notifyPreview && !ctx.showPreviewDiagnostics ? null : <SettingsCardContent><NotifyDiagnosticsPanel preview={ctx.notifyPreview} /></SettingsCardContent>}
         </SettingsGroup>
       ) : null}
     </>

@@ -734,6 +734,7 @@ export default function SettingsScreen({
     },
     onSoundChange: value => { saveNotifySettings({ ...notify, soundEnabled: value }); if (value) playChime(); },
     notifyPreview: !!notifyPreview,
+    showPreviewDiagnostics: !!notifyPreview?.showDiagnostics,
     quietStart,
     quietEnd,
     setQuietStart,
@@ -1342,7 +1343,7 @@ export default function SettingsScreen({
                   上全是「未运行 / 从未」的红字误报 ⇒ 桌面不显示;手机上默认收起成一行结论(NotifyDiagnosticsPanel)。 */}
               {show('notifications', 'diagnostics') && Platform.OS !== 'web' ? (
                 <SettingsGroup title={tr('settings.copy.73')} caption={tr('settings.copy.74')} testID="notify-diagnostics-group">
-                  {notifyPreview ? null : <SettingsCardContent><NotifyDiagnosticsPanel /></SettingsCardContent>}
+                  {notifyPreview && !notifyPreview.showDiagnostics ? null : <SettingsCardContent><NotifyDiagnosticsPanel preview={!!notifyPreview} /></SettingsCardContent>}
                 </SettingsGroup>
               ) : null}
             </View>
@@ -1597,6 +1598,7 @@ export type NotifySettingsPreview = {
   permission: { status: PermissionStatus; canAskAgain: boolean };
   keepAlive: KeepAliveSnapshot;
   guideOpen?: boolean;
+  showDiagnostics?: boolean;
 };
 let keepAliveCache: KeepAliveSnapshot = { available: false, running: false, error: null };
 /** useSyncExternalStore 要同一个对象才算「没变」。 */

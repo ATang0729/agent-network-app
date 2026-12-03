@@ -196,14 +196,19 @@ export function diagnosticsRows(d: NotifyDiagnostics, now = Date.now()): Array<{
   if (d.platform === 'android' && d.keepAliveSetting === false) add('提示', '后台保持连接关着:锁屏或切到后台后不会拉消息,也就不会提醒', true);
   if (d.platform === 'ios' && d.apnsPush) {
     const p = d.apnsPush;
-    const parts = [
-      `令牌 ${yn(p.tokenReady)}`,
-      `已注册 ${yn(p.registered)}`,
-      `Hub 推送 ${p.hubSupported === false ? '未支持' : yn(p.pushEnabled)}`,
-      p.lastSyncedAt ? `同步 ${hhmmss(p.lastSyncedAt)}` : '未同步',
-      ...(p.lastError ? [`错误:${p.lastError}`] : []),
-    ];
-    add('iOS 后台推送(APNs)', parts.join(' · '), !p.registered || p.pushEnabled === false || !!p.lastError);
+    const warn = p.hubSupported !== false && p.pushEnabled === true && (!p.registered || !!p.lastError);
+    if (p.hubSupported === false || p.pushEnabled === false) {
+      add('iOS 后台推送(APNs)', '这台 Hub 还没开启后台推送，切到后台时不会提醒', false);
+    } else {
+      const parts = [
+        `令牌 ${yn(p.tokenReady)}`,
+        `已注册 ${yn(p.registered)}`,
+        `Hub 推送 ${yn(p.pushEnabled)}`,
+        p.lastSyncedAt ? `同步 ${hhmmss(p.lastSyncedAt)}` : '未同步',
+        ...(p.lastError ? [`错误:${p.lastError}`] : []),
+      ];
+      add('iOS 后台推送(APNs)', parts.join(' · '), warn);
+    }
   }
   add('应用状态', d.appState ?? '—');
   add('最近错误', d.lastError ? `${hhmmss(d.lastError.at)} ${d.lastError.message}` : '无', !!d.lastError);

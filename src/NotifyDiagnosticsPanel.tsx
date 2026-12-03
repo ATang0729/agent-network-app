@@ -12,19 +12,20 @@ import { diagnosticsRows, formatDiagnostics, getNotifyDiagnostics, subscribeNoti
 import { recentSendTimings, subscribeSendTimings } from './send-timing';
 import { refreshNotifyDiagnostics } from './notifier-runtime';
 
-export default function NotifyDiagnosticsPanel() {
+export default function NotifyDiagnosticsPanel({ preview = false }: { preview?: boolean } = {}) {
   const d = useSyncExternalStore(subscribeNotifyDiagnostics, getNotifyDiagnostics, getNotifyDiagnostics);
   // #518: the 「最近一次发送」 row (diagnosticsRows reads it) refreshes when a send settles.
   useSyncExternalStore(subscribeSendTimings, recentSendTimings, recentSendTimings);
   const [copied, setCopied] = useState('');
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
+    if (preview) return;
     let live = true;
     const tick = () => { void refreshNotifyDiagnostics().catch(() => {}); if (live) setNow(Date.now()); };
     tick();
     const id = setInterval(tick, 5000);
     return () => { live = false; clearInterval(id); };
-  }, []);
+  }, [preview]);
   const rows = diagnosticsRows(d, now);
   // 2026-11-15 管理员「这些里面有丑的一逼吧」:默认收起,只给一行结论(正常 / 几项要注意);
   // 展开后是「标签左 · 值右」的细线分隔列表,复制按钮在最下面一整行。桌面不显示这块(SettingsScreen 判断)。

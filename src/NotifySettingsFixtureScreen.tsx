@@ -11,12 +11,13 @@ import { SafeAreaView } from 'react-native-safe-area-context'; // RN 自带的�
 import SettingsScreen from './SettingsScreen';
 import type { HubConfig } from './api';
 import { DEFAULT_NOTIFY_SETTINGS, saveNotifySettings } from './notify-settings';
+import { patchNotifyDiagnostics } from './notify-diagnostics';
 import { rememberSettingsCategory, type SettingsPlatform } from './settings-model';
 import { colors, setThemeMode, themeMode } from './theme';
 
 const FIXTURE_CFG: HubConfig = { serverUrl: 'http://127.0.0.1:9', token: 'fixture', profileId: 'fixture', username: 'demo' };
 
-export type NotifyFixture = { theme: 'dark' | 'light'; platform: SettingsPlatform; guide: boolean };
+export type NotifyFixture = { theme: 'dark' | 'light'; platform: SettingsPlatform; guide: boolean; apns: 'oldhub' | null };
 
 export function readNotifyFixture(): NotifyFixture | null {
   if (Platform.OS !== 'web') return null;
@@ -25,7 +26,8 @@ export function readNotifyFixture(): NotifyFixture | null {
     if (params.get('fixture') !== 'notify-settings') return null;
     const p = params.get('platform');
     const platform: SettingsPlatform = p === 'ios' || p === 'desktop' || p === 'web' ? p : 'android';
-    return { theme: params.get('theme') === 'light' ? 'light' : 'dark', platform, guide: params.get('guide') === '1' };
+    const apns = params.get('apns') === 'oldhub' ? 'oldhub' : null;
+    return { theme: params.get('theme') === 'light' ? 'light' : 'dark', platform, guide: params.get('guide') === '1', apns };
   } catch {
     return null;
   }
@@ -38,6 +40,29 @@ export default function NotifySettingsFixtureScreen({ fixture }: { fixture: Noti
     seeded = true;
     rememberSettingsCategory('notifications');
     saveNotifySettings({ ...DEFAULT_NOTIFY_SETTINGS, keepAlive: true, mutedByProfile: { fixture: ['构建助手', '日报机器人'] } });
+    if (fixture.apns === 'oldhub') {
+      const now = Date.now();
+      patchNotifyDiagnostics({
+        platform: 'ios',
+        runtimeRunning: true,
+        runtimeStartedAt: now - 60_000,
+        setupOk: true,
+        setupError: null,
+        baselineReady: true,
+        lastPollAt: now - 5_000,
+        lastPollResult: { user: 0, inbox: 0, tasks: 0, error: null },
+        permission: 'granted',
+        appState: 'active',
+        apnsPush: {
+          tokenReady: true,
+          registered: false,
+          pushEnabled: false,
+          hubSupported: false,
+          lastSyncedAt: now - 5_000,
+          lastError: null,
+        },
+      });
+    }
   }
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }} testID="notify-settings-fixture">
@@ -53,6 +78,7 @@ export default function NotifySettingsFixtureScreen({ fixture }: { fixture: Noti
           permission: { status: 'granted', canAskAgain: true },
           keepAlive: { available: fixture.platform === 'android', running: true, error: null },
           guideOpen: fixture.guide,
+          showDiagnostics: fixture.apns === 'oldhub',
         }}
       />
     </SafeAreaView>

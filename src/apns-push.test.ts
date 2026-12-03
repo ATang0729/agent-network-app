@@ -20,6 +20,7 @@ import {
   serializeNotifySettings,
   toggleAgentMuted,
 } from './notify-settings';
+import { diagnosticsRows, getNotifyDiagnostics } from './notify-diagnostics';
 
 let p = 0, t = 0;
 const ck = (name: string, ok: boolean, extra?: unknown) => {
@@ -146,6 +147,33 @@ ck('非法或非 v=1 payload → 返回 null',
   remotePushTargetFromNotificationData({ v: 1, kind: 'unknown', conversation_id: 'A' }, 'net_1') === null &&
   remotePushTargetFromNotificationData({ v: 1, kind: 'agent_reply', conversation_id: '  ' }, 'net_1') === null,
 );
+
+// 7. 诊断面板：老 Hub / 未开推送不标红且显示人话；仅 Hub 支持且开启但注册失败/报错时才标红
+{
+  const apnsRowOf = (apnsPush: NonNullable<ReturnType<typeof getNotifyDiagnostics>['apnsPush']>) =>
+    diagnosticsRows({ ...getNotifyDiagnostics(), platform: 'ios', apnsPush }, Date.now()).find(r => r.label === 'iOS 后台推送(APNs)');
+  const oldHub = apnsRowOf({ tokenReady: true, registered: false, pushEnabled: false, hubSupported: false, lastSyncedAt: 1000, lastError: null });
+  ck('老 Hub(hubSupported=false)：不标红且展示人话提示',
+    oldHub?.warn === false && oldHub?.value === '这台 Hub 还没开启后台推送，切到后台时不会提醒',
+    oldHub,
+  );
+  const disabledHub = apnsRowOf({ tokenReady: true, registered: true, pushEnabled: false, hubSupported: true, lastSyncedAt: 1000, lastError: null });
+  ck('新 Hub 未开推送(pushEnabled=false)：不标红且展示人话提示',
+    disabledHub?.warn === false && disabledHub?.value === '这台 Hub 还没开启后台推送，切到后台时不会提醒',
+    disabledHub,
+  );
+  const okHub = apnsRowOf({ tokenReady: true, registered: true, pushEnabled: true, hubSupported: true, lastSyncedAt: 1000, lastError: null });
+  ck('Hub 已开推送且已注册：不标红',
+    okHub?.warn === false && !!okHub?.value.includes('已注册 是'),
+    okHub,
+  );
+  const failedReg = apnsRowOf({ tokenReady: true, registered: false, pushEnabled: true, hubSupported: true, lastSyncedAt: 1000, lastError: null });
+  const erroredReg = apnsRowOf({ tokenReady: true, registered: true, pushEnabled: true, hubSupported: true, lastSyncedAt: 1000, lastError: 'HTTP 500' });
+  ck('Hub 支持且已开推送，但未注册或有错误：标红提醒',
+    failedReg?.warn === true && erroredReg?.warn === true && !!erroredReg?.value.includes('错误:HTTP 500'),
+    { failedReg, erroredReg },
+  );
+}
 
 console.log(`\n${p}/${t} passed`);
 process.exit(p === t ? 0 : 1);

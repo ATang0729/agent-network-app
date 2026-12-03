@@ -59,6 +59,7 @@ import NotifyDiagnosticsPanel from './NotifyDiagnosticsPanel';
 import { getNotifyDiagnostics, subscribeNotifyDiagnostics } from './notify-diagnostics';
 import { keepAliveAvailable, keepAliveLastError, keepAliveRunning, subscribeKeepAlive } from './keep-alive';
 import { refreshNotifyDiagnostics, sendTestNotification } from './notifier-runtime';
+import { useEdgeSwipeBackBlock, useEdgeSwipeBackOverride } from './edge-swipe-back-store';
 import XiaomiGuideModal from './XiaomiGuideModal';
 import VoiceSettingsSection from './VoiceSettingsSection';
 import { HubStorageSettingsCard } from './HubStorageSettingsCard';
@@ -337,6 +338,8 @@ export default function SettingsScreen({
   // 同 ScheduledTasksScreen 的窄屏详情);网页(验收用的 web 导出)没有返回键,听 Esc。
   // 弹窗开着时让弹窗自己的 onRequestClose 处理(安卓的 Modal 会先吞掉返回键;网页的 Esc 两边都会收到)。
   const dialogOpen = !!removeTarget || localDeleteVisible || guideVisible || logoutConfirm || switcherOpen || !!sessions.confirm || !!editTarget || !!sheetTarget || !!menuFor;
+  useEdgeSwipeBackBlock(dialogOpen);
+  useEdgeSwipeBackOverride(!!subPage && !dialogOpen, () => goBack());
   useEffect(() => {
     if (!subPage || dialogOpen) return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => { goBack(); return true; });

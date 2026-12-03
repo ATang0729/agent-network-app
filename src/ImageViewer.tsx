@@ -8,6 +8,7 @@ import { saveObjectUrlOriginal } from './AuthedWebThumb';
 import { appFetch } from './app-fetch';
 import { displayDownloadPath } from './desktop-download';
 import { harmonyDownloadFile, hasHarmonyFileBridge, isHarmonyShell, registerHarmonyBackHandler } from './harmony-bridge';
+import { useEdgeSwipeBackBlock } from './edge-swipe-back-store';
 import { downloadImageObjectUrl } from './web-image-download';
 import { radius } from './theme';
 import {
@@ -100,6 +101,7 @@ export default function ImageViewer({ state, onClose, serverUrl, token }: {
     if (!state || Platform.OS !== 'web' || !isHarmonyShell()) return;
     return registerHarmonyBackHandler(() => { live.current.onClose(); return true; });
   }, [!!state]);
+  useEdgeSwipeBackBlock(!!state);
 
   // Latest values for the (once-created) responder.
   const live = useRef({ index, count, viewport, onClose });

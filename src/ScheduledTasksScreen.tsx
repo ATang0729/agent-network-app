@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Ionicons } from './icons';
 import { ActivityIndicator, Alert, BackHandler, FlatList, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { Text, TextInput } from './ui-text';
+import { useEdgeSwipeBackOverride } from './edge-swipe-back-store';
 import {
   cancelScheduledTask,
   createExternalScheduleEdit,
@@ -331,6 +332,7 @@ export default function ScheduledTasksScreen({ cfg, onOpenChat, open }: {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => { setSelectedId(null); return true; });
     return () => sub.remove();
   }, [wide, selected]);
+  useEdgeSwipeBackOverride(!wide && !!selected, () => setSelectedId(null));
 
   const act = async (row: HubScheduledTask, action: ScheduleAction) => {
     setBusy(true); setError('');

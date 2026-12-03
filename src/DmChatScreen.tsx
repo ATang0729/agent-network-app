@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ActivityIndicator, Alert, BackHandler, FlatList, Image, Keyboard, KeyboardAvoidingView, Platform, Pressable, ScrollView, StatusBar, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { isHarmonyShell, registerHarmonyBackHandler } from './harmony-bridge';
+import { useEdgeSwipeBackBlock } from './edge-swipe-back-store';
 import { Text, TextInput } from './ui-text';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { layoutOs } from './safe-area-runtime';
@@ -400,6 +401,7 @@ export default function DmChatScreen({ cfg, networkId, peer: peerProp, group, on
 
   // ── 看图:手机 / 纯网页 = 全屏 ImageViewer;桌面 = 独立「图片预览」窗口,←/→ 走整个私信的图 ──
   const [viewer, setViewer] = useState<ViewerState | null>(null);
+  useEdgeSwipeBackBlock(plusOpen || !!viewer);
   const viewerEnv = { os: Platform.OS, tauri: isTauriDesktop() };
   const viewsOf = (m: LocalDm): DmAttachmentView[] =>
     m._files?.length && (m.pending || m.failed) ? localAttachmentViews(m._files) : dmAttachmentViews(m, cfg.serverUrl);

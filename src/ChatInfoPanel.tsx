@@ -8,6 +8,7 @@ import { AppSwitch } from './AppSwitch';
 import { useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { BackHandler, Modal, Platform, Pressable, ScrollView, StyleSheet,  View } from 'react-native';
 import { isHarmonyShell, registerHarmonyBackHandler } from './harmony-bridge';
+import { useEdgeSwipeBackBlock } from './edge-swipe-back-store';
 import { Text } from './ui-text';
 import { useTranslation } from './i18n-react';
 import './i18n-chat';
@@ -62,6 +63,7 @@ export default function ChatInfoPanel({
   onCloseRef.current = onClose;
   const drawer = presentation === 'drawer';
   const drawerRef = useRef<any>(null);
+  useEdgeSwipeBackBlock(visible);
 
   // 抽屉:Esc 关(web / 桌面),安卓双栏的系统返回也先关它。
   useEffect(() => {

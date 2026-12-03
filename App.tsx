@@ -101,6 +101,8 @@ import DesktopMessageListener from './src/DesktopMessageListener';
 import { requestOpenTask } from './src/task-open-request';
 import DesktopNotifier from './src/DesktopNotifier';
 import MobileNotifier from './src/MobileNotifier';
+import EdgeSwipeBack from './src/EdgeSwipeBack';
+import { phoneEdgeSwipeBackTarget, type EdgeSwipeScreenLike } from './src/edge-swipe-back-model';
 import { loadNotifySettings, mutedAgents, notifyProfileKey, saveNotifySettings, subscribeNotifySettings, toggleAgentMuted } from './src/notify-settings';
 import { bindDesktopTray, dismissAllForConfig } from './src/desktop-tray';
 import TrayPanel, { readTrayPanelRoute } from './src/TrayPanel';
@@ -925,6 +927,12 @@ function AppRoot() {
     return () => sub.remove();
   }, [screen, layout]);
 
+  const edgeSwipeBackTarget = layout === 'phone'
+    ? (phoneEdgeSwipeBackTarget(screen as EdgeSwipeScreenLike) as Screen | null)
+    : null;
+  const edgeSwipeRouteKey = `${screen.name}:${'alias' in screen ? screen.alias : 'taskId' in screen ? screen.taskId : ''}:${settingsSubPage ? 'sub' : 'root'}`;
+  const onEdgeSwipeBack = () => { if (edgeSwipeBackTarget) setScreen(edgeSwipeBackTarget); };
+
   // Phone bottom tab bar. The Android two-pane shows MobileNavRail instead (navChrome).
   const mobileTabBar = (activeName: string) => (
     <View style={[styles.tabBar, { paddingBottom: tabBarInset }]} testID="mobile-tab-bar">
@@ -1144,6 +1152,7 @@ function AppRoot() {
               />
             ) : null}
             <View style={[styles.navContent, railShown ? { paddingRight: insets.right } : { paddingLeft: insets.left, paddingRight: insets.right }, { paddingBottom: contentBottomInset }]}>
+              <EdgeSwipeBack layout={layout} canGoBack={edgeSwipeBackTarget !== null} onBack={onEdgeSwipeBack} routeKey={edgeSwipeRouteKey}>
               {/* #653 弱密码横幅:只在各 tab 的首页(会话 / 设置 / 聊天页不放:聊天的键盘避让按「聊天是内容区第一个子节点」算)。 */}
               {PHONE_BANNER_SCREENS.has(screen.name) ? (
                 <WeakPasswordBanner cfg={cfg} onOpen={() => { requestSettingsDetail('changePassword'); setScreen({ name: 'settings' }); }} />
@@ -1384,6 +1393,7 @@ function AppRoot() {
                   )}
                 </View>
               )}
+              </EdgeSwipeBack>
               {/* 连接状态(App战线①):手机上是内容区右上角一个小圆点(绝对定位,不推内容),点按看全文;
                   有左栏时它在左栏版本号旁边(MobileNavRail)。见 src/ConnectivityIndicator.tsx。 */}
               {railShown ? null : <ConnectivityIndicator placement="corner" />}

@@ -196,7 +196,7 @@ export default function NodeGrantsCard({ cfg, nodeId, depts, nodes, compact, lif
                 <Pressable accessibilityRole="button" testID="node-grants-delete-confirm-ok" disabled={busy || !draftComplete(draft) || grants === null}
                   onPress={async () => { if (grants && await save(addGrant(grants, draft))) { setConfirmDeleteSave(false); setAdding(false); } }}
                   style={{ minHeight: 32, paddingHorizontal: spacing.md, borderRadius: radius.control, backgroundColor: colors.failed, justifyContent: 'center', opacity: busy || !draftComplete(draft) ? 0.4 : 1 }}>
-                  <Text style={{ color: colors.onAccent, fontSize: typeScale.small, fontWeight: weight.strong }}>{t('nodeGrants.deleteConfirmOk')}</Text>
+                  <Text style={{ color: '#ffffff', fontSize: typeScale.small, fontWeight: weight.strong }}>{t('nodeGrants.deleteConfirmOk')}</Text>
                 </Pressable>
               </View>
             </View>

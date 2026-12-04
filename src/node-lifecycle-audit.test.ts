@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { networkLifecycleAuditPath, NODE_LIFECYCLE_GRANTS_CAPABILITY, nodeLifecycleAuditPath, type LifecycleAuditRecord } from './api';
 import { setLanguagePreference } from './i18n';
+import { nodeGrantsTranslations } from './i18n-node-grants';
 import { nodeInfoFacts } from './node-info';
 import { lifecycleAuditRowView, lifecycleOperationLabel, lifecycleOutcomeView, lifecycleReasonLabel } from './node-lifecycle-audit-model';
 import { creatorBadgeByAlias, nodeCreatorBadge, nodeLineageDetail } from './node-lineage';
@@ -82,9 +83,9 @@ const recCreate: LifecycleAuditRecord = {
   outcome: 'dispatched',
 };
 const rowCreate = lifecycleAuditRowView(recCreate, depts, nodes);
-ck('create 审计行包含操作、已派发、发起→目标、授权人、范围与时间',
+ck('create 审计行包含操作、已执行、发起→目标、授权人、范围与时间',
   rowCreate.operationLabel === '创建节点'
-  && rowCreate.outcomeLabel === '已派发'
+  && rowCreate.outcomeLabel === '已执行'
   && rowCreate.outcomeTone === 'running'
   && rowCreate.actorTargetLine === '部门主管节点 → 子节点A'
   && rowCreate.granterLine === '授权人：admin'
@@ -114,7 +115,7 @@ ck('denied 审计行展示已拒绝、红色 tone 与人类可读原因',
   rowDenied.operationLabel === '删除节点'
   && rowDenied.outcomeLabel === '已拒绝'
   && rowDenied.outcomeTone === 'failed'
-  && rowDenied.reasonLine === '原因：禁止删除守护节点（host_supervisor）');
+  && rowDenied.reasonLine === '原因：宿主机守护节点受保护，不能被删除');
 
 const recOrphan: LifecycleAuditRecord = {
   id: 'aud_3',
@@ -127,28 +128,44 @@ const recOrphan: LifecycleAuditRecord = {
   granted_by_username: 'admin',
 };
 const rowOrphan = lifecycleAuditRowView(recOrphan, depts, nodes);
-ck('孤儿过继审计行在 actor 为 null 时给出自然文案与接管人（不拼 — → target）',
-  rowOrphan.operationLabel === '孤儿节点过继'
-  && rowOrphan.outcomeLabel === '已过继'
+ck('自动移交记录有真实接管人时直接展示接管人（不拼 — → target，不露内部词）',
+  rowOrphan.operationLabel === '自动移交接管'
+  && rowOrphan.outcomeLabel === '已移交'
   && rowOrphan.outcomeTone === 'blocked'
-  && rowOrphan.actorTargetLine === '原创建节点 n_deleted_parent 已删，子代理已过继'
-  && rowOrphan.granterLine === '接管人：admin');
+  && rowOrphan.actorTargetLine === '原创建节点 n_deleted_parent 已删，下属节点已移交给 admin'
+  && rowOrphan.granterLine === null);
+const rowOrphanFallback = lifecycleAuditRowView({ ...recOrphan, granted_by_user_id: null, granted_by_username: null }, depts, nodes);
+ck('自动移交记录缺接管人时说明与 Hub 一致的负责人顺序（网络所有者 → 管理员 → 原授权人）',
+  rowOrphanFallback.actorTargetLine.includes('网络所有者 → 管理员 → 原授权人'));
 
 ck('其余操作标签全覆盖（clone/start/stop/restart）',
   lifecycleOperationLabel({ action: 'node_delegated_clone_node', operation: 'clone' }) === '克隆节点'
   && lifecycleOperationLabel({ action: 'node_delegated_start_node', operation: 'start' }) === '启动节点'
   && lifecycleOperationLabel({ action: 'node_delegated_stop_node', operation: 'stop' }) === '停止节点'
   && lifecycleOperationLabel({ action: 'node_delegated_restart_node', operation: 'restart' }) === '重启节点');
-ck('Hub PR 1 实际拒绝原因码全部映射为可读中文',
-  lifecycleReasonLabel('cannot_delete_self') === '禁止删除自身节点'
-  && lifecycleReasonLabel('cannot_delete_daemon_via_delete_node') === '禁止删除守护节点（host_supervisor）'
-  && lifecycleReasonLabel('cannot_delete_human_or_admin_node') === '禁止删除人类或管理员节点'
-  && lifecycleReasonLabel('cannot_delete_superior_node') === '禁止删除上级或祖先节点'
-  && lifecycleReasonLabel('node_create_rate_limited') === '触发每小时创建上限，已限流'
-  && lifecycleReasonLabel('node_privilege_escalation_denied') === '触发防提权红线，已拒绝'
-  && lifecycleReasonLabel('env_refs_forbidden_for_node') === '节点代理创建禁止携带 env_refs 密钥引用'
-  && lifecycleReasonLabel('copy_secrets_forbidden_for_node') === '节点代理克隆禁止复制密钥（copy_secrets）'
-  && lifecycleReasonLabel('host_supervisor_forbidden_for_node') === '禁止代理创建 host_supervisor 守护节点');
+ck('Hub PR 1 12 项真实拒绝原因码全部映射为可读中文人话（不含内部词）',
+  lifecycleReasonLabel('cannot_delete_self') === '节点不能删除自己'
+  && lifecycleReasonLabel('cannot_stop_self') === '节点不能停止自己'
+  && lifecycleReasonLabel('cannot_delete_daemon_via_delete_node') === '宿主机守护节点受保护，不能被删除'
+  && lifecycleReasonLabel('cannot_delete_human_or_admin_node') === '人类或管理员节点受保护，不能被删除'
+  && lifecycleReasonLabel('cannot_delete_superior_node') === '上级节点或创建者受保护，不能被删除'
+  && lifecycleReasonLabel('node_create_rate_limited') === '1 小时内创建节点次数已达上限，请稍后再试'
+  && lifecycleReasonLabel('node_privilege_escalation_denied') === '操作超出了节点允许的安全范围，已被拦截'
+  && lifecycleReasonLabel('env_refs_forbidden_for_node') === '由节点新建的节点不能直接引用密钥'
+  && lifecycleReasonLabel('copy_secrets_forbidden_for_node') === '由节点克隆时不能复制原节点的密钥'
+  && lifecycleReasonLabel('host_supervisor_forbidden_for_node') === '不能由节点创建宿主机守护节点');
+ck('文案去内部词护栏：#5975 全部用户可见中英文文案不含内部词', (() => {
+  const forbidden = /(node_lifecycle|node_delete|host_supervisor|env_refs|copy_secrets|托管子代理|受管子代理|受管子节点|子代理|孤儿|过继|生命周期)/;
+  const bad: string[] = [];
+  for (const [k, pair] of Object.entries(nodeGrantsTranslations)) {
+    if (!k.startsWith('nodeLifecycleAudit.') && !k.startsWith('nodeLineage.') && !k.includes('lifecycle') && !k.includes('delete')) continue;
+    for (const text of pair) {
+      if (forbidden.test(text)) bad.push(`${k}: ${text}`);
+    }
+  }
+  if (bad.length) console.error('JARGON FOUND:', bad);
+  return bad.length === 0;
+})());
 ck('未知原因码原样透出、空白返回 null',
   lifecycleReasonLabel('custom_hub_reason') === 'custom_hub_reason'
   && lifecycleReasonLabel('   ') === null
@@ -184,8 +201,11 @@ ck('NodeGrantsCard 使用 visibleGrantCapabilities + grantLevelsForCapability + 
   && grantsCard.includes('testID="node-grants-delete-confirm"')
   && grantsCard.includes('testID="node-grants-node-scope-hint"')
   && grantsCard.includes('isHighRiskCapability(g.capability)'));
-ck('NodeLifecycleAuditCard 在旧 Hub 404 时静默隐藏，不报错',
-  auditCard.includes('if (errorStatus === 404) return null;'));
+ck('NodeLifecycleAuditCard 默认收起、展开默认只看最近 3 条、旧 Hub 404 时静默隐藏',
+  auditCard.includes("const [open, setOpen] = useState(mode === 'network');")
+  && auditCard.includes('const NODE_AUDIT_PREVIEW_LIMIT = 3;')
+  && auditCard.includes('testID="lifecycle-audit-show-all"')
+  && auditCard.includes('if (errorStatus === 404) return null;'));
 ck('NodePermissionSection 通过 /health NODE_LIFECYCLE_GRANTS_CAPABILITY 门控两个开关卡与紧随其后的审计卡',
   permSection.includes('setLifecycleGrantsSupported(caps.includes(NODE_LIFECYCLE_GRANTS_CAPABILITY))')
   && permSection.includes('<NodeLifecycleGrantsCard')

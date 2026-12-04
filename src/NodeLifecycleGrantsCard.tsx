@@ -261,6 +261,8 @@ export default function NodeLifecycleGrantsCard({
               disabled={busy || (!createEnabled && !scopeComplete)}
               onValueChange={onCreateToggle}
               trackColor={{ false: colors.border, true: colors.accent }}
+              thumbColor="#ffffff"
+              {...({ activeThumbColor: '#ffffff' } as any)}
             />
           </View>
 
@@ -300,6 +302,8 @@ export default function NodeLifecycleGrantsCard({
               disabled={busy || (!deleteEnabled && !scopeComplete)}
               onValueChange={onDeleteToggle}
               trackColor={{ false: colors.border, true: colors.failed }}
+              thumbColor="#ffffff"
+              {...({ activeThumbColor: '#ffffff' } as any)}
             />
           </View>
 
@@ -342,7 +346,7 @@ export default function NodeLifecycleGrantsCard({
                   onPress={() => void confirmEnableDelete()}
                   style={{ minHeight: 36, paddingHorizontal: spacing.md, borderRadius: radius.control, backgroundColor: colors.failed, justifyContent: 'center', opacity: busy || !scopeComplete ? 0.45 : 1 }}
                 >
-                  <Text style={{ color: colors.onAccent, fontSize: typeScale.small, fontWeight: weight.strong }}>
+                  <Text style={{ color: '#ffffff', fontSize: typeScale.small, fontWeight: weight.strong }}>
                     {t('nodeGrants.deleteConfirmOk')}
                   </Text>
                 </Pressable>

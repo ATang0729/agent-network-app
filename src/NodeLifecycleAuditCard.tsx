@@ -60,6 +60,8 @@ function AuditRow({ row }: { row: LifecycleAuditRowView }) {
   );
 }
 
+const NODE_AUDIT_PREVIEW_LIMIT = 3;
+
 export default function NodeLifecycleAuditCard({
   cfg,
   mode,
@@ -78,7 +80,9 @@ export default function NodeLifecycleAuditCard({
   limit?: number;
 }) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(true);
+  // 节点详情页默认收起，避免撑长首屏；事件流页作为独立标签默认展开。
+  const [open, setOpen] = useState(mode === 'network');
+  const [showAll, setShowAll] = useState(false);
   const [loading, setLoading] = useState(false);
   const [audits, setAudits] = useState<LifecycleAuditRecord[] | null>(null);
   const [errorStatus, setErrorStatus] = useState<number | null>(null);
@@ -115,6 +119,7 @@ export default function NodeLifecycleAuditCard({
   if (errorStatus === 404) return null;
 
   const rows = (audits ?? []).map(rec => lifecycleAuditRowView(rec, depts, nodes));
+  const nodeRows = showAll ? rows : rows.slice(0, NODE_AUDIT_PREVIEW_LIMIT);
 
   if (mode === 'network') {
     return (
@@ -206,7 +211,19 @@ export default function NodeLifecycleAuditCard({
             </Text>
           ) : (
             <View style={{ gap: spacing.xs }} testID="lifecycle-audit-list">
-              {rows.map(row => <AuditRow key={row.key} row={row} />)}
+              {nodeRows.map(row => <AuditRow key={row.key} row={row} />)}
+              {rows.length > NODE_AUDIT_PREVIEW_LIMIT ? (
+                <Pressable
+                  accessibilityRole="button"
+                  testID="lifecycle-audit-show-all"
+                  onPress={() => setShowAll(v => !v)}
+                  style={{ alignSelf: 'flex-start', paddingVertical: 4 }}
+                >
+                  <Text style={{ color: colors.accent, fontSize: typeScale.small, fontWeight: weight.strong }}>
+                    {showAll ? t('nodeLifecycleAudit.showLess') : t('nodeLifecycleAudit.showAll', { count: rows.length })}
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
           )}
         </View>

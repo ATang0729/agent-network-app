@@ -24,7 +24,10 @@ import { FlatList, Pressable, View, ActivityIndicator } from 'react-native';
 import { Text } from './ui-text';
 import { Ionicons } from './icons';
 import AliasAvatar from './AliasAvatar';
-import { fetchTasks, type HubConfig } from './api';
+import NodeLifecycleAuditCard from './NodeLifecycleAuditCard';
+import { fetchHubHealthCapabilities, fetchTasks, NODE_LIFECYCLE_GRANTS_CAPABILITY, type HubConfig } from './api';
+import { t } from './i18n';
+import './i18n-node-grants';
 import { LOGS_MAX, type ConnState } from './logs-buffer';
 import { openNetworkEventStream } from './logs-sse';
 import {
@@ -79,9 +82,23 @@ export default function LogsScreen({
   const [conn, setConn] = useState<ConnState>('connecting');
   const [connErr, setConnErr] = useState<string | undefined>();
   const [now, setNow] = useState(() => Date.now());
+  /** #5975: Hub /health 声明 node_lifecycle_grants 时开放「节点代理审计」标签；旧 Hub 隐藏。 */
+  const [lifecycleAuditSupported, setLifecycleAuditSupported] = useState(false);
+  const [activeTab, setActiveTab] = useState<'feed' | 'audit'>('feed');
   const seqRef = useRef(0);
 
   const netId = cfg.networkId;
+
+  useEffect(() => {
+    let alive = true;
+    void fetchHubHealthCapabilities(cfg).then(caps => {
+      if (!alive) return;
+      const supported = caps.includes(NODE_LIFECYCLE_GRANTS_CAPABILITY);
+      setLifecycleAuditSupported(supported);
+      if (!supported) setActiveTab('feed');
+    });
+    return () => { alive = false; };
+  }, [cfg]);
 
   // Recent history: the same network-scoped /api/tasks read the 任务 page makes.
   useEffect(() => {
@@ -194,6 +211,40 @@ export default function LogsScreen({
         </View>
       </View>
 
+      {/* #5975: 新 Hub 支持 node_lifecycle_grants 时，提供「任务事件流 / 节点代理审计」切换；旧 Hub 保持单视图。 */}
+      {lifecycleAuditSupported ? (
+        <View testID="logs-mode-tabs" style={{ flexDirection: 'row', gap: spacing.xs, paddingHorizontal: spacing.lg, paddingTop: spacing.sm }}>
+          {(['feed', 'audit'] as const).map(tab => {
+            const on = activeTab === tab;
+            return (
+              <Pressable
+                key={tab}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: on }}
+                testID={tab === 'feed' ? 'logs-tab-feed' : 'logs-tab-lifecycle-audit'}
+                onPress={() => setActiveTab(tab)}
+                style={{
+                  paddingHorizontal: spacing.md,
+                  paddingVertical: 5,
+                  borderRadius: radius.pill,
+                  borderWidth: 1,
+                  borderColor: on ? colors.accent : colors.border,
+                  backgroundColor: on ? colors.tonalBg : 'transparent',
+                }}
+              >
+                <Text style={{ color: on ? colors.accent : colors.textSecondary, fontSize: 12, fontWeight: on ? '600' : '400' }}>
+                  {t(tab === 'feed' ? 'nodeLifecycleAudit.tab.feed' : 'nodeLifecycleAudit.tab.audit')}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
+
+      {lifecycleAuditSupported && activeTab === 'audit' ? (
+        <NodeLifecycleAuditCard cfg={cfg} mode="network" />
+      ) : (
+        <>
       {/* Subtitle — the "UI truth" line — and the stream's own status (was a `connected` row). */}
       <View testID="logs-intro" style={{ paddingHorizontal: spacing.lg, paddingTop: spacing.md, paddingBottom: spacing.sm, gap: 4 }}>
         <Text style={{ color: colors.textMuted, fontSize: 12, lineHeight: 17 }}>
@@ -236,6 +287,8 @@ export default function LogsScreen({
             )}
           />
         </View>
+      )}
+        </>
       )}
     </View>
   );

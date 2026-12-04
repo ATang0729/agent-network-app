@@ -63,6 +63,7 @@ import AgentUnreadBadge from './AgentUnreadBadge';
 import { hasAgentDetailLine } from './agent-row-lines';
 import DegradedBadge from './DegradedBadge';
 import { nodeDegraded } from './node-degraded';
+import { creatorBadgeByAlias } from './node-lineage';
 import { formatUnreadBadge, type UnreadState } from './unread-ledger';
 import { unreadCountForAgentRow } from './unread-badge';
 import {
@@ -296,6 +297,7 @@ export default function AgentsScreen({
   const [deptByAlias, setDeptByAlias] = useState<Map<string, string>>(new Map());
   /** alias → 节点职责/签名单行摘要（Hub nodes.description，#5501）。无摘要时不占位。 */
   const [descByAlias, setDescByAlias] = useState<Map<string, string>>(new Map());
+  const [creatorByAlias, setCreatorByAlias] = useState<Map<string, string>>(new Map());
   /** 刚被「不显示该对话」的那条 + 撤销条(误点一次就消失,用户会以为丢了)。 */
   const [lastHidden, setLastHidden] = useState<{ alias: string; at: number } | null>(null);
   // 群会话(RFC-042):和私信同一次 /api/dm/threads 拿到。null = 这个 Hub 没有群(没有 group_threads 字段)→ 区块不画。
@@ -684,12 +686,17 @@ export default function AgentsScreen({
   const groupsShown = groupsCollapsed ? [] : groupsMatched;
   const groupsHeaderHRef = useRef<number | null>(null);
   const groupsSectionHRef = useRef<number | null>(null);
-  // 节点职责/签名摘要（#5501）：复用 /api/nodes，不依赖是否配置了组织部门。
+  // 节点职责/签名摘要（#5501）与创建谱系（#5975）：复用 /api/nodes，不依赖是否配置了组织部门。
   const hasSessions = sessions.length > 0;
   useEffect(() => {
     let alive = true;
     void fetchHubNodes(cfg)
-      .then(hub => { if (alive) setDescByAlias(descriptionByAlias(hub.nodes ?? [])); })
+      .then(hub => {
+        if (!alive) return;
+        const list = hub.nodes ?? [];
+        setDescByAlias(descriptionByAlias(list));
+        setCreatorByAlias(creatorBadgeByAlias(list));
+      })
       .catch(() => { /* keep previous map */ });
     return () => { alive = false; };
   }, [cfg, hasSessions]);
@@ -860,6 +867,7 @@ export default function AgentsScreen({
   const renderCompactRow = (item: Session) => {
     const rowDraft = draftFor({ kind: 'node', alias: item.alias }, selectedAlias === item.alias);
     const rowDesc = descByAlias.get(item.alias) ?? '';
+    const rowCreator = creatorByAlias.get(item.alias) ?? '';
     return (
     <Pressable
       testID={`agent-row-${item.alias}`}
@@ -913,6 +921,11 @@ export default function AgentsScreen({
           {machineLineFor(item) ? (
             <Text dense selectable={false} numberOfLines={1} style={[styles.machineChip, compact && { fontSize: 10 }]} testID={`agent-machine-${item.alias}`}>
               {machineLineFor(item)}
+            </Text>
+          ) : null}
+          {rowCreator ? (
+            <Text dense selectable={false} numberOfLines={1} style={[styles.machineChip, compact && { fontSize: 10 }]} testID={`agent-creator-${item.alias}`}>
+              {rowCreator}
             </Text>
           ) : null}
           {rowDesc ? (
@@ -1091,6 +1104,7 @@ export default function AgentsScreen({
     const selected = selectedAlias === item.alias;
     const rowDraft = draftFor({ kind: 'node', alias: item.alias }, selected);
     const rowDesc = descByAlias.get(item.alias) ?? '';
+    const rowCreator = creatorByAlias.get(item.alias) ?? '';
     // 手机上整窗渐变时行底色让出来（选中/按下仍给一档，否则光被一行行盖掉）。
     const rowBg = selected ? colors.rowActive : mobileGlowActive() ? 'transparent' : colors.bg;
     const badge = rowBadge(item.alias);
@@ -1137,6 +1151,11 @@ export default function AgentsScreen({
             {!isNarrow && machineLineFor(item) ? (
               <Text dense selectable={false} numberOfLines={1} style={[rowStyles.machine, { color: colors.textMuted }]} testID={`agent-machine-${item.alias}`}>
                 {machineLineFor(item)}
+              </Text>
+            ) : null}
+            {!isNarrow && rowCreator ? (
+              <Text dense selectable={false} numberOfLines={1} style={[rowStyles.machine, { color: colors.textMuted }]} testID={`agent-creator-${item.alias}`}>
+                {rowCreator}
               </Text>
             ) : null}
             {!isNarrow && rowDesc ? (

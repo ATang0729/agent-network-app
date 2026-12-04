@@ -1,4 +1,4 @@
-import { deriveReach, deriveRole, reachInbox, reachNarrows, roleSettings } from './node-permission-preset';
+import { deriveReach, deriveRole, MANAGE_CAPABILITIES, reachInbox, reachNarrows, roleSettings } from './node-permission-preset';
 
 let p = 0, t = 0;
 const ck = (name: string, ok: boolean) => { t++; if (ok) p++; console.log(`${ok ? '✓' : '✗'} ${name}`); };
@@ -24,6 +24,23 @@ ck('写:全网管理', same(roleSettings('network', undefined).grants, netGrants
 ck('写:成员 / 只读清空授权', same(roleSettings('member', undefined), { mode: 'normal', grants: [] }) && same(roleSettings('readonly', undefined), { mode: 'readonly', grants: [] }));
 ck('写:老 Hub 只授它支持的', roleSettings('network', undefined, ['schedules', 'board']).grants.length === 2);
 ck('往返:写出去再读回是同一档', deriveRole('normal', roleSettings('dept', 'd9').grants).role === 'dept');
+
+// #5975 硬约束：node_lifecycle 与 node_delete 绝不能被「部门管理 / 全网管理」快捷档位自动勾选！
+const allCaps = ['schedules', 'board', 'rules', 'permissions', 'node_lifecycle', 'node_delete'];
+ck('MANAGE_CAPABILITIES 不包含 node_lifecycle / node_delete',
+  !(MANAGE_CAPABILITIES as readonly string[]).includes('node_lifecycle')
+  && !(MANAGE_CAPABILITIES as readonly string[]).includes('node_delete'));
+ck('部门管理 / 全网管理快捷档位绝不自动授予 node_lifecycle 或 node_delete', (() => {
+  const deptOut = roleSettings('dept', 'd1', allCaps).grants.map(g => g.capability);
+  const netOut = roleSettings('network', undefined, allCaps).grants.map(g => g.capability);
+  return !deptOut.includes('node_lifecycle') && !deptOut.includes('node_delete')
+    && !netOut.includes('node_lifecycle') && !netOut.includes('node_delete')
+    && deptOut.length === 3 && netOut.length === 3;
+})());
+ck('含 node_lifecycle 或 node_delete 授权时，deriveRole 必须落到 custom（避免被预设静默覆盖）',
+  deriveRole('normal', [...deptGrants, edit('node_lifecycle', 'department', 'd1')], allCaps).role === 'custom'
+  && deriveRole('normal', [...netGrants, edit('node_delete', 'network')], allCaps).role === 'custom'
+  && deriveRole('normal', [edit('node_lifecycle', 'department', 'd1')], allCaps).role === 'custom');
 
 const owner = { username: 'admin', user_id: 'u_1' };
 ck('所有人 = 不限', deriveReach(null, 'd1', owner) === 'all' && reachInbox('all', 'd1', owner) === null);

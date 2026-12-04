@@ -1,0 +1,181 @@
+// #5975 PR 2: 节点代理生命周期授权 UI、谱系展示与审计日志单测 + 静态接线护栏。
+import { readFileSync } from 'node:fs';
+import { networkLifecycleAuditPath, NODE_LIFECYCLE_GRANTS_CAPABILITY, nodeLifecycleAuditPath, type LifecycleAuditRecord } from './api';
+import { setLanguagePreference } from './i18n';
+import { nodeInfoFacts } from './node-info';
+import { lifecycleAuditRowView, lifecycleOperationLabel, lifecycleOutcomeView, lifecycleReasonLabel } from './node-lifecycle-audit-model';
+import { creatorBadgeByAlias, nodeCreatorBadge, nodeLineageDetail } from './node-lineage';
+import { PRIMARY_FACT_LABELS, splitOverviewFacts } from './node-page-model';
+
+setLanguagePreference('zh');
+let p = 0, t = 0;
+const ck = (name: string, ok: boolean) => { t++; if (ok) { p++; console.log(`PASS: ${name}`); } else { console.log(`FAIL: ${name}`); } };
+const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+
+// ── 1. API 路径与能力位契约 ──
+ck('能力位名与 Hub PR 1 对齐', NODE_LIFECYCLE_GRANTS_CAPABILITY === 'node_lifecycle_grants');
+ck('单节点审计路径正确编码且限制 limit',
+  nodeLifecycleAuditPath('n_a/b', 50) === '/api/nodes/n_a%2Fb/lifecycle-audit?limit=50'
+  && nodeLifecycleAuditPath('n_1', 999) === '/api/nodes/n_1/lifecycle-audit?limit=200'
+  && nodeLifecycleAuditPath('n_1', 0) === '/api/nodes/n_1/lifecycle-audit?limit=1');
+ck('全网审计路径带 network_id 及可选 node_id',
+  networkLifecycleAuditPath('net_1') === '/api/node-lifecycle-audit?network_id=net_1&limit=50'
+  && networkLifecycleAuditPath('net_1', { nodeId: 'n_2', limit: 25 }) === '/api/node-lifecycle-audit?network_id=net_1&node_id=n_2&limit=25');
+
+// ── 2. 创建谱系（created_by_node_*）与防孤儿过继展示 ──
+ck('有 created_by_node_id + alias 时显示「由 <alias> 创建」',
+  nodeCreatorBadge({ created_by_node_id: 'n_parent', created_by_node_alias: '主管节点' }) === '由 主管节点 创建');
+ck('缺 alias 时回退到 created_by_node_id',
+  nodeCreatorBadge({ created_by_node_id: 'n_parent', created_by_node_alias: null }) === '由 n_parent 创建');
+ck('无 created_by_node_id（旧 Hub 或人类自建）返回 null',
+  nodeCreatorBadge({}) === null && nodeCreatorBadge({ created_by_node_id: '  ' }) === null && nodeCreatorBadge(null) === null);
+ck('详情谱系文案带原授权人（防父节点删除后失联）',
+  nodeLineageDetail({
+    created_by_node_id: 'n_parent',
+    created_by_node_alias: '主管节点',
+    created_by_grant_by: 'u_admin',
+    created_by_grant_by_username: 'alice',
+  }) === '由 主管节点 创建（授权人：alice）');
+ck('creatorBadgeByAlias 同别名取最新行且忽略无谱系节点', (() => {
+  const m = creatorBadgeByAlias([
+    { alias: 'child-1', updated_at: '2026-12-01 00:00:00', created_by_node_id: 'n_old', created_by_node_alias: '旧父' },
+    { alias: 'child-1', updated_at: '2026-12-04 00:00:00', created_by_node_id: 'n_new', created_by_node_alias: '新父' },
+    { alias: 'human-node', updated_at: '2026-12-04 00:00:00', created_by_node_id: null },
+  ]);
+  return m.get('child-1') === '由 新父 创建' && !m.has('human-node');
+})());
+ck('nodeInfoFacts: 有谱系时在概览主区显示「创建来源」，无谱系时不加行', (() => {
+  const withLineage = nodeInfoFacts(
+    { alias: 'w1', status: 'idle' },
+    {
+      node_id: 'n_w1', alias: 'w1',
+      created_by_node_id: 'n_boss', created_by_node_alias: '总管',
+      created_by_grant_by: 'u_1', created_by_grant_by_username: 'admin',
+    },
+    'https://hub.example',
+  );
+  const withoutLineage = nodeInfoFacts({ alias: 'w2', status: 'idle' }, { node_id: 'n_w2', alias: 'w2' }, 'https://hub.example');
+  const primary = splitOverviewFacts(withLineage).primary;
+  return PRIMARY_FACT_LABELS.includes('创建来源')
+    && primary.some(f => f.label === '创建来源' && f.value === '由 总管 创建（授权人：admin）' && f.testID === 'node-lineage-fact')
+    && !withoutLineage.some(f => f.label === '创建来源');
+})());
+
+// ── 3. 生命周期审计格式化 ──
+const depts = [{ id: 'd_eng', path: 'ANet / 客户端' }];
+const nodes = [{ key: 'n_t', node_id: 'n_t', alias: '子节点A' } as any];
+
+const recCreate: LifecycleAuditRecord = {
+  id: 'aud_1',
+  action: 'node_delegated_create_node',
+  created_at: '2026-12-04T02:30:00Z',
+  actor_node_id: 'n_mgr',
+  actor_alias: '部门主管节点',
+  granted_by_user_id: 'u_1',
+  granted_by_username: 'admin',
+  grant_capability: 'node_lifecycle',
+  grant_scope_kind: 'department',
+  grant_scope_id: 'd_eng',
+  operation: 'create',
+  target_node_id: 'n_t',
+  target_alias: '子节点A',
+  outcome: 'dispatched',
+};
+const rowCreate = lifecycleAuditRowView(recCreate, depts, nodes);
+ck('create 审计行包含操作、已派发、发起→目标、授权人、范围与时间',
+  rowCreate.operationLabel === '创建节点'
+  && rowCreate.outcomeLabel === '已派发'
+  && rowCreate.outcomeTone === 'running'
+  && rowCreate.actorTargetLine === '部门主管节点 → 子节点A'
+  && rowCreate.granterLine === '授权人：admin'
+  && rowCreate.grantSummary === '允许创建与启停节点 · 部门 ANet / 客户端'
+  && rowCreate.reasonLine === null
+  && rowCreate.timeText === '12-04 02:30:00');
+
+const recDenied: LifecycleAuditRecord = {
+  id: 'aud_2',
+  action: 'node_delegated_lifecycle_denied',
+  created_at: '2026-12-04 02:35:10',
+  actor_node_id: 'n_mgr',
+  actor_alias: '部门主管节点',
+  granted_by_user_id: 'u_1',
+  granted_by_username: 'admin',
+  grant_capability: 'node_delete',
+  grant_scope_kind: 'network',
+  grant_scope_id: '',
+  operation: 'delete',
+  target_node_id: 'n_daemon',
+  target_alias: 'host-daemon',
+  outcome: 'denied',
+  reason: 'daemon_delete_forbidden',
+};
+const rowDenied = lifecycleAuditRowView(recDenied, depts, nodes);
+ck('denied 审计行展示已拒绝、红色 tone 与人类可读原因',
+  rowDenied.operationLabel === '删除节点'
+  && rowDenied.outcomeLabel === '已拒绝'
+  && rowDenied.outcomeTone === 'failed'
+  && rowDenied.reasonLine === '原因：禁止删除守护节点（host_supervisor）');
+
+const recOrphan: LifecycleAuditRecord = {
+  id: 'aud_3',
+  action: 'node_orphan_children_adopted',
+  created_at: '2026-12-04T02:40:00Z',
+  actor_node_id: 'n_mgr',
+  actor_alias: '被删父节点',
+  granted_by_user_id: 'u_1',
+  granted_by_username: 'admin',
+  target_node_id: 'n_child',
+  target_alias: '子节点A',
+};
+const rowOrphan = lifecycleAuditRowView(recOrphan, depts, nodes);
+ck('孤儿过继审计行正确标记操作与已过继 tone',
+  rowOrphan.operationLabel === '孤儿节点过继'
+  && rowOrphan.outcomeLabel === '已过继'
+  && rowOrphan.outcomeTone === 'blocked');
+
+ck('其余操作标签全覆盖（clone/start/stop/restart）',
+  lifecycleOperationLabel({ action: 'node_delegated_clone_node', operation: 'clone' }) === '克隆节点'
+  && lifecycleOperationLabel({ action: 'node_delegated_start_node', operation: 'start' }) === '启动节点'
+  && lifecycleOperationLabel({ action: 'node_delegated_stop_node', operation: 'stop' }) === '停止节点'
+  && lifecycleOperationLabel({ action: 'node_delegated_restart_node', operation: 'restart' }) === '重启节点');
+ck('未知原因码原样透出、空白返回 null',
+  lifecycleReasonLabel('custom_hub_reason') === 'custom_hub_reason'
+  && lifecycleReasonLabel('   ') === null
+  && lifecycleOutcomeView({ action: 'node_delegated_lifecycle_denied', outcome: null }).tone === 'failed');
+
+setLanguagePreference('en');
+ck('en: lineage & audit labels translate cleanly',
+  nodeCreatorBadge({ created_by_node_id: 'n_1', created_by_node_alias: 'Lead' }) === 'Created by Lead'
+  && lifecycleAuditRowView(recCreate, depts, nodes).operationLabel === 'Create node'
+  && lifecycleAuditRowView(recDenied, depts, nodes).outcomeLabel === 'Denied');
+setLanguagePreference('zh');
+
+// ── 4. 组件接线与旧 Hub 降级护栏 ──
+const grantsCard = read('./NodeGrantsCard.tsx');
+const permSection = read('./NodePermissionSection.tsx');
+const detailScreen = read('./NodeDetailScreen.tsx');
+const agentsScreen = read('./AgentsScreen.tsx');
+const logsScreen = read('./LogsScreen.tsx');
+
+ck('NodeGrantsCard 使用 visibleGrantCapabilities + grantLevelsForCapability + 高风险删除提醒 + node 范围提示',
+  grantsCard.includes('visibleGrantCapabilities({ lifecycleGrantsSupported, existingGrants: grants })')
+  && grantsCard.includes('grantLevelsForCapability(draft.capability)')
+  && grantsCard.includes('testID="node-grants-delete-warning"')
+  && grantsCard.includes('testID="node-grants-node-scope-hint"')
+  && grantsCard.includes('isHighRiskCapability(g.capability)'));
+ck('NodePermissionSection 通过 /health NODE_LIFECYCLE_GRANTS_CAPABILITY 门控新授权能力与单节点审计卡',
+  permSection.includes('setLifecycleGrantsSupported(caps.includes(NODE_LIFECYCLE_GRANTS_CAPABILITY))')
+  && permSection.includes('lifecycleGrantsSupported={lifecycleGrantsSupported}')
+  && permSection.includes('{lifecycleGrantsSupported ? (\n        <NodeLifecycleAuditCard'));
+ck('NodeDetailScreen 头部挂载创建谱系徽标',
+  detailScreen.includes('nodeCreatorBadge(node)') && detailScreen.includes('testID="node-detail-creator-badge"'));
+ck('AgentsScreen 复用 fetchHubNodes 挂载创建谱系徽标（桌面与手机双行）',
+  agentsScreen.includes('setCreatorByAlias(creatorBadgeByAlias(list))')
+  && (agentsScreen.match(/testID=\{`agent-creator-\$\{item\.alias\}`\}/g) ?? []).length === 2);
+ck('LogsScreen 仅在 /health 报 NODE_LIFECYCLE_GRANTS_CAPABILITY 时显示全网代理审计标签',
+  logsScreen.includes('caps.includes(NODE_LIFECYCLE_GRANTS_CAPABILITY)')
+  && logsScreen.includes('testID="logs-mode-tabs"')
+  && logsScreen.includes('<NodeLifecycleAuditCard cfg={cfg} mode="network" />'));
+
+console.log(`node lifecycle audit: ${p}/${t} passed`);
+process.exit(p === t ? 0 : 1);

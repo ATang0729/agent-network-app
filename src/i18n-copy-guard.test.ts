@@ -71,6 +71,7 @@ migrated.push('src/HubScopeFixtureScreen.tsx');
 migrated.push('src/AgentOrgScreen.tsx');
 migrated.push('src/NodePermissionSection.tsx');
 migrated.push('src/NodeGrantsCard.tsx');
+migrated.push('src/NodeLifecycleAuditCard.tsx');
 migrated.push('src/HubVoiceSettingsCard.tsx');
 migrated.push('src/HubStorageSettingsCard.tsx');
 migrated.push('src/PromptPendingCard.tsx');

@@ -55,6 +55,7 @@ import NodeControlCard from './NodeControlCard';
 import NodeSessionControl from './NodeSessionControl';
 import { sessionControlTarget } from './node-session-control';
 import { nodeControlView } from './node-control-access';
+import { nodeCreatorBadge } from './node-lineage';
 import { APP_VERSION } from './version';
 import { t } from './i18n';
 import { useTranslation } from './i18n-react';
@@ -718,6 +719,17 @@ export default function NodeDetailScreen({
           {deptNote ? (
             <Text testID="node-department-note" style={{ color: colors.textMuted, fontSize: typeScale.small }}>{deptNote}</Text>
           ) : null}
+          {/* #5975 代理创建谱系：由哪个被授权节点创建（仅 created_by_node_id 非空时出现）。 */}
+          {(() => {
+            const creatorBadge = nodeCreatorBadge(node);
+            if (!creatorBadge) return null;
+            return (
+              <View testID="node-detail-creator-badge" style={[localStyles.chip, { backgroundColor: colors.subtleFill, flexDirection: 'row', alignItems: 'center', gap: 4 }]}>
+                <Ionicons name="git-branch-outline" size={12} color={colors.textMuted} />
+                <Text style={{ color: colors.textSecondary, fontSize: typeScale.small }} numberOfLines={1}>{creatorBadge}</Text>
+              </View>
+            );
+          })()}
           {/* #460 降级:原因 + 修法在提示条里(悬停 / 点按)。 */}
           <DegradedBadge info={nodeDegraded(s)} testID="node-degraded" size="header" />
         </View>

@@ -1,6 +1,9 @@
 import { setLanguagePreference } from './i18n';
 // 节点管理授权模型:显示文案、增删(同能力同范围替换级别)、草稿完整性、错误人话。
-import { addGrant, capabilityOffered, draftComplete, GRANT_CAPABILITIES, grantErrorText, grantLine, removeGrant, type GrantDraft } from './node-grants-model';
+import {
+  addGrant, capabilityOffered, draftComplete, GRANT_CAPABILITIES, grantErrorText, grantLevelsForCapability,
+  grantLine, isEditOnlyCapability, isHighRiskCapability, removeGrant, visibleGrantCapabilities, type GrantDraft,
+} from './node-grants-model';
 
 setLanguagePreference('zh');
 let n = 0;
@@ -35,4 +38,48 @@ ck('rules 可选,标签是规则文件', GRANT_CAPABILITIES.find(c => c.key === 
 ck('Hub 清单没有 rules(.284 及以前) ⇒ 不可选', capabilityOffered(['schedules', 'board'], 'rules') === false && capabilityOffered(['schedules', 'board', 'rules'], 'rules'));
 ck('permissions 标签是「权限（只能收紧）」;老 Hub 清单里没有就不可选', grantLine({ ...net, capability: 'permissions' } as any, depts, nodes).startsWith('权限（只能收紧） · ') && capabilityOffered(['schedules', 'board', 'rules'], 'permissions') === false);
 ck('新 Hub 报两个 ⇒ 都可选', capabilityOffered(['schedules', 'board'], 'board') && capabilityOffered(['schedules', 'board'], 'schedules'));
+
+// ── #5975: 节点代理生命周期授权（node_lifecycle / node_delete） ──
+ck('node_lifecycle 与 node_delete 已注册且文案符合契约',
+  GRANT_CAPABILITIES.some(c => c.key === 'node_lifecycle' && c.available)
+  && GRANT_CAPABILITIES.some(c => c.key === 'node_delete' && c.available)
+  && grantLine({ ...net, capability: 'node_lifecycle' }, depts, nodes) === '允许创建与启停节点 · 整个网络 · 可编辑'
+  && grantLine({ ...dep, capability: 'node_delete', level: 'edit' }, depts, nodes) === '允许删除节点 · 部门 TMAI / TMWork · 可编辑');
+ck('node_lifecycle / node_delete / permissions 均为 edit-only，不提供 read 级别',
+  isEditOnlyCapability('node_lifecycle')
+  && isEditOnlyCapability('node_delete')
+  && isEditOnlyCapability('permissions')
+  && !isEditOnlyCapability('schedules')
+  && !isEditOnlyCapability('board')
+  && !isEditOnlyCapability('rules')
+  && JSON.stringify(grantLevelsForCapability('node_lifecycle')) === JSON.stringify(['edit'])
+  && JSON.stringify(grantLevelsForCapability('node_delete')) === JSON.stringify(['edit'])
+  && JSON.stringify(grantLevelsForCapability('schedules')) === JSON.stringify(['read', 'edit']));
+ck('仅 node_delete 标记为高风险',
+  isHighRiskCapability('node_delete')
+  && !isHighRiskCapability('node_lifecycle')
+  && !isHighRiskCapability('permissions'));
+ck('旧 Hub（无 node_lifecycle_grants）隐藏两项生命周期能力，不影响既有能力', (() => {
+  const keys = visibleGrantCapabilities({ lifecycleGrantsSupported: false, existingGrants: [] }).map(c => c.key);
+  return keys.includes('schedules') && keys.includes('board') && keys.includes('rules') && keys.includes('permissions')
+    && !keys.includes('node_lifecycle') && !keys.includes('node_delete');
+})());
+ck('旧 Hub 下若已有历史 node_delete 授权，保留该项以便查看/撤销，仍隐藏未授的 node_lifecycle', (() => {
+  const keys = visibleGrantCapabilities({
+    lifecycleGrantsSupported: false,
+    existingGrants: [{ capability: 'node_delete', scope_kind: 'department', scope_id: 'd_tm', level: 'edit' }],
+  }).map(c => c.key);
+  return keys.includes('node_delete') && !keys.includes('node_lifecycle');
+})());
+ck('新 Hub（有 node_lifecycle_grants）完整展示两项生命周期能力', (() => {
+  const keys = visibleGrantCapabilities({ lifecycleGrantsSupported: true, existingGrants: [] }).map(c => c.key);
+  return keys.includes('node_lifecycle') && keys.includes('node_delete');
+})());
+ck('400 invalid_level 给出可编辑专用提示', grantErrorText({ status: 400, error: 'invalid_level' }).includes('可编辑'));
+
+setLanguagePreference('en');
+ck('en: node_lifecycle & node_delete labels',
+  grantLine({ ...net, capability: 'node_lifecycle' }, depts, nodes).startsWith('Create & start/stop nodes · ')
+  && grantLine({ ...net, capability: 'node_delete' }, depts, nodes).startsWith('Delete nodes · '));
+setLanguagePreference('zh');
 console.log(`node grants model: ${n}/${n}`);

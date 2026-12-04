@@ -18,7 +18,7 @@ import { colors, radius, spacing, type as typeScale, weight } from './theme';
 
 type Pending = { kind: 'role'; role: Exclude<NodeRole, 'custom'>; deptId?: string; message: string } | { kind: 'reach'; reach: Exclude<NodeReach, 'custom'>; message: string };
 
-export default function NodePermissionSimple({ cfg, node, mode, inbox, humans, depts, grantsSupported, onModeSaved, onInboxSaved, onGrantsSaved }: {
+export default function NodePermissionSimple({ cfg, node, mode, inbox, humans, depts, grantsSupported, grantsRefreshKey = 0, onModeSaved, onInboxSaved, onGrantsSaved }: {
   cfg: HubConfig;
   node: HubNode;
   mode: NodePermissionMode;
@@ -26,6 +26,7 @@ export default function NodePermissionSimple({ cfg, node, mode, inbox, humans, d
   humans: readonly Human[];
   depts: readonly DeptChoice[];
   grantsSupported: boolean;
+  grantsRefreshKey?: number;
   onModeSaved: (mode: NodePermissionMode) => void;
   onInboxSaved: (list: string[] | null) => void;
   onGrantsSaved: () => void;
@@ -47,7 +48,7 @@ export default function NodePermissionSimple({ cfg, node, mode, inbox, humans, d
       if (r.ok) { setGrants(r.grants); setOffered(r.capabilities); } else setGrants([]);
     });
     return () => { alive = false; };
-  }, [cfg, node.node_id, grantsSupported]);
+  }, [cfg, node.node_id, grantsSupported, grantsRefreshKey]);
   useEffect(() => {
     if (!saved) return;
     const id = setTimeout(() => setSaved(null), 2200);

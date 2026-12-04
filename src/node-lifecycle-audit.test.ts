@@ -138,6 +138,16 @@ ck('其余操作标签全覆盖（clone/start/stop/restart）',
   && lifecycleOperationLabel({ action: 'node_delegated_start_node', operation: 'start' }) === '启动节点'
   && lifecycleOperationLabel({ action: 'node_delegated_stop_node', operation: 'stop' }) === '停止节点'
   && lifecycleOperationLabel({ action: 'node_delegated_restart_node', operation: 'restart' }) === '重启节点');
+ck('Hub PR 1 实际拒绝原因码全部映射为可读中文',
+  lifecycleReasonLabel('cannot_delete_self') === '禁止删除自身节点'
+  && lifecycleReasonLabel('cannot_delete_daemon_via_delete_node') === '禁止删除守护节点（host_supervisor）'
+  && lifecycleReasonLabel('cannot_delete_human_or_admin_node') === '禁止删除人类或管理员节点'
+  && lifecycleReasonLabel('cannot_delete_superior_node') === '禁止删除上级或祖先节点'
+  && lifecycleReasonLabel('node_create_rate_limited') === '触发每小时创建上限，已限流'
+  && lifecycleReasonLabel('node_privilege_escalation_denied') === '触发防提权红线，已拒绝'
+  && lifecycleReasonLabel('env_refs_forbidden_for_node') === '节点代理创建禁止携带 env_refs 密钥引用'
+  && lifecycleReasonLabel('copy_secrets_forbidden_for_node') === '节点代理克隆禁止复制密钥（copy_secrets）'
+  && lifecycleReasonLabel('host_supervisor_forbidden_for_node') === '禁止代理创建 host_supervisor 守护节点');
 ck('未知原因码原样透出、空白返回 null',
   lifecycleReasonLabel('custom_hub_reason') === 'custom_hub_reason'
   && lifecycleReasonLabel('   ') === null
@@ -150,23 +160,37 @@ ck('en: lineage & audit labels translate cleanly',
   && lifecycleAuditRowView(recDenied, depts, nodes).outcomeLabel === 'Denied');
 setLanguagePreference('zh');
 
-// ── 4. 组件接线与旧 Hub 降级护栏 ──
+// ── 4. 组件接线与旧 Hub 降级护栏（覆盖 ANet负责人 4 项重点审验） ──
 const grantsCard = read('./NodeGrantsCard.tsx');
+const lifecycleCard = read('./NodeLifecycleGrantsCard.tsx');
+const auditCard = read('./NodeLifecycleAuditCard.tsx');
 const permSection = read('./NodePermissionSection.tsx');
 const detailScreen = read('./NodeDetailScreen.tsx');
 const agentsScreen = read('./AgentsScreen.tsx');
 const logsScreen = read('./LogsScreen.tsx');
 
-ck('NodeGrantsCard 使用 visibleGrantCapabilities + grantLevelsForCapability + 高风险删除提醒 + node 范围提示',
+ck('NodeLifecycleGrantsCard 提供两个独立开关 + 删除前显式风险确认弹窗 + 旧 Hub 自动隐藏',
+  lifecycleCard.includes('testID="node-lifecycle-create-switch"')
+  && lifecycleCard.includes('testID="node-lifecycle-delete-switch"')
+  && lifecycleCard.includes('testID="node-delete-confirm-dialog"')
+  && lifecycleCard.includes('testID="node-delete-confirm-ok"')
+  && lifecycleCard.includes('lifecycleGrantsSupportedByServer({ healthSupported, grantsStatus: loadStatus, serverCaps })')
+  && lifecycleCard.includes('if (!visible) return null;'));
+ck('NodeGrantsCard 使用 visibleGrantCapabilities + grantLevelsForCapability + 删除高风险确认 + node 范围提示',
   grantsCard.includes('visibleGrantCapabilities({ lifecycleGrantsSupported, existingGrants: grants })')
   && grantsCard.includes('grantLevelsForCapability(draft.capability)')
   && grantsCard.includes('testID="node-grants-delete-warning"')
+  && grantsCard.includes('testID="node-grants-delete-confirm"')
   && grantsCard.includes('testID="node-grants-node-scope-hint"')
   && grantsCard.includes('isHighRiskCapability(g.capability)'));
-ck('NodePermissionSection 通过 /health NODE_LIFECYCLE_GRANTS_CAPABILITY 门控新授权能力与单节点审计卡',
+ck('NodeLifecycleAuditCard 在旧 Hub 404 时静默隐藏，不报错',
+  auditCard.includes('if (errorStatus === 404) return null;'));
+ck('NodePermissionSection 通过 /health NODE_LIFECYCLE_GRANTS_CAPABILITY 门控两个开关卡与紧随其后的审计卡',
   permSection.includes('setLifecycleGrantsSupported(caps.includes(NODE_LIFECYCLE_GRANTS_CAPABILITY))')
+  && permSection.includes('<NodeLifecycleGrantsCard')
   && permSection.includes('lifecycleGrantsSupported={lifecycleGrantsSupported}')
-  && permSection.includes('{lifecycleGrantsSupported ? (\n        <NodeLifecycleAuditCard'));
+  && permSection.includes('{lifecycleGrantsSupported ? (\n        <NodeLifecycleAuditCard')
+  && permSection.indexOf('<NodeLifecycleGrantsCard') < permSection.indexOf('<NodeLifecycleAuditCard'));
 ck('NodeDetailScreen 头部挂载创建谱系徽标',
   detailScreen.includes('nodeCreatorBadge(node)') && detailScreen.includes('testID="node-detail-creator-badge"'));
 ck('AgentsScreen 复用 fetchHubNodes 挂载创建谱系徽标（桌面与手机双行）',

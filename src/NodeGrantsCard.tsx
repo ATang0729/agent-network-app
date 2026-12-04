@@ -50,6 +50,7 @@ export default function NodeGrantsCard({ cfg, nodeId, depts, nodes, compact, lif
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
   const [adding, setAdding] = useState(false);
+  const [confirmDeleteSave, setConfirmDeleteSave] = useState(false);
   // 服务器声明的能力（GET /grants 的 capabilities）。undefined = 老 Hub 没这个字段 ⇒ 未知 ⇒ 放行（全仓口径）。
   const [serverCaps, setServerCaps] = useState<readonly string[] | undefined>(undefined);
   const [draft, setDraft] = useState<GrantDraft>({ capability: 'schedules', scope_kind: 'network', scope_id: '', level: 'edit' });
@@ -134,7 +135,7 @@ export default function NodeGrantsCard({ cfg, nodeId, depts, nodes, compact, lif
               danger={isHighRiskCapability(c.key)}
               disabled={!c.available || !capAvailable(c.key) || busy}
               note={c.available && capAvailable(c.key) ? undefined : t('nodeGrants.comingSoon')}
-              onPress={() => setDraft(d => ({ ...d, capability: c.key, level: isEditOnlyCapability(c.key) ? 'edit' : d.level }))} />
+              onPress={() => { setConfirmDeleteSave(false); setDraft(d => ({ ...d, capability: c.key, level: isEditOnlyCapability(c.key) ? 'edit' : d.level })); }} />
           )), 'node-grants-caps')}
 
           {isHighRiskCapability(draft.capability) ? (
@@ -169,17 +170,53 @@ export default function NodeGrantsCard({ cfg, nodeId, depts, nodes, compact, lif
           {row(draftLevels.map(l => (
             <Chip key={l} testID={`node-grants-level-${l}`} text={t(l === 'read' ? 'nodeGrants.level.read' : 'nodeGrants.level.edit')} on={draft.level === l} disabled={busy} onPress={() => setDraft(d => ({ ...d, level: l }))} />
           )), 'node-grants-levels')}
-          <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm }}>
-            <Pressable accessibilityRole="button" testID="node-grants-cancel" onPress={() => setAdding(false)} disabled={busy}
-              style={{ minHeight: 36, paddingHorizontal: spacing.lg, borderRadius: radius.control, borderWidth: 1, borderColor: colors.border, justifyContent: 'center' }}>
-              <Text style={{ color: colors.textSecondary, fontSize: typeScale.small }}>{t('nodeGrants.cancel')}</Text>
-            </Pressable>
-            <Pressable accessibilityRole="button" testID="node-grants-save" disabled={busy || !draftComplete(draft) || grants === null}
-              onPress={async () => { if (grants && await save(addGrant(grants, draft))) setAdding(false); }}
-              style={{ minHeight: 36, paddingHorizontal: spacing.lg, borderRadius: radius.control, backgroundColor: isHighRiskCapability(draft.capability) ? colors.failed : colors.accent, justifyContent: 'center', opacity: busy || !draftComplete(draft) ? 0.4 : 1 }}>
-              <Text style={{ color: colors.onAccent, fontSize: typeScale.small, fontWeight: weight.strong }}>{t('nodeGrants.save')}</Text>
-            </Pressable>
-          </View>
+          {confirmDeleteSave && isHighRiskCapability(draft.capability) ? (
+            <View
+              testID="node-grants-delete-confirm"
+              style={{
+                padding: spacing.sm,
+                borderRadius: radius.control,
+                borderWidth: 1,
+                borderColor: colors.failed + '66',
+                backgroundColor: colors.failed + '14',
+                gap: spacing.xs,
+              }}
+            >
+              <Text style={{ color: colors.failed, fontSize: typeScale.small, fontWeight: weight.strong }}>
+                {t('nodeGrants.deleteConfirmTitle')}
+              </Text>
+              <Text style={{ color: colors.text, fontSize: typeScale.caption, lineHeight: 17 }}>
+                {t('nodeGrants.deleteConfirmBody')}
+              </Text>
+              <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm, marginTop: 4 }}>
+                <Pressable accessibilityRole="button" testID="node-grants-delete-confirm-cancel" onPress={() => setConfirmDeleteSave(false)} disabled={busy}
+                  style={{ minHeight: 32, paddingHorizontal: spacing.md, borderRadius: radius.control, borderWidth: 1, borderColor: colors.border, justifyContent: 'center' }}>
+                  <Text style={{ color: colors.textSecondary, fontSize: typeScale.small }}>{t('nodeGrants.cancel')}</Text>
+                </Pressable>
+                <Pressable accessibilityRole="button" testID="node-grants-delete-confirm-ok" disabled={busy || !draftComplete(draft) || grants === null}
+                  onPress={async () => { if (grants && await save(addGrant(grants, draft))) { setConfirmDeleteSave(false); setAdding(false); } }}
+                  style={{ minHeight: 32, paddingHorizontal: spacing.md, borderRadius: radius.control, backgroundColor: colors.failed, justifyContent: 'center', opacity: busy || !draftComplete(draft) ? 0.4 : 1 }}>
+                  <Text style={{ color: colors.onAccent, fontSize: typeScale.small, fontWeight: weight.strong }}>{t('nodeGrants.deleteConfirmOk')}</Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : (
+            <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm }}>
+              <Pressable accessibilityRole="button" testID="node-grants-cancel" onPress={() => { setConfirmDeleteSave(false); setAdding(false); }} disabled={busy}
+                style={{ minHeight: 36, paddingHorizontal: spacing.lg, borderRadius: radius.control, borderWidth: 1, borderColor: colors.border, justifyContent: 'center' }}>
+                <Text style={{ color: colors.textSecondary, fontSize: typeScale.small }}>{t('nodeGrants.cancel')}</Text>
+              </Pressable>
+              <Pressable accessibilityRole="button" testID="node-grants-save" disabled={busy || !draftComplete(draft) || grants === null}
+                onPress={async () => {
+                  if (!grants) return;
+                  if (isHighRiskCapability(draft.capability)) { setConfirmDeleteSave(true); return; }
+                  if (await save(addGrant(grants, draft))) setAdding(false);
+                }}
+                style={{ minHeight: 36, paddingHorizontal: spacing.lg, borderRadius: radius.control, backgroundColor: isHighRiskCapability(draft.capability) ? colors.failed : colors.accent, justifyContent: 'center', opacity: busy || !draftComplete(draft) ? 0.4 : 1 }}>
+                <Text style={{ color: colors.onAccent, fontSize: typeScale.small, fontWeight: weight.strong }}>{t('nodeGrants.save')}</Text>
+              </Pressable>
+            </View>
+          )}
         </View>
       ) : (
         <Pressable accessibilityRole="button" testID="node-grants-add" disabled={busy || grants === null} onPress={() => { setAdding(true); setNote(''); setError(''); }}

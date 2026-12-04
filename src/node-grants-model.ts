@@ -89,3 +89,76 @@ export function grantErrorText(r: { status: number; error: string; message?: str
   if (r.error === 'department_not_found' || r.error === 'node_not_found') return t('nodeGrants.err.scopeGone');
   return t('nodeGrants.err.generic', { error: r.message || r.error });
 }
+
+// ── #5975 独立生命周期开关纯模型（供 NodeLifecycleGrantsCard 复用） ──
+export type LifecycleCapability = 'node_lifecycle' | 'node_delete';
+export type GrantScopeTarget = Pick<GrantDraft, 'scope_kind' | 'scope_id'>;
+
+/** 节点当前是否已授予指定能力（任一范围）。 */
+export const hasGrantCapability = (grants: readonly GrantDraft[] | null | undefined, capability: string): boolean =>
+  !!grants?.some(g => g.capability === capability);
+
+/** 选择默认授权范围：若节点有归属部门且在部门清单内，优先默认到该部门（避免部门负责人误触全网 403）；否则默认整个网络。 */
+export function defaultLifecycleScope(
+  nodeDeptId: string | null | undefined,
+  depts: readonly DeptChoice[],
+  existing?: readonly GrantDraft[] | null,
+): GrantScopeTarget {
+  const existingGrant = existing?.find(g => g.capability === 'node_lifecycle' || g.capability === 'node_delete');
+  if (existingGrant) {
+    return { scope_kind: existingGrant.scope_kind, scope_id: existingGrant.scope_kind === 'network' ? '' : existingGrant.scope_id };
+  }
+  if (nodeDeptId && depts.some(d => d.id === nodeDeptId)) {
+    return { scope_kind: 'department', scope_id: nodeDeptId };
+  }
+  return { scope_kind: 'network', scope_id: '' };
+}
+
+/** 开关某项生命周期能力（始终保留其他所有授权不变；开启时固定 level='edit'）。 */
+export function toggleLifecycleCapability(
+  grants: readonly GrantDraft[],
+  capability: LifecycleCapability,
+  enabled: boolean,
+  scope: GrantScopeTarget,
+): GrantDraft[] {
+  const withoutCap = grants.filter(g => g.capability !== capability);
+  if (!enabled) return withoutCap;
+  return [
+    ...withoutCap,
+    {
+      capability,
+      scope_kind: scope.scope_kind,
+      scope_id: scope.scope_kind === 'network' ? '' : scope.scope_id,
+      level: 'edit',
+    },
+  ];
+}
+
+/** 同步更新所有已开启的生命周期授权范围（不改动未开启项及其他管理授权）。 */
+export function updateActiveLifecycleScope(
+  grants: readonly GrantDraft[],
+  scope: GrantScopeTarget,
+): GrantDraft[] {
+  let next = [...grants];
+  if (hasGrantCapability(next, 'node_lifecycle')) {
+    next = toggleLifecycleCapability(next, 'node_lifecycle', true, scope);
+  }
+  if (hasGrantCapability(next, 'node_delete')) {
+    next = toggleLifecycleCapability(next, 'node_delete', true, scope);
+  }
+  return next;
+}
+
+/** 服务端返回的 grants/capabilities 是否真正支持代理生命周期授权（旧 Hub 返回 404 或清单不含两项时返回 false，界面静默隐藏）。 */
+export function lifecycleGrantsSupportedByServer(opts: {
+  healthSupported: boolean;
+  grantsStatus?: number | null;
+  serverCaps?: readonly string[] | undefined;
+}): boolean {
+  if (!opts.healthSupported) return false;
+  if (opts.grantsStatus === 404) return false;
+  if (Array.isArray(opts.serverCaps) && !opts.serverCaps.includes('node_lifecycle') && !opts.serverCaps.includes('node_delete')) {
+    return false;
+  }
+  return true;
+}

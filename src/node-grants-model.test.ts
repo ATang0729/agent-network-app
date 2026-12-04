@@ -1,8 +1,9 @@
 import { setLanguagePreference } from './i18n';
 // 节点管理授权模型:显示文案、增删(同能力同范围替换级别)、草稿完整性、错误人话。
 import {
-  addGrant, capabilityOffered, draftComplete, GRANT_CAPABILITIES, grantErrorText, grantLevelsForCapability,
-  grantLine, isEditOnlyCapability, isHighRiskCapability, removeGrant, visibleGrantCapabilities, type GrantDraft,
+  addGrant, capabilityOffered, defaultLifecycleScope, draftComplete, GRANT_CAPABILITIES, grantErrorText, grantLevelsForCapability,
+  grantLine, hasGrantCapability, isEditOnlyCapability, isHighRiskCapability, lifecycleGrantsSupportedByServer, removeGrant,
+  toggleLifecycleCapability, updateActiveLifecycleScope, visibleGrantCapabilities, type GrantDraft,
 } from './node-grants-model';
 
 setLanguagePreference('zh');
@@ -76,6 +77,40 @@ ck('新 Hub（有 node_lifecycle_grants）完整展示两项生命周期能力',
   return keys.includes('node_lifecycle') && keys.includes('node_delete');
 })());
 ck('400 invalid_level 给出可编辑专用提示', grantErrorText({ status: 400, error: 'invalid_level' }).includes('可编辑'));
+
+// ── #5975 两个独立开关与旧 Hub 静默隐藏模型 ──
+ck('defaultLifecycleScope: 节点有归属部门时优先默认到本部门，否则默认全网',
+  JSON.stringify(defaultLifecycleScope('d_tm', depts)) === JSON.stringify({ scope_kind: 'department', scope_id: 'd_tm' })
+  && JSON.stringify(defaultLifecycleScope(null, depts)) === JSON.stringify({ scope_kind: 'network', scope_id: '' })
+  && JSON.stringify(defaultLifecycleScope('d_missing', depts)) === JSON.stringify({ scope_kind: 'network', scope_id: '' }));
+ck('toggleLifecycleCapability: 开关 node_lifecycle / node_delete 不丢既有 schedules/board 授权，且恒写 edit', (() => {
+  const base: GrantDraft[] = [net, dep];
+  const withCreate = toggleLifecycleCapability(base, 'node_lifecycle', true, { scope_kind: 'department', scope_id: 'd_tm' });
+  const withBoth = toggleLifecycleCapability(withCreate, 'node_delete', true, { scope_kind: 'department', scope_id: 'd_tm' });
+  const offDelete = toggleLifecycleCapability(withBoth, 'node_delete', false, { scope_kind: 'department', scope_id: 'd_tm' });
+  return hasGrantCapability(withCreate, 'node_lifecycle')
+    && !hasGrantCapability(withCreate, 'node_delete')
+    && withCreate.length === 3
+    && withBoth.length === 4
+    && withBoth.filter(g => g.capability === 'node_delete').every(g => g.level === 'edit')
+    && offDelete.length === 3
+    && hasGrantCapability(offDelete, 'node_lifecycle')
+    && !hasGrantCapability(offDelete, 'node_delete')
+    && offDelete.some(g => g.capability === 'schedules' && g.scope_kind === 'network');
+})());
+ck('updateActiveLifecycleScope: 只更新已开启的生命周期范围，不动未开启项', (() => {
+  const base: GrantDraft[] = [net, { capability: 'node_lifecycle', scope_kind: 'department', scope_id: 'd_tm', level: 'edit' }];
+  const moved = updateActiveLifecycleScope(base, { scope_kind: 'network', scope_id: '' });
+  return moved.length === 2
+    && moved.some(g => g.capability === 'node_lifecycle' && g.scope_kind === 'network' && g.scope_id === '')
+    && !hasGrantCapability(moved, 'node_delete');
+})());
+ck('lifecycleGrantsSupportedByServer: 旧 Hub 无能力位 / 404 / capabilities 不含两项时均自动隐藏',
+  !lifecycleGrantsSupportedByServer({ healthSupported: false })
+  && !lifecycleGrantsSupportedByServer({ healthSupported: true, grantsStatus: 404 })
+  && !lifecycleGrantsSupportedByServer({ healthSupported: true, grantsStatus: 200, serverCaps: ['schedules', 'board', 'rules'] })
+  && lifecycleGrantsSupportedByServer({ healthSupported: true, grantsStatus: 200, serverCaps: ['schedules', 'node_lifecycle', 'node_delete'] })
+  && lifecycleGrantsSupportedByServer({ healthSupported: true, grantsStatus: 200, serverCaps: undefined }));
 
 setLanguagePreference('en');
 ck('en: node_lifecycle & node_delete labels',

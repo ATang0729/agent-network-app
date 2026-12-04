@@ -78,7 +78,7 @@ export default function NodeLifecycleAuditCard({
   limit?: number;
 }) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(mode === 'network');
+  const [open, setOpen] = useState(true);
   const [loading, setLoading] = useState(false);
   const [audits, setAudits] = useState<LifecycleAuditRecord[] | null>(null);
   const [errorStatus, setErrorStatus] = useState<number | null>(null);
@@ -95,6 +95,11 @@ export default function NodeLifecycleAuditCard({
     if (!res.ok) {
       setAudits([]);
       setErrorStatus(res.status);
+      if (res.status === 404) {
+        // 旧 Hub 无此接口 ⇒ 静默隐藏区块，不报错。
+        setErrorText('');
+        return;
+      }
       setErrorText(res.status === 403 ? t('nodeLifecycleAudit.forbidden') : t('nodeLifecycleAudit.error', { error: res.message || res.error }));
       return;
     }
@@ -105,6 +110,9 @@ export default function NodeLifecycleAuditCard({
     if (!open) return;
     void load();
   }, [open, load]);
+
+  // 旧 Hub / 灰度期间接口 404：自动隐藏整块审计区，不报错也不破坏现有权限页。
+  if (errorStatus === 404) return null;
 
   const rows = (audits ?? []).map(rec => lifecycleAuditRowView(rec, depts, nodes));
 

@@ -23,6 +23,7 @@ import { fetchHumans } from './human-dm-api';
 import { fetchOrg } from './org-api';
 import NodeGrantsCard from './NodeGrantsCard';
 import NodeLifecycleAuditCard from './NodeLifecycleAuditCard';
+import NodeLifecycleGrantsCard from './NodeLifecycleGrantsCard';
 import NodePermissionSimple from './NodePermissionSimple';
 import { NODE_GRANTS_CAPABILITY, NODE_LIFECYCLE_GRANTS_CAPABILITY } from './api';
 import type { Human } from './human-dm';
@@ -87,8 +88,9 @@ export default function NodePermissionSection({ cfg, node, compact, onChanged }:
   /** #5975 代理生命周期授权与审计(Hub 报 node_lifecycle_grants 才画，旧 Hub 静默隐藏)。 */
   const [lifecycleGrantsSupported, setLifecycleGrantsSupported] = useState(false);
   const [depts, setDepts] = useState<DeptChoice[]>([]);
-  // 「两个问题」改了管理授权后,让「高级」里的授权卡重读一次(remount);反之亦然。
+  // 任一授权卡片保存后，通知另外两张同页授权卡同步最新 grants，自身不重复重拉。
   const [grantsVersion, setGrantsVersion] = useState(0);
+  const [lifecycleGrantsVersion, setLifecycleGrantsVersion] = useState(0);
   const [simpleGrantsVersion, setSimpleGrantsVersion] = useState(0);
   // admin 2026-11-16「简单易用明了」:细项默认收起;名单本来就是自定义(对不上任何一档)时不强行收起也无妨,仍默认收起。
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -193,7 +195,23 @@ export default function NodePermissionSection({ cfg, node, compact, onChanged }:
         <NodePermissionSimple cfg={cfg} node={node} mode={mode} inbox={inbox} humans={humans} depts={depts} grantsSupported={grantsSupported} grantsRefreshKey={simpleGrantsVersion}
           onModeSaved={m => { setMode(m); onChanged?.(m); }}
           onInboxSaved={list => setInbox(list)}
-          onGrantsSaved={() => setGrantsVersion(v => v + 1)} />
+          onGrantsSaved={() => { setGrantsVersion(v => v + 1); setLifecycleGrantsVersion(v => v + 1); }} />
+      ) : null}
+
+      {/* #5975 代理管理子节点（两个独立开关 + 删除高风险确认）+ 下方只读操作审计；旧 Hub 无能力位或 404 时自动隐藏。 */}
+      {grantsSupported && lifecycleGrantsSupported ? (
+        <NodeLifecycleGrantsCard
+          cfg={cfg}
+          node={node}
+          depts={depts}
+          nodes={choices}
+          healthSupported={lifecycleGrantsSupported}
+          refreshKey={lifecycleGrantsVersion}
+          onSaved={() => { setSimpleGrantsVersion(v => v + 1); setGrantsVersion(v => v + 1); }}
+        />
+      ) : null}
+      {lifecycleGrantsSupported ? (
+        <NodeLifecycleAuditCard cfg={cfg} mode="node" nodeId={node.node_id} depts={depts} nodes={choices} compact={compact} />
       ) : null}
       {showInbox ? (
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: advancedOpen }} testID="node-perm-advanced-toggle" onPress={() => setAdvancedOpen(v => !v)}
@@ -361,17 +379,12 @@ export default function NodePermissionSection({ cfg, node, compact, onChanged }:
           nodes={choices}
           compact={compact}
           lifecycleGrantsSupported={lifecycleGrantsSupported}
-          onSaved={() => setSimpleGrantsVersion(v => v + 1)}
+          onSaved={() => { setSimpleGrantsVersion(v => v + 1); setLifecycleGrantsVersion(v => v + 1); }}
         />
       ) : null}
       </> : null}
 
       {busy ? <ActivityIndicator size="small" color={colors.accent} /> : null}
-
-      {/* #5975 节点代理生命周期审计（人类只读）：仅在 Hub /health 报 node_lifecycle_grants 时出现。 */}
-      {lifecycleGrantsSupported ? (
-        <NodeLifecycleAuditCard cfg={cfg} mode="node" nodeId={node.node_id} depts={depts} nodes={choices} compact={compact} />
-      ) : null}
 
       {/* 原因码说明:每个码的排查动作完全不同,摊开写清楚,别让人以为都是「权限不足」。 */}
       <View style={{ backgroundColor: colors.card, borderRadius: radius.surface, overflow: 'hidden' }}>

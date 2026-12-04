@@ -84,12 +84,12 @@ const recCreate: LifecycleAuditRecord = {
 };
 const rowCreate = lifecycleAuditRowView(recCreate, depts, nodes);
 ck('create 审计行包含操作、已执行、发起→目标、授权人、范围与时间',
-  rowCreate.operationLabel === '创建节点'
+  rowCreate.operationLabel === '新建 agent'
   && rowCreate.outcomeLabel === '已执行'
   && rowCreate.outcomeTone === 'running'
   && rowCreate.actorTargetLine === '部门主管节点 → 子节点A'
   && rowCreate.granterLine === '授权人：admin'
-  && rowCreate.grantSummary === '允许创建与启停节点 · 部门 ANet / 客户端'
+  && rowCreate.grantSummary === '允许新建和启停 agent · 部门 ANet / 客户端'
   && rowCreate.reasonLine === null
   && rowCreate.timeText === '12-04 02:30:00');
 
@@ -108,14 +108,14 @@ const recDenied: LifecycleAuditRecord = {
   target_node_id: 'n_daemon',
   target_alias: 'host-daemon',
   outcome: 'denied',
-  reason: 'daemon_delete_forbidden',
+  reason: 'cannot_delete_daemon_via_delete_node',
 };
 const rowDenied = lifecycleAuditRowView(recDenied, depts, nodes);
-ck('denied 审计行展示已拒绝、红色 tone 与人类可读原因',
-  rowDenied.operationLabel === '删除节点'
-  && rowDenied.outcomeLabel === '已拒绝'
+ck('denied 审计行展示已拦截、红色 tone 与人类可读原因',
+  rowDenied.operationLabel === '删除 agent'
+  && rowDenied.outcomeLabel === '已拦截'
   && rowDenied.outcomeTone === 'failed'
-  && rowDenied.reasonLine === '原因：宿主机守护节点受保护，不能被删除');
+  && rowDenied.reasonLine === '原因：宿主机守护进程受保护，不能删除');
 
 const recOrphan: LifecycleAuditRecord = {
   id: 'aud_3',
@@ -128,32 +128,32 @@ const recOrphan: LifecycleAuditRecord = {
   granted_by_username: 'admin',
 };
 const rowOrphan = lifecycleAuditRowView(recOrphan, depts, nodes);
-ck('自动移交记录有真实接管人时直接展示接管人（不拼 — → target，不露内部词）',
-  rowOrphan.operationLabel === '自动移交接管'
+ck('移交记录有真实接管人时按「X 已被删除，它建的 agent 已交给 Y 管理」展示',
+  rowOrphan.operationLabel === '移交管理'
   && rowOrphan.outcomeLabel === '已移交'
   && rowOrphan.outcomeTone === 'blocked'
-  && rowOrphan.actorTargetLine === '原创建节点 n_deleted_parent 已删，下属节点已移交给 admin'
+  && rowOrphan.actorTargetLine === 'n_deleted_parent 已被删除，它建的 agent 已交给 admin 管理'
   && rowOrphan.granterLine === null);
 const rowOrphanFallback = lifecycleAuditRowView({ ...recOrphan, granted_by_user_id: null, granted_by_username: null }, depts, nodes);
-ck('自动移交记录缺接管人时说明与 Hub 一致的负责人顺序（网络所有者 → 管理员 → 原授权人）',
-  rowOrphanFallback.actorTargetLine.includes('网络所有者 → 管理员 → 原授权人'));
+ck('移交记录缺接管人时回退为「交给网络管理员管理」',
+  rowOrphanFallback.actorTargetLine === 'n_deleted_parent 已被删除，它建的 agent 已交给网络管理员管理');
 
 ck('其余操作标签全覆盖（clone/start/stop/restart）',
-  lifecycleOperationLabel({ action: 'node_delegated_clone_node', operation: 'clone' }) === '克隆节点'
-  && lifecycleOperationLabel({ action: 'node_delegated_start_node', operation: 'start' }) === '启动节点'
-  && lifecycleOperationLabel({ action: 'node_delegated_stop_node', operation: 'stop' }) === '停止节点'
-  && lifecycleOperationLabel({ action: 'node_delegated_restart_node', operation: 'restart' }) === '重启节点');
+  lifecycleOperationLabel({ action: 'node_delegated_clone_node', operation: 'clone' }) === '克隆 agent'
+  && lifecycleOperationLabel({ action: 'node_delegated_start_node', operation: 'start' }) === '启动 agent'
+  && lifecycleOperationLabel({ action: 'node_delegated_stop_node', operation: 'stop' }) === '停止 agent'
+  && lifecycleOperationLabel({ action: 'node_delegated_restart_node', operation: 'restart' }) === '重启 agent');
 ck('Hub PR 1 12 项真实拒绝原因码全部映射为可读中文人话（不含内部词）',
-  lifecycleReasonLabel('cannot_delete_self') === '节点不能删除自己'
-  && lifecycleReasonLabel('cannot_stop_self') === '节点不能停止自己'
-  && lifecycleReasonLabel('cannot_delete_daemon_via_delete_node') === '宿主机守护节点受保护，不能被删除'
-  && lifecycleReasonLabel('cannot_delete_human_or_admin_node') === '人类或管理员节点受保护，不能被删除'
-  && lifecycleReasonLabel('cannot_delete_superior_node') === '上级节点或创建者受保护，不能被删除'
-  && lifecycleReasonLabel('node_create_rate_limited') === '1 小时内创建节点次数已达上限，请稍后再试'
-  && lifecycleReasonLabel('node_privilege_escalation_denied') === '操作超出了节点允许的安全范围，已被拦截'
-  && lifecycleReasonLabel('env_refs_forbidden_for_node') === '由节点新建的节点不能直接引用密钥'
-  && lifecycleReasonLabel('copy_secrets_forbidden_for_node') === '由节点克隆时不能复制原节点的密钥'
-  && lifecycleReasonLabel('host_supervisor_forbidden_for_node') === '不能由节点创建宿主机守护节点');
+  lifecycleReasonLabel('cannot_delete_self') === '不能删除它自己'
+  && lifecycleReasonLabel('cannot_stop_self') === '不能停止它自己'
+  && lifecycleReasonLabel('cannot_delete_daemon_via_delete_node') === '宿主机守护进程受保护，不能删除'
+  && lifecycleReasonLabel('cannot_delete_human_or_admin_node') === '人建的或管理员 agent 受保护，不能删除'
+  && lifecycleReasonLabel('cannot_delete_superior_node') === '上级或创建者 agent 受保护，不能删除'
+  && lifecycleReasonLabel('node_create_rate_limited') === '1 小时内新建超过 10 个，已暂停'
+  && lifecycleReasonLabel('node_privilege_escalation_denied') === '操作超出了允许的权限范围，已被拦截'
+  && lifecycleReasonLabel('env_refs_forbidden_for_node') === '新建的 agent 不能直接引用密钥'
+  && lifecycleReasonLabel('copy_secrets_forbidden_for_node') === '克隆时不能复制原 agent 的密钥'
+  && lifecycleReasonLabel('host_supervisor_forbidden_for_node') === '不能新建宿主机守护进程');
 ck('文案去内部词护栏：#5975 全部用户可见中英文文案不含内部词', (() => {
   const forbidden = /(node_lifecycle|node_delete|host_supervisor|env_refs|copy_secrets|托管子代理|受管子代理|受管子节点|子代理|孤儿|过继|生命周期)/;
   const bad: string[] = [];
@@ -174,8 +174,8 @@ ck('未知原因码原样透出、空白返回 null',
 setLanguagePreference('en');
 ck('en: lineage & audit labels translate cleanly',
   nodeCreatorBadge({ created_by_node_id: 'n_1', created_by_node_alias: 'Lead' }) === 'Created by Lead'
-  && lifecycleAuditRowView(recCreate, depts, nodes).operationLabel === 'Create node'
-  && lifecycleAuditRowView(recDenied, depts, nodes).outcomeLabel === 'Denied');
+  && lifecycleAuditRowView(recCreate, depts, nodes).operationLabel === 'Create agent'
+  && lifecycleAuditRowView(recDenied, depts, nodes).outcomeLabel === 'Blocked');
 setLanguagePreference('zh');
 
 // ── 4. 组件接线与旧 Hub 降级护栏（覆盖 ANet负责人 4 项重点审验） ──

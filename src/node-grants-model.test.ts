@@ -44,8 +44,8 @@ ck('新 Hub 报两个 ⇒ 都可选', capabilityOffered(['schedules', 'board'], 
 ck('node_lifecycle 与 node_delete 已注册且文案符合契约',
   GRANT_CAPABILITIES.some(c => c.key === 'node_lifecycle' && c.available)
   && GRANT_CAPABILITIES.some(c => c.key === 'node_delete' && c.available)
-  && grantLine({ ...net, capability: 'node_lifecycle' }, depts, nodes) === '允许创建与启停节点 · 整个网络 · 可编辑'
-  && grantLine({ ...dep, capability: 'node_delete', level: 'edit' }, depts, nodes) === '允许删除节点 · 部门 TMAI / TMWork · 可编辑');
+  && grantLine({ ...net, capability: 'node_lifecycle' }, depts, nodes) === '允许新建和启停 agent · 整个网络 · 可编辑'
+  && grantLine({ ...dep, capability: 'node_delete', level: 'edit' }, depts, nodes) === '允许删除它建的 agent · 部门 TMAI / TMWork · 可编辑');
 ck('node_lifecycle / node_delete / permissions 均为 edit-only，不提供 read 级别',
   isEditOnlyCapability('node_lifecycle')
   && isEditOnlyCapability('node_delete')
@@ -114,7 +114,7 @@ ck('lifecycleGrantsSupportedByServer: 旧 Hub 无能力位 / 404 / capabilities 
 
 setLanguagePreference('en');
 ck('en: node_lifecycle & node_delete labels',
-  grantLine({ ...net, capability: 'node_lifecycle' }, depts, nodes).startsWith('Create & start/stop nodes · ')
-  && grantLine({ ...net, capability: 'node_delete' }, depts, nodes).startsWith('Delete nodes · '));
+  grantLine({ ...net, capability: 'node_lifecycle' }, depts, nodes).startsWith('Allow creating & starting/stopping agents · ')
+  && grantLine({ ...net, capability: 'node_delete' }, depts, nodes).startsWith('Allow deleting agents it created · '));
 setLanguagePreference('zh');
 console.log(`node grants model: ${n}/${n}`);

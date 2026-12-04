@@ -17,7 +17,7 @@ import {
   scopeLabel, toggleLifecycleCapability, updateActiveLifecycleScope,
   type GrantDraft, type GrantScopeTarget, type LifecycleCapability,
 } from './node-grants-model';
-import { colors, radius, spacing, type as typeScale, weight } from './theme';
+import { colors, radius, spacing, themeMode, type as typeScale, weight } from './theme';
 
 function ScopeChip({ testID, text, on, disabled, onPress }: {
   testID: string; text: string; on: boolean; disabled?: boolean; onPress: () => void;
@@ -97,6 +97,8 @@ export default function NodeLifecycleGrantsCard({
 
   const createEnabled = hasGrantCapability(grants, 'node_lifecycle');
   const deleteEnabled = hasGrantCapability(grants, 'node_delete');
+  // 深色模式下默认 border 偏暗，关闭态开关轨道提亮到 rgba(255,255,255,0.20)，让人一眼看出是开关。
+  const offTrackColor = themeMode() === 'dark' ? 'rgba(255, 255, 255, 0.20)' : colors.border;
   const scopeComplete = scope.scope_kind === 'network' || !!scope.scope_id;
   const activeScopeMatch = grants?.find(g => g.capability === 'node_lifecycle' || g.capability === 'node_delete');
   const scopeDirty = (createEnabled || deleteEnabled) && !!activeScopeMatch
@@ -260,7 +262,7 @@ export default function NodeLifecycleGrantsCard({
               value={createEnabled}
               disabled={busy || (!createEnabled && !scopeComplete)}
               onValueChange={onCreateToggle}
-              trackColor={{ false: colors.border, true: colors.accent }}
+              trackColor={{ false: offTrackColor, true: colors.accent }}
               thumbColor="#ffffff"
               {...({ activeThumbColor: '#ffffff' } as any)}
             />
@@ -301,7 +303,7 @@ export default function NodeLifecycleGrantsCard({
               value={deleteEnabled}
               disabled={busy || (!deleteEnabled && !scopeComplete)}
               onValueChange={onDeleteToggle}
-              trackColor={{ false: colors.border, true: colors.failed }}
+              trackColor={{ false: offTrackColor, true: colors.failed }}
               thumbColor="#ffffff"
               {...({ activeThumbColor: '#ffffff' } as any)}
             />

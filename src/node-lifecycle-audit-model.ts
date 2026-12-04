@@ -121,13 +121,17 @@ export function lifecycleAuditRowView(
     grantSummary = parts.join(' · ');
   }
 
+  const isOrphanAdopted = clean(record.action) === 'node_orphan_children_adopted';
+
   return {
     key: String(record.id),
     operationLabel: lifecycleOperationLabel(record),
     outcomeLabel: outcome.label,
     outcomeTone: outcome.tone,
-    actorTargetLine: t('nodeLifecycleAudit.actorTarget', { actor, target }),
-    granterLine: granter ? t('nodeLifecycleAudit.granter', { name: granter }) : null,
+    actorTargetLine: isOrphanAdopted
+      ? t('nodeLifecycleAudit.orphanAdoptedSummary', { target })
+      : t('nodeLifecycleAudit.actorTarget', { actor, target }),
+    granterLine: granter ? t(isOrphanAdopted ? 'nodeLifecycleAudit.adopter' : 'nodeLifecycleAudit.granter', { name: granter }) : null,
     grantSummary,
     reasonLine: reasonText ? t('nodeLifecycleAudit.reason', { reason: reasonText }) : null,
     timeText: formatAuditTimestamp(record.created_at),

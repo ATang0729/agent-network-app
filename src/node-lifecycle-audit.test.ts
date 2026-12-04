@@ -119,19 +119,20 @@ ck('denied 审计行展示已拒绝、红色 tone 与人类可读原因',
 const recOrphan: LifecycleAuditRecord = {
   id: 'aud_3',
   action: 'node_orphan_children_adopted',
+  target_id: 'n_deleted_parent',
   created_at: '2026-12-04T02:40:00Z',
-  actor_node_id: 'n_mgr',
-  actor_alias: '被删父节点',
+  actor_node_id: null,
+  actor_alias: null,
   granted_by_user_id: 'u_1',
   granted_by_username: 'admin',
-  target_node_id: 'n_child',
-  target_alias: '子节点A',
 };
 const rowOrphan = lifecycleAuditRowView(recOrphan, depts, nodes);
-ck('孤儿过继审计行正确标记操作与已过继 tone',
+ck('孤儿过继审计行在 actor 为 null 时给出自然文案与接管人（不拼 — → target）',
   rowOrphan.operationLabel === '孤儿节点过继'
   && rowOrphan.outcomeLabel === '已过继'
-  && rowOrphan.outcomeTone === 'blocked');
+  && rowOrphan.outcomeTone === 'blocked'
+  && rowOrphan.actorTargetLine === '原创建节点 n_deleted_parent 已删，子代理已过继'
+  && rowOrphan.granterLine === '接管人：admin');
 
 ck('其余操作标签全覆盖（clone/start/stop/restart）',
   lifecycleOperationLabel({ action: 'node_delegated_clone_node', operation: 'clone' }) === '克隆节点'

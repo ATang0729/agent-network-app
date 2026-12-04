@@ -2,6 +2,7 @@ import type { HubNode, Session } from './api';
 import type { HubStorageConfigState } from './hub-storage';
 import { maskedHubHost } from './mask-hub-address';
 import { nodeDirectStorageStatus, type NodeDirectStorageTone } from './node-direct-storage';
+import { nodeLineageDetail } from './node-lineage';
 
 export interface NodeInfoFact {
   label: string;
@@ -90,9 +91,11 @@ export function nodeInfoFacts(
 ): NodeInfoFact[] {
   const hubOrigin = safeServerUrl(serverUrl);
   const directStorage = nodeDirectStorageStatus({ session, node, hubStorage });
+  const lineage = nodeLineageDetail(node);
   return [
     { label: '节点名称', value: node?.node_name ?? session.alias },
     { label: '节点 ID', value: node?.node_id ?? session.node_id },
+    ...(lineage ? [{ label: '创建来源', value: lineage, testID: 'node-lineage-fact' }] : []),
     // #649:URL 形态的「服务器」(节点报上来的是 Hub 地址,或兜底用本端 Hub 地址)只出打码值;普通主机名标签原样。
     { label: '服务器', value: serverFact(safeServerLabel(node?.server ?? session.server), hubOrigin) ?? serverFact(hubOrigin, hubOrigin) },
     { label: 'Hostname', value: node?.hostname ?? session.hostname },

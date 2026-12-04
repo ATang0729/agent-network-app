@@ -126,7 +126,7 @@ export function resolveActiveSection(active: NodeSectionKey, visible: readonly N
 }
 
 /** 概览网格里默认露出的字段;其余放进「更多信息」折叠区。 */
-export const PRIMARY_FACT_LABELS: readonly string[] = ['节点 ID', '服务器', 'Hostname', '工作路径', 'codex_home', '文件直传', '所属部门', '最后更新'];
+export const PRIMARY_FACT_LABELS: readonly string[] = ['节点 ID', '创建来源', '服务器', 'Hostname', '工作路径', 'codex_home', '文件直传', '所属部门', '最后更新'];
 
 /**
  * 「模型与运行时」摘要卡的字段,按两列网格的阅读顺序。

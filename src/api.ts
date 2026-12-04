@@ -357,6 +357,11 @@ export interface HubNode extends TurnCapabilityReport {
   external_secret_server?: boolean;
   /** #5867 —— 节点重启后缺失的密钥名列表（仅对人类 owner/admin 投影，普通成员不可见）。 */
   missing_secret_keys?: string[] | null;
+  /** #5975 —— 代理创建谱系与防孤儿过继字段（Hub /api/nodes，旧 Hub 缺省为 undefined）。 */
+  created_by_node_id?: string | null;
+  created_by_node_alias?: string | null;
+  created_by_grant_by?: string | null;
+  created_by_grant_by_username?: string | null;
   config_snapshot?: {
     turn_interrupt_capable?: boolean | null;
     turn_steer_capable?: boolean | null;
@@ -826,8 +831,80 @@ export const putNodeInboxAllowlist = async (cfg: HubConfig, nodeId: string, send
 
 /** 节点管理授权(Hub /health 报 node_grants 才有)。能力 × 范围 × 级别,见 node-grants-model.ts。 */
 export const NODE_GRANTS_CAPABILITY = 'node_grants';
+/** #5975 —— 节点代理生命周期授权与审计能力位（Hub /health capabilities 声明）。旧 Hub 无此位时隐藏新能力与审计面板。 */
+export const NODE_LIFECYCLE_GRANTS_CAPABILITY = 'node_lifecycle_grants';
 export type NodeGrant = { capability: string; scope_kind: 'network' | 'department' | 'node'; scope_id: string; level: 'read' | 'edit'; granted_by?: string | null; created_at?: string };
 export type NodeGrantsResult = { ok: true; grants: NodeGrant[]; capabilities?: string[] } | { ok: false; status: number; error: string; message?: string };
+
+/** #5975 —— 节点代理生命周期操作审计记录（只读，仅人类可见）。 */
+export interface LifecycleAuditRecord {
+  id: string | number;
+  action: string;
+  target_id?: string | null;
+  created_at?: string | null;
+  actor_node_id?: string | null;
+  actor_alias?: string | null;
+  granted_by_user_id?: string | null;
+  granted_by_username?: string | null;
+  grant_capability?: 'node_lifecycle' | 'node_delete' | string | null;
+  grant_scope_kind?: 'network' | 'department' | 'node' | string | null;
+  grant_scope_id?: string | null;
+  operation?: 'create' | 'clone' | 'start' | 'stop' | 'restart' | 'delete' | string | null;
+  target_node_id?: string | null;
+  target_alias?: string | null;
+  daemon_node_id?: string | null;
+  department_id?: string | null;
+  request_id?: string | null;
+  outcome?: 'dispatched' | 'denied' | string | null;
+  reason?: string | null;
+}
+
+export type LifecycleAuditResult =
+  | { ok: true; audits: LifecycleAuditRecord[]; count: number; node_id?: string; network_id?: string }
+  | { ok: false; status: number; error: string; message?: string };
+
+export const nodeLifecycleAuditPath = (nodeId: string, limit = 50): string =>
+  `/api/nodes/${encodeURIComponent(nodeId)}/lifecycle-audit?limit=${Math.max(1, Math.min(200, Math.floor(limit)))}`;
+
+export const networkLifecycleAuditPath = (networkId: string, opts?: { nodeId?: string; limit?: number }): string => {
+  const params = new URLSearchParams();
+  params.set('network_id', networkId);
+  if (opts?.nodeId && opts.nodeId.trim()) params.set('node_id', opts.nodeId.trim());
+  const limit = opts?.limit ?? 50;
+  params.set('limit', String(Math.max(1, Math.min(200, Math.floor(limit)))));
+  return `/api/node-lifecycle-audit?${params.toString()}`;
+};
+
+const lifecycleAuditCall = async (cfg: HubConfig, urlPath: string): Promise<LifecycleAuditResult> => {
+  try {
+    const res = await withTimeout(signal => appFetch(`${cfg.serverUrl.replace(/\/$/, '')}${urlPath}`, { method: 'GET', headers: headers(cfg), signal }));
+    const body = (await res.json().catch(() => ({}))) as any;
+    if (!res.ok || body?.ok === false) {
+      return { ok: false, status: res.status, error: body?.error || `HTTP ${res.status}`, message: typeof body?.message === 'string' ? body.message : undefined };
+    }
+    const audits = Array.isArray(body?.audits) ? (body.audits as LifecycleAuditRecord[]) : [];
+    const count = typeof body?.count === 'number' ? body.count : audits.length;
+    return {
+      ok: true,
+      audits,
+      count,
+      ...(typeof body?.node_id === 'string' ? { node_id: body.node_id } : {}),
+      ...(typeof body?.network_id === 'string' ? { network_id: body.network_id } : {}),
+    };
+  } catch (e) {
+    return { ok: false, status: 0, error: String((e as Error)?.message ?? e) };
+  }
+};
+
+/** GET /api/nodes/:id/lifecycle-audit?limit=50 —— 单节点代理生命周期审计（人类只读）。 */
+export const fetchNodeLifecycleAudit = (cfg: HubConfig, nodeId: string, limit = 50): Promise<LifecycleAuditResult> =>
+  lifecycleAuditCall(cfg, nodeLifecycleAuditPath(nodeId, limit));
+
+/** GET /api/node-lifecycle-audit?network_id=<net>&node_id=<opt>&limit=50 —— 全网代理生命周期审计（人类只读）。 */
+export const fetchNetworkLifecycleAudit = async (cfg: HubConfig, opts?: { nodeId?: string; limit?: number }): Promise<LifecycleAuditResult> => {
+  if (!cfg.networkId) return { ok: false, status: 400, error: 'missing_network_id' };
+  return lifecycleAuditCall(cfg, networkLifecycleAuditPath(cfg.networkId, opts));
+};
 
 const nodeGrantsCall = async (cfg: HubConfig, nodeId: string, init: RequestInit): Promise<NodeGrantsResult> => {
   try {

@@ -37,6 +37,7 @@ export default function OrgWorkspace({ cfg, phone = false, onOpenScheduled, onOp
     return () => { alive = false; };
   }, [cfg]);
   const canManage = canManageUsers(authMe, networkId);
+  const openChat = onOpenAgentChat ? (alias: string) => onOpenAgentChat({ alias, networkId }) : undefined;
   const scope = `${cfg.serverUrl}|${authMe?.user?.user_id ?? ''}|${networkId ?? ''}`;
   const networkName = (authMe as any)?.networks?.find((n: any) => n.network_id === networkId)?.network_name || networkId || '';
   return (
@@ -48,10 +49,10 @@ export default function OrgWorkspace({ cfg, phone = false, onOpenScheduled, onOp
           <ScrollView testID="org-workspace-phone" style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: spacing.md }} keyboardShouldPersistTaps="handled">
             {/* 和「任务」「定时任务」一样:左上一个大标题,卡片里不再重复「组织管理」。 */}
             <Text testID="org-workspace-phone-title" style={styles.phoneTitle} accessibilityRole="header">{t('nav.org')}</Text>
-            <AgentOrgScreen cfg={cfg} networkId={networkId} phone canManageStructure={canManage} onOpenAgent={setOpenAlias} title={t('nav.org')} />
+            <AgentOrgScreen cfg={cfg} networkId={networkId} phone canManageStructure={canManage} onOpenAgent={setOpenAlias} onOpenChat={openChat} title={t('nav.org')} />
           </ScrollView>
         ) : (
-        <AgentOrgScreen cfg={cfg} networkId={networkId} phone={false} canManageStructure={canManage} fullWidth onOpenAgent={setOpenAlias}
+        <AgentOrgScreen cfg={cfg} networkId={networkId} phone={false} canManageStructure={canManage} fullWidth onOpenAgent={setOpenAlias} onOpenChat={openChat}
           title={t('nav.org')}
           renderMembers={canManage ? () => <UserManagementPanel key={scope} cfg={cfg} me={authMe} networkId={networkId} hideOrg /> : undefined}
           renderPeople={canManage && networkId ? (deptId, onSelect) => <OrgDeptPeople key={scope} cfg={cfg} networkId={networkId} networkName={networkName} deptId={deptId} onSelect={onSelect} /> : undefined} />

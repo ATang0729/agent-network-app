@@ -34,8 +34,10 @@ import { mobileGlowActive } from './glow-mode';
 type Props = { cfg: HubConfig; networkId?: string; phone: boolean; canManageStructure?: boolean;
   /** 一级栏「组织」整页(2026-11-15):用满主窗口内容区,不套设置页的 760 上限。 */
   fullWidth?: boolean;
-  /** 一级栏整页:点 Agent 行 → 打开它的节点页(权限等)。管理员 2026-11-15「点击 AGENT,设置不了权限」。 */
+  /** 一级栏整页:点 Agent 行 /「管理」→ 打开它的节点页(权限等)。管理员 2026-11-15「点击 AGENT,设置不了权限」。 */
   onOpenAgent?: (alias: string) => void;
+  /** 一级栏整页:行上点「发消息」→ 直接跳到该 Agent 的对话页。 */
+  onOpenChat?: (alias: string) => void;
   /** 一级栏整页:侧栏顶上的标题(「组织」)。 */
   title?: string;
   /** 一级栏整页:有权管成员时,侧栏多一项「成员与权限」,右侧画这个(代替原来的两个页签)。 */
@@ -49,7 +51,7 @@ export default function AgentOrgScreen(p: Props) {
   return (
     <View testID="agent-org-page" style={[styles.page, p.fullWidth && styles.pageFill, p.phone && styles.pagePhone]}>
       {p.networkId
-        ? <OrgBody key={JSON.stringify([p.cfg.serverUrl, p.cfg.token, p.networkId])} cfg={p.cfg} networkId={p.networkId} phone={p.phone} canManageStructure={!!p.canManageStructure} fill={!!p.fullWidth && !p.phone} onOpenAgent={p.onOpenAgent} title={p.title} renderMembers={p.renderMembers} renderPeople={p.renderPeople} />
+        ? <OrgBody key={JSON.stringify([p.cfg.serverUrl, p.cfg.token, p.networkId])} cfg={p.cfg} networkId={p.networkId} phone={p.phone} canManageStructure={!!p.canManageStructure} fill={!!p.fullWidth && !p.phone} onOpenAgent={p.onOpenAgent} onOpenChat={p.onOpenChat} title={p.title} renderMembers={p.renderMembers} renderPeople={p.renderPeople} />
         : <NoNetwork />}
     </View>
   );
@@ -77,7 +79,7 @@ function writeCollapsed(ids: ReadonlySet<string>) {
   try { (globalThis as { localStorage?: Storage }).localStorage?.setItem(TREE_COLLAPSED_KEY, JSON.stringify([...ids])); } catch { /* 存不了就只在本次有效 */ }
 }
 
-function OrgBody(p: { cfg: HubConfig; networkId: string; phone: boolean; canManageStructure: boolean; fill?: boolean; onOpenAgent?: (alias: string) => void; title?: string; renderMembers?: () => ReactNode; renderPeople?: (deptId: string | null, onSelect: (id: string | null) => void) => ReactNode }) {
+function OrgBody(p: { cfg: HubConfig; networkId: string; phone: boolean; canManageStructure: boolean; fill?: boolean; onOpenAgent?: (alias: string) => void; onOpenChat?: (alias: string) => void; title?: string; renderMembers?: () => ReactNode; renderPeople?: (deptId: string | null, onSelect: (id: string | null) => void) => ReactNode }) {
   const { t } = useTranslation();
   const win = useWindowDimensions();
   const narrowFill = !!p.fill && win.width < 920;
@@ -308,7 +310,7 @@ function OrgBody(p: { cfg: HubConfig; networkId: string; phone: boolean; canMana
               </> : <>
                 {p.phone ? <PhoneChartCard data={data} placed={placed} statusByAlias={statusByAlias} onPress={() => setView('chart')} /> : null}
                 {p.phone
-                  ? <PhoneDepartmentList data={data} placed={placed} statusByAlias={statusByAlias} onOpenAgent={p.onOpenAgent} onFocus={setFocus} hint={canEditAnyDepartment(data.departments, p.canManageStructure, treeApi)} onMenu={(dept, x, y) => { openDeptMenu(dept, x, y, true); }} />
+                  ? <PhoneDepartmentList data={data} placed={placed} statusByAlias={statusByAlias} onOpenAgent={p.onOpenAgent} onOpenChat={p.onOpenChat} onFocus={setFocus} hint={canEditAnyDepartment(data.departments, p.canManageStructure, treeApi)} onMenu={(dept, x, y) => { openDeptMenu(dept, x, y, true); }} />
                   : <DepartmentTree data={data} placed={placed} focus={focus} onFocus={setFocus} onMenu={(dept, x, y) => { openDeptMenu(dept, x, y, true); }} />}
               </>}
             </View>
@@ -343,6 +345,7 @@ function OrgBody(p: { cfg: HubConfig; networkId: string; phone: boolean; canMana
                 onMove={p.fill && data.agentDepartmentSupported ? moveOne : undefined}
                 moveBusy={saving}
                 onOpenAgent={p.fill || p.phone ? p.onOpenAgent : undefined}
+                onOpenChat={p.fill || p.phone ? p.onOpenChat : undefined}
                 tab={p.fill && p.renderPeople ? deptTab : 'agents'}
                 onTab={p.fill && p.renderPeople ? setDeptTab : undefined}
                 people={p.fill && p.renderPeople && deptTab === 'people' ? p.renderPeople(focus ?? null, id => focusDept(id)) : null}
@@ -610,7 +613,7 @@ function AvatarStack(p: { aliases: string[]; muted?: boolean }) {
 }
 
 function PhoneDepartmentList(p: { data: AgentOrgData; placed: PlacedAgent[]; onFocus: (id: string | null) => void; onMenu?: (dept: Department | null, x: number, y: number) => void; hint: boolean;
-  statusByAlias: ReadonlyMap<string, string>; onOpenAgent?: (alias: string) => void }) {
+  statusByAlias: ReadonlyMap<string, string>; onOpenAgent?: (alias: string) => void; onOpenChat?: (alias: string) => void }) {
   const { t } = useTranslation();
   const [query, setQuery] = useState('');
   const [attentionOpen, setAttentionOpen] = useState(false);
@@ -623,6 +626,7 @@ function PhoneDepartmentList(p: { data: AgentOrgData; placed: PlacedAgent[]; onF
   const openAgent = (a: PlacedAgent) => p.onOpenAgent ? p.onOpenAgent(a.alias) : p.onFocus(a.departmentId);
   const agentRow = (a: PlacedAgent, i: number, testPrefix: string) => {
     const status = p.statusByAlias.get(a.alias);
+    const hasActions = !!(p.onOpenChat || p.onOpenAgent);
     return <Pressable key={a.nodeId} testID={`${testPrefix}-${a.nodeId}`} accessibilityRole="button" onPress={() => openAgent(a)}
       style={({ pressed }) => [styles.phoneRow, { paddingLeft: spacing.md }, i > 0 && styles.phoneRowDivider, pressed && { backgroundColor: colors.rowHover }]}>
       <View style={styles.phoneAgentAvatar}><AliasAvatar alias={a.alias} size={32} fixedSize /></View>
@@ -632,7 +636,19 @@ function PhoneDepartmentList(p: { data: AgentOrgData; placed: PlacedAgent[]; onF
           {needsAttention(status) ? t(status === 'blocked' ? 'agentOrg.phone.blocked' : 'agentOrg.phone.error') : a.departmentId ? deptPathLabel(orgTree(p.data), a.departmentId) : t('agentOrg.unowned')}
         </Text>
       </View>
-      <Ionicons name="chevron-forward" size={16} color={colors.textMuted} />
+      {hasActions ? (
+        <View style={styles.phoneRowActions}>
+          {p.onOpenChat ? <Pressable testID={`${testPrefix}-chat-${a.nodeId}`} accessibilityRole="button" accessibilityLabel={t('agentOrg.messageAgent', { name: a.alias })} onPress={e => { e.stopPropagation?.(); p.onOpenChat!(a.alias); }}
+            style={({ pressed }) => [styles.rowChatActionPhone, pressed && { opacity: 0.8 }]}>
+            <Ionicons name="chatbubble-ellipses-outline" size={13} color={colors.accent} />
+            <Text style={styles.rowChatActionText}>{t('agentOrg.message')}</Text>
+          </Pressable> : null}
+          {p.onOpenAgent ? <Pressable testID={`${testPrefix}-manage-${a.nodeId}`} accessibilityRole="button" accessibilityLabel={t('agentOrg.manageAgent', { name: a.alias })} onPress={e => { e.stopPropagation?.(); p.onOpenAgent!(a.alias); }}
+            style={({ pressed }) => [styles.rowManageActionPhone, pressed && { backgroundColor: colors.rowActive }]}>
+            <Text style={styles.rowManageActionText}>{t('agentOrg.manage')}</Text>
+          </Pressable> : null}
+        </View>
+      ) : <Ionicons name="chevron-forward" size={16} color={colors.textMuted} />}
     </Pressable>;
   };
   return <View testID="agent-org-departments" style={styles.phoneList} {...({ dataSet: { orgDeptTree: '1' } } as object)}>
@@ -766,7 +782,7 @@ function DepartmentRow(p: { testID: string; label: string; depth?: number; selec
 }
 
 function DepartmentDetail(p: { data: AgentOrgData; placed: PlacedAgent[]; focus: string | null; phone: boolean; onFocus: (id: string) => void; onBack: () => void; actions: ReactNode; onBulkAssign?: (departmentId: string, nodeIds: string[]) => void; bulkBusy?: boolean;
-  fill?: boolean; note?: string; onMove?: (nodeId: string, departmentId: string | null) => void; moveBusy?: boolean; onOpenAgent?: (alias: string) => void;
+  fill?: boolean; note?: string; onMove?: (nodeId: string, departmentId: string | null) => void; moveBusy?: boolean; onOpenAgent?: (alias: string) => void; onOpenChat?: (alias: string) => void;
   tab?: 'agents' | 'people'; onTab?: (tab: 'agents' | 'people') => void; people?: ReactNode }) {
   const { t } = useTranslation();
   const win = useWindowDimensions();
@@ -854,7 +870,7 @@ function DepartmentDetail(p: { data: AgentOrgData; placed: PlacedAgent[]; focus:
           </Pressable>
         ))}
         {children.length && filtered.length ? <View style={[styles.treeDivider, { marginHorizontal: spacing.sm }]} /> : null}
-        {filtered.length ? shown.map(agent => <AgentLine key={agent.nodeId} agent={agent} fill onMove={p.onMove && !p.moveBusy ? () => setMoving(agent) : undefined} onOpen={p.onOpenAgent ? () => p.onOpenAgent!(agent.alias) : undefined} />) : (children.length ? null : <View testID={agents.length ? 'agent-org-no-results' : 'agent-org-no-agents'} style={styles.empty}>
+        {filtered.length ? shown.map(agent => <AgentLine key={agent.nodeId} agent={agent} fill onMove={p.onMove && !p.moveBusy ? () => setMoving(agent) : undefined} onOpen={p.onOpenAgent ? () => p.onOpenAgent!(agent.alias) : undefined} onChat={p.onOpenChat ? () => p.onOpenChat!(agent.alias) : undefined} />) : (children.length ? null : <View testID={agents.length ? 'agent-org-no-results' : 'agent-org-no-agents'} style={styles.empty}>
           <Ionicons name={agents.length ? 'search-outline' : 'people-outline'} size={30} color={colors.textMuted} />
           <Text style={styles.note}>{t(agents.length ? 'agentOrg.noResults' : 'agentOrg.noAgents')}</Text>
         </View>)}
@@ -920,7 +936,7 @@ function DepartmentDetail(p: { data: AgentOrgData; placed: PlacedAgent[]; focus:
           onPress={() => p.onFocus(child.id)}
         />
       ))}
-        {filtered.length ? shown.map(agent => <AgentLine key={agent.nodeId} agent={agent} onOpen={p.onOpenAgent ? () => p.onOpenAgent!(agent.alias) : undefined} />) : children.length ? null : <View testID={agents.length ? 'agent-org-no-results' : 'agent-org-no-agents'} style={styles.empty}>
+        {filtered.length ? shown.map(agent => <AgentLine key={agent.nodeId} agent={agent} onOpen={p.onOpenAgent ? () => p.onOpenAgent!(agent.alias) : undefined} onChat={p.onOpenChat ? () => p.onOpenChat!(agent.alias) : undefined} />) : children.length ? null : <View testID={agents.length ? 'agent-org-no-results' : 'agent-org-no-agents'} style={styles.empty}>
           <Ionicons name={agents.length ? 'search-outline' : 'people-outline'} size={30} color={colors.textMuted} />
           <Text style={styles.note}>{t(agents.length ? 'agentOrg.noResults' : 'agentOrg.noAgents')}</Text>
         </View>}
@@ -930,7 +946,7 @@ function DepartmentDetail(p: { data: AgentOrgData; placed: PlacedAgent[]; focus:
   );
 }
 
-function AgentLine(p: { agent: PlacedAgent; fill?: boolean; onMove?: () => void; onOpen?: () => void }) {
+function AgentLine(p: { agent: PlacedAgent; fill?: boolean; onMove?: () => void; onOpen?: () => void; onChat?: () => void }) {
   const { t } = useTranslation();
   const agent = p.agent;
   const stale = staleDays(agent);
@@ -938,7 +954,7 @@ function AgentLine(p: { agent: PlacedAgent; fill?: boolean; onMove?: () => void;
   const subtitle = stale !== null ? `${owner} · ${t('agentOrg.staleDays', { days: stale })}` : owner;
   if (p.fill) {
     // 整页:一行 48 高;负责人放右侧一列(以前每行第二行都是「负责人 admin」);
-    // 有 lifecycle 的 Hub 在头像角上标运行 / 未运行;悬停出「移动到…」。
+    // 有 lifecycle 的 Hub 在头像角上标运行 / 未运行;行尾提供「发消息」「管理」快捷按钮，悬停出「移动到…」。
     const live = agent.lifecycleState == null ? null : agent.lifecycleState === 'active' && stale === null;
     const pointer = pointerUi();
     // 整行可点 → 节点页(落在「权限」)。以前行不可点,点上去只会选中文字。
@@ -952,24 +968,46 @@ function AgentLine(p: { agent: PlacedAgent; fill?: boolean; onMove?: () => void;
         </View>
         <Text testID={`agent-org-agent-${agent.nodeId}-label`} numberOfLines={1} style={{ flex: 1, minWidth: 0, color: stale !== null ? colors.textMuted : colors.text, fontSize: typeScale.body, fontWeight: '500' }}>{agent.alias}{stale !== null ? <Text style={{ color: colors.textMuted, fontSize: typeScale.small, fontWeight: '400' }}>{`  ${t('agentOrg.staleDays', { days: stale })}`}</Text> : null}</Text>
         <Text numberOfLines={1} style={[styles.ownerCol, !agent.ownerName && { fontStyle: 'italic' }]}>{agent.ownerName ?? t('agentOrg.noOwner')}</Text>
-        <View style={[styles.rowActionSlot, { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 2 }]}>
+        <View style={styles.rowActionSlot}>
+          {p.onChat ? <Pressable testID={`agent-org-chat-${agent.nodeId}`} accessibilityRole="button" accessibilityLabel={t('agentOrg.messageAgent', { name: agent.alias })} onPress={e => { e.stopPropagation?.(); p.onChat!(); }}
+            style={({ hovered: h, pressed }: PressableStateCallbackType & { hovered?: boolean }) => [styles.rowChatAction, (h || pressed) && { backgroundColor: colors.railActiveBg }]}>
+            <Ionicons name="chatbubble-ellipses-outline" size={14} color={colors.accent} />
+            <Text style={styles.rowChatActionText}>{t('agentOrg.message')}</Text>
+          </Pressable> : null}
+          {p.onOpen ? <Pressable testID={`agent-org-manage-${agent.nodeId}`} accessibilityRole="button" accessibilityLabel={t('agentOrg.manageAgent', { name: agent.alias })} onPress={e => { e.stopPropagation?.(); p.onOpen!(); }}
+            style={({ hovered: h, pressed }: PressableStateCallbackType & { hovered?: boolean }) => [styles.rowManageAction, (h || pressed) && { backgroundColor: colors.rowActive }]}>
+            <Ionicons name="settings-outline" size={14} color={colors.textSecondary} />
+            <Text style={styles.rowManageActionText}>{t('agentOrg.manage')}</Text>
+          </Pressable> : null}
           {p.onMove ? <Pressable testID={`agent-org-agent-${agent.nodeId}-move`} accessibilityRole="button" accessibilityLabel={`${t('agentOrg.moveTo')} ${agent.alias}`} onPress={e => { e.stopPropagation?.(); p.onMove!(); }}
             style={({ hovered: h, pressed }: PressableStateCallbackType & { hovered?: boolean }) => [styles.moveButton, { opacity: !pointer || hovered || h ? 1 : 0 }, (h || pressed) && { backgroundColor: colors.rowActive }]}>
             <Ionicons name="return-up-forward-outline" size={14} color={colors.accent} />
             <Text style={{ color: colors.accent, fontSize: typeScale.small, fontWeight: '500' }}>{t('agentOrg.moveTo')}</Text>
           </Pressable> : null}
-          {p.onOpen ? <Ionicons name="chevron-forward" size={15} color={colors.textMuted} /> : null}
         </View>
       </>}
     </Pressable>;
   }
+  const hasQuickActions = !!(p.onChat || p.onOpen);
   const body = <>
     <View style={stale !== null ? { opacity: 0.45 } : undefined}><AliasAvatar alias={agent.alias} size={36} /></View>
     <View style={{ flex: 1, minWidth: 0, gap: spacing.xs }}>
       <Text testID={`agent-org-agent-${agent.nodeId}-label`} numberOfLines={1} style={{ color: colors.text, fontSize: typeScale.body, fontWeight: '500' }}>{agent.alias}</Text>
       <Text numberOfLines={1} style={styles.note}>{subtitle}</Text>
     </View>
-    {p.onOpen ? <Ionicons name="chevron-forward" size={16} color={colors.textMuted} /> : null}
+    {hasQuickActions ? (
+      <View style={styles.phoneRowActions}>
+        {p.onChat ? <Pressable testID={`agent-org-chat-${agent.nodeId}`} accessibilityRole="button" accessibilityLabel={t('agentOrg.messageAgent', { name: agent.alias })} onPress={e => { e.stopPropagation?.(); p.onChat!(); }}
+          style={({ pressed }) => [styles.rowChatActionPhone, pressed && { opacity: 0.8 }]}>
+          <Ionicons name="chatbubble-ellipses-outline" size={13} color={colors.accent} />
+          <Text style={styles.rowChatActionText}>{t('agentOrg.message')}</Text>
+        </Pressable> : null}
+        {p.onOpen ? <Pressable testID={`agent-org-manage-${agent.nodeId}`} accessibilityRole="button" accessibilityLabel={t('agentOrg.manageAgent', { name: agent.alias })} onPress={e => { e.stopPropagation?.(); p.onOpen!(); }}
+          style={({ pressed }) => [styles.rowManageActionPhone, pressed && { backgroundColor: colors.rowActive }]}>
+          <Text style={styles.rowManageActionText}>{t('agentOrg.manage')}</Text>
+        </Pressable> : null}
+      </View>
+    ) : null}
   </>;
   // 手机「组织」页:整行可点 → 节点页(和桌面整页一致);设置里那一页不传 onOpen,仍是静态行。
   if (p.onOpen) return <Pressable testID={`agent-org-agent-${agent.nodeId}`} accessibilityRole="button" accessibilityLabel={t('agentOrg.openAgent', { name: agent.alias })} onPress={p.onOpen}
@@ -1188,9 +1226,16 @@ const makeStyles = () => StyleSheet.create({
   agentRowFill: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, minHeight: 48, paddingHorizontal: spacing.sm, borderRadius: radius.item },
   folderBadge: { width: 30, height: 30, borderRadius: radius.pill, backgroundColor: colors.subtleFill, alignItems: 'center', justifyContent: 'center' },
   liveDot: { position: 'absolute', right: -1, bottom: -1, width: 10, height: 10, borderRadius: radius.pill, borderWidth: 2, borderColor: colors.card },
-  ownerCol: { maxWidth: 140, flexShrink: 1, color: colors.textMuted, fontSize: typeScale.small, textAlign: 'right' },
-  rowActionSlot: { width: 112, alignItems: 'flex-end' },
-  moveButton: { flexDirection: 'row', alignItems: 'center', gap: 4, height: 28, paddingHorizontal: spacing.sm, borderRadius: radius.item },
+  ownerCol: { maxWidth: 120, flexShrink: 1, color: colors.textMuted, fontSize: typeScale.small, textAlign: 'right' },
+  rowActionSlot: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 6, flexShrink: 0 },
+  rowChatAction: { flexDirection: 'row', alignItems: 'center', gap: 4, height: 28, paddingHorizontal: 10, borderRadius: radius.item, backgroundColor: colors.tonalBg, flexShrink: 0 },
+  rowChatActionText: { color: colors.accent, fontSize: typeScale.small, fontWeight: '500' },
+  rowManageAction: { flexDirection: 'row', alignItems: 'center', gap: 4, height: 28, paddingHorizontal: 10, borderRadius: radius.item, backgroundColor: colors.subtleFill, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.border, flexShrink: 0 },
+  rowManageActionText: { color: colors.textSecondary, fontSize: typeScale.small, fontWeight: '500' },
+  phoneRowActions: { flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 },
+  rowChatActionPhone: { flexDirection: 'row', alignItems: 'center', gap: 3, minHeight: 30, paddingHorizontal: 9, borderRadius: radius.item, backgroundColor: colors.tonalBg, flexShrink: 0 },
+  rowManageActionPhone: { flexDirection: 'row', alignItems: 'center', gap: 3, minHeight: 30, paddingHorizontal: 9, borderRadius: radius.item, backgroundColor: colors.subtleFill, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.border, flexShrink: 0 },
+  moveButton: { flexDirection: 'row', alignItems: 'center', gap: 4, height: 28, paddingHorizontal: spacing.sm, borderRadius: radius.item, flexShrink: 0 },
   toolbar: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: spacing.sm, padding: spacing.md, borderBottomWidth: 1, borderBottomColor: colors.border },
   toolbarContext: { flexGrow: 1, flexShrink: 1, minWidth: 160, gap: spacing.xs },
   compactAction: { ...buttonStyle('secondary'), height: 'auto', minHeight: 44, maxWidth: '100%', flexDirection: 'row', gap: spacing.xs, paddingHorizontal: spacing.sm, paddingVertical: spacing.xs, flexShrink: 1 },

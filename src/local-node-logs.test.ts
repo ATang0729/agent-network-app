@@ -7,6 +7,10 @@ import {
   LOCAL_LOGS_PAGE_LINES,
   canUseLocalNodeLogs,
   clearCachedLogTails,
+  listAuthorizedLocalNodes,
+  localNodeLogsScope,
+  mergeOfflineAuthorizedSessions,
+  normalizeAuthorizedLocalNodes,
   normalizeLocalLogLines,
   normalizeLocalLogPage,
   peekCachedLogTail,
@@ -15,8 +19,11 @@ import {
   readNodeLogDirect,
   rememberCachedLogTail,
   rememberNodeIdForAlias,
+  replaceAuthorizedNodeIdsForScope,
+  resolveAuthorizedNodeIdForAlias,
   watchLocalNodeLogs,
 } from './local-node-logs';
+import type { Session } from './api';
 
 let pass = 0, total = 0;
 const ck = (name: string, cond: boolean, extra = '') => {
@@ -62,6 +69,52 @@ const ck = (name: string, cond: boolean, extra = '') => {
   ck('不同账号 key 绝不串读缓存', peekCachedLogTail('acctB|n_1|a|all|') === null);
   rememberNodeIdForAlias('scopeA', '节点甲', 'n_a');
   ck('离线节点 id 按账号 scope 记忆且隔离', peekNodeIdForAlias('scopeA', '节点甲') === 'n_a' && peekNodeIdForAlias('scopeB', '节点甲') === null);
+
+  // 跨账号/跨网络 scope 隔离且绝不含明文 token
+  const scopeA = localNodeLogsScope({ serverUrl: 'https://hub.example', token: 'utok_secret_user_A', networkId: 'net_1', username: 'alice' });
+  const scopeB = localNodeLogsScope({ serverUrl: 'https://hub.example', token: 'utok_secret_user_B', networkId: 'net_1', username: 'bob' });
+  const scopeNet2 = localNodeLogsScope({ serverUrl: 'https://hub.example', token: 'utok_secret_user_A', networkId: 'net_2', username: 'alice' });
+  ck('localNodeLogsScope 按账号与网络严格隔离且不含明文 token',
+    scopeA !== scopeB && scopeA !== scopeNet2 && !scopeA.includes('utok_secret_user_A') && !scopeB.includes('utok_secret_user_B'));
+
+  // 刷新权威授权列表时收回已移除节点，且绝不污染其他账号
+  rememberNodeIdForAlias(scopeA, '节点甲', 'n_a');
+  rememberNodeIdForAlias(scopeA, '节点乙', 'n_b');
+  rememberNodeIdForAlias(scopeB, '节点甲', 'n_other');
+  replaceAuthorizedNodeIdsForScope(scopeA, [{ alias: '节点甲', nodeId: 'n_a' }]);
+  ck('replaceAuthorizedNodeIdsForScope 收回已取消可见性的节点且不污染其他账号',
+    peekNodeIdForAlias(scopeA, '节点甲') === 'n_a'
+    && peekNodeIdForAlias(scopeA, '节点乙') === null
+    && peekNodeIdForAlias(scopeB, '节点甲') === 'n_other');
+
+  // 冷启动断网合并本机已授权节点列表
+  const authNodes = normalizeAuthorizedLocalNodes({
+    op: 'authorized_nodes',
+    nodes: [
+      { node_id: 'n_home', alias: '本机甲' },
+      { node_id: 'n_proj', alias: '项目乙' },
+      { node_id: '', alias: 'bad' },
+    ],
+  });
+  ck('normalizeAuthorizedLocalNodes 过滤脏项并保留合法 alias→nodeId',
+    authNodes.length === 2 && authNodes[0].alias === '本机甲' && authNodes[1].nodeId === 'n_proj');
+  const mergedOffline = mergeOfflineAuthorizedSessions(
+    [{ alias: '本机甲', status: 'offline' } as Session],
+    authNodes,
+  );
+  ck('mergeOfflineAuthorizedSessions 补全已有会话 node_id 并追加冷启动本机已授权离线节点',
+    mergedOffline.length === 2
+    && mergedOffline[0].node_id === 'n_home'
+    && mergedOffline[1].alias === '项目乙'
+    && mergedOffline[1].node_id === 'n_proj'
+    && mergedOffline[1].status === 'offline');
+
+  // 非 Tauri 环境冷启动辅助接口静默返回空
+  const nonTauriList = await listAuthorizedLocalNodes({ serverUrl: 'https://hub.example', token: 'utok_test', networkId: 'net_1' });
+  const nonTauriId = await resolveAuthorizedNodeIdForAlias({ serverUrl: 'https://hub.example', token: 'utok_test', networkId: 'net_1' }, '本机甲');
+  ck('非 Tauri 环境 listAuthorizedLocalNodes / resolveAuthorizedNodeIdForAlias 静默返回空',
+    nonTauriList.length === 0 && nonTauriId === null);
+
   clearCachedLogTails();
 }
 
@@ -105,6 +158,7 @@ const ck = (name: string, cond: boolean, extra = '') => {
 // 4. 安全与体验红线（源码守护）
 {
   const bridge = readFileSync(new URL('./local-node-logs.ts', import.meta.url), 'utf8');
+  const agents = readFileSync(new URL('./AgentsScreen.tsx', import.meta.url), 'utf8');
   const detail = readFileSync(new URL('./NodeDetailScreen.tsx', import.meta.url), 'utf8');
   const rail = readFileSync(new URL('./ChatToolRail.tsx', import.meta.url), 'utf8');
   const section = readFileSync(new URL('./NodeLogsSection.tsx', import.meta.url), 'utf8');
@@ -126,13 +180,20 @@ const ck = (name: string, cond: boolean, extra = '') => {
     && !section.includes('本机文件监听') && !section.includes('node-logs-source-switch')
     && !section.includes('node-logs-direct-mark')
     && section.includes('节点离线了，下面是它这台电脑上的日志'));
-  ck('NodeDetailScreen 断网错误态仍可凭离线缓存 node_id 查看日志',
-    detail.includes('testID="node-detail-offline-logs"') && detail.includes('peekNodeIdForAlias'));
-  ck('Rust 侧强制 anet 根目录 canonicalize 禁逃逸 + Hub 可见节点双重核验 + watcher 上限 8 + 先脱敏后过滤 + 共享脱敏样例',
+  ck('NodeDetailScreen 与 AgentsScreen 支持冷启动断网从 Rust 持久化离线授权恢复节点与日志',
+    detail.includes('testID="node-detail-offline-logs"')
+    && detail.includes('resolveAuthorizedNodeIdForAlias')
+    && detail.includes('syncAuthorizedLocalNodes')
+    && agents.includes('listAuthorizedLocalNodes')
+    && agents.includes('mergeOfflineAuthorizedSessions')
+    && agents.includes('syncAuthorizedLocalNodes'));
+  ck('Rust 侧强制 anet 根目录 canonicalize 禁逃逸 + Hub 可见节点双重核验 + 冷启动持久化列表 + watcher 上限 8 + 先脱敏后过滤 + 共享脱敏样例',
     rustLogs.includes('starts_with(canonical_root)')
     && rustLogs.includes('file_type().is_symlink()')
     && rustLogs.includes('ensure_hub_authorized')
     && rustLogs.includes('authorize_with_outcome')
+    && rustLogs.includes('ListAuthorized')
+    && rustLogs.includes('list_authorized_local_nodes_in_grants')
     && rustLogs.includes('MAX_ACTIVE_WATCHES: usize = 8')
     && rustLogs.includes('log-redaction-fixtures.json')
     && rustLogs.includes('line.text = verified.redactor.redact(&line.text);'));

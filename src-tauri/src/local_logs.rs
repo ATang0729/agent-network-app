@@ -141,6 +141,19 @@ pub enum ReadNodeLogRequest {
     WatchStop {
         watch_id: String,
     },
+    ListAuthorized {
+        server_url: String,
+        token: String,
+        network_id: Option<String>,
+        #[serde(default)]
+        refresh: Option<bool>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AuthorizedLocalNode {
+    pub node_id: String,
+    pub alias: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -162,6 +175,9 @@ pub enum ReadNodeLogResponse {
     },
     WatchStopped {
         watch_id: String,
+    },
+    AuthorizedNodes {
+        nodes: Vec<AuthorizedLocalNode>,
     },
 }
 
@@ -185,6 +201,7 @@ struct VerifiedNode {
     root_dir: PathBuf,
     node_dir: PathBuf,
     log_dir: PathBuf,
+    config_alias: Option<String>,
     redactor: LocalLogRedactor,
 }
 
@@ -579,6 +596,13 @@ fn verify_confined_config(candidate_cfg: &Path, canonical_root: &Path, expected_
         }
     }
 
+    let config_alias = obj
+        .get("alias")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
     let mut secrets = Vec::new();
     collect_config_secrets(obj, &mut secrets);
     collect_secrets_env(&canonical_dir, canonical_root, &mut secrets);
@@ -587,6 +611,7 @@ fn verify_confined_config(candidate_cfg: &Path, canonical_root: &Path, expected_
         root_dir: canonical_root.to_path_buf(),
         node_dir: canonical_dir,
         log_dir,
+        config_alias,
         redactor: LocalLogRedactor::new(secrets),
     })
 }
@@ -680,9 +705,26 @@ fn resolve_local_node_by_id(
 // ── 双重核验：Hub 当前登录用户可见节点校验 + 断网受限授权缓存 ──
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubVisibleNode {
+    pub node_id: String,
+    pub alias: Option<String>,
+    pub hub_config_path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HubVisibilityOutcome {
-    Visible { hub_config_path: Option<String> },
+    Visible {
+        alias: Option<String>,
+        hub_config_path: Option<String>,
+    },
     NotVisible,
+    Unauthorized,
+    NetworkError,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HubNodesListOutcome {
+    Visible(Vec<HubVisibleNode>),
     Unauthorized,
     NetworkError,
 }
@@ -700,6 +742,8 @@ fn auth_scope_fingerprint(server_url: &str, token: &str, network_id: Option<&str
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct GrantEntry {
     verified_at: u64,
+    #[serde(default)]
+    alias: Option<String>,
     #[serde(default)]
     hub_config_path: Option<String>,
 }
@@ -784,26 +828,25 @@ static HUB_VERIFY_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .unwrap_or_else(|_| reqwest::Client::new())
 });
 
-/// Rust 侧亲自向 Hub 校验：当前登录用户（`token`）是否能看到目标 `node_id`（并获取 Hub 上报的 config_path）。
-async fn query_hub_node_visibility(
+/// Rust 侧亲自向 Hub 拉取当前登录用户（`token`）可见的全部节点（含 `node_id` / `alias` / `config_path`）。
+async fn query_hub_visible_nodes(
     server_url: &str,
     token: &str,
     network_id: Option<&str>,
-    node_id: &str,
-) -> HubVisibilityOutcome {
+) -> HubNodesListOutcome {
     let trimmed_token = token.trim();
     if trimmed_token.is_empty() {
-        return HubVisibilityOutcome::Unauthorized;
+        return HubNodesListOutcome::Unauthorized;
     }
     let Ok(base) = reqwest::Url::parse(server_url.trim()) else {
-        return HubVisibilityOutcome::NetworkError;
+        return HubNodesListOutcome::NetworkError;
     };
     if !matches!(base.scheme(), "http" | "https") {
-        return HubVisibilityOutcome::Unauthorized;
+        return HubNodesListOutcome::Unauthorized;
     }
     let mut url = match base.join("api/nodes") {
         Ok(u) => u,
-        Err(_) => return HubVisibilityOutcome::NetworkError,
+        Err(_) => return HubNodesListOutcome::NetworkError,
     };
     if let Some(net) = network_id.map(str::trim).filter(|s| !s.is_empty()) {
         url.query_pairs_mut().append_pair("network_id", net);
@@ -817,40 +860,77 @@ async fn query_hub_node_visibility(
         .await
     {
         Ok(r) => r,
-        Err(_) => return HubVisibilityOutcome::NetworkError,
+        Err(_) => return HubNodesListOutcome::NetworkError,
     };
 
     let status = resp.status().as_u16();
     if status == 401 || status == 403 {
-        return HubVisibilityOutcome::Unauthorized;
+        return HubNodesListOutcome::Unauthorized;
     }
     if !resp.status().is_success() {
-        return HubVisibilityOutcome::NetworkError;
+        return HubNodesListOutcome::NetworkError;
     }
     let Ok(body) = resp.json::<serde_json::Value>().await else {
-        return HubVisibilityOutcome::NetworkError;
+        return HubNodesListOutcome::NetworkError;
     };
-    let found = body
-        .get("nodes")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| {
-            arr.iter()
-                .find(|item| item.get("node_id").and_then(|v| v.as_str()) == Some(node_id))
-        });
-    if let Some(item) = found {
+    let Some(arr) = body.get("nodes").and_then(|v| v.as_array()) else {
+        return HubNodesListOutcome::NetworkError;
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(node_id) = item
+            .get("node_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let alias = item
+            .get("alias")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let hub_config_path = item
             .get("config_path")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        HubVisibilityOutcome::Visible { hub_config_path }
-    } else {
-        HubVisibilityOutcome::NotVisible
+        out.push(HubVisibleNode {
+            node_id: node_id.to_owned(),
+            alias,
+            hub_config_path,
+        });
+    }
+    HubNodesListOutcome::Visible(out)
+}
+
+/// Rust 侧亲自向 Hub 校验：当前登录用户（`token`）是否能看到目标 `node_id`（并获取 Hub 上报的 alias 与 config_path）。
+async fn query_hub_node_visibility(
+    server_url: &str,
+    token: &str,
+    network_id: Option<&str>,
+    node_id: &str,
+) -> HubVisibilityOutcome {
+    match query_hub_visible_nodes(server_url, token, network_id).await {
+        HubNodesListOutcome::Visible(nodes) => {
+            if let Some(item) = nodes.into_iter().find(|n| n.node_id == node_id) {
+                HubVisibilityOutcome::Visible {
+                    alias: item.alias,
+                    hub_config_path: item.hub_config_path,
+                }
+            } else {
+                HubVisibilityOutcome::NotVisible
+            }
+        }
+        HubNodesListOutcome::Unauthorized => HubVisibilityOutcome::Unauthorized,
+        HubNodesListOutcome::NetworkError => HubVisibilityOutcome::NetworkError,
     }
 }
 
-/// 执行双重核验里的 Hub 可见性判定，并维护按用户指纹隔离的断网授权缓存：
+/// 执行双重核验里的 Hub 可见性判定，并维护按用户指纹隔离的断网授权缓存（含 alias → node_id 与 config_path）：
 /// 返回 `Some(hub_config_path)` 表示允许访问，返回 `None` 表示拒绝。
 fn authorize_with_outcome(
     grants: &mut PersistedGrants,
@@ -860,15 +940,23 @@ fn authorize_with_outcome(
     outcome: HubVisibilityOutcome,
 ) -> Option<Option<String>> {
     match outcome {
-        HubVisibilityOutcome::Visible { hub_config_path } => {
-            grants.scopes.entry(scope.to_owned()).or_default().insert(
+        HubVisibilityOutcome::Visible {
+            alias,
+            hub_config_path,
+        } => {
+            let scope_map = grants.scopes.entry(scope.to_owned()).or_default();
+            let prev = scope_map.get(node_id).cloned();
+            let merged_alias = alias.or_else(|| prev.as_ref().and_then(|p| p.alias.clone()));
+            let merged_cfg = hub_config_path.or_else(|| prev.as_ref().and_then(|p| p.hub_config_path.clone()));
+            scope_map.insert(
                 node_id.to_owned(),
                 GrantEntry {
                     verified_at: now_secs,
-                    hub_config_path: hub_config_path.clone(),
+                    alias: merged_alias,
+                    hub_config_path: merged_cfg.clone(),
                 },
             );
-            Some(hub_config_path)
+            Some(merged_cfg)
         }
         HubVisibilityOutcome::NotVisible => {
             if let Some(m) = grants.scopes.get_mut(scope) {
@@ -882,6 +970,90 @@ fn authorize_with_outcome(
         }
         HubVisibilityOutcome::NetworkError => offline_grant(grants, scope, node_id, now_secs),
     }
+}
+
+/// 用 Hub `/api/nodes` 权威清单同步当前账号/网络作用域的离线授权缓存：
+/// - `Visible(nodes)`：写入全部可见节点（`node_id` / `alias` / `config_path`），并立即剔除已收回可见性的旧节点；
+/// - `Unauthorized`：清空整个作用域授权；
+/// - `NetworkError`：保留现有未过期的离线授权。
+fn sync_grants_with_hub_list(
+    grants: &mut PersistedGrants,
+    scope: &str,
+    now_secs: u64,
+    outcome: HubNodesListOutcome,
+) {
+    match outcome {
+        HubNodesListOutcome::Visible(nodes) => {
+            let prev_scope = grants.scopes.remove(scope).unwrap_or_default();
+            let mut next_scope = HashMap::with_capacity(nodes.len());
+            for item in nodes {
+                let prev = prev_scope.get(&item.node_id);
+                let alias = item
+                    .alias
+                    .or_else(|| prev.and_then(|p| p.alias.clone()));
+                let hub_config_path = item
+                    .hub_config_path
+                    .or_else(|| prev.and_then(|p| p.hub_config_path.clone()));
+                next_scope.insert(
+                    item.node_id,
+                    GrantEntry {
+                        verified_at: now_secs,
+                        alias,
+                        hub_config_path,
+                    },
+                );
+            }
+            grants.scopes.insert(scope.to_owned(), next_scope);
+        }
+        HubNodesListOutcome::Unauthorized => {
+            grants.scopes.remove(scope);
+        }
+        HubNodesListOutcome::NetworkError => {}
+    }
+}
+
+/// 列出当前账号/网络作用域下**已有有效离线授权且在本机可核验定位**的节点（含项目目录节点与 `~/.anet` 节点）。
+/// 绝不暴露无离线授权或其他账号/网络的本机节点。
+fn list_authorized_local_nodes_in_grants(
+    grants: &PersistedGrants,
+    scope: &str,
+    now_secs: u64,
+    home: Option<&Path>,
+) -> Vec<AuthorizedLocalNode> {
+    let Some(scope_map) = grants.scopes.get(scope) else {
+        return Vec::new();
+    };
+    let mut best_by_alias: HashMap<String, (u64, String)> = HashMap::new();
+    for (node_id, entry) in scope_map {
+        if now_secs.saturating_sub(entry.verified_at) > OFFLINE_GRANT_TTL_SECS {
+            continue;
+        }
+        let Some(verified) = resolve_local_node_by_id(node_id, entry.hub_config_path.as_deref(), home) else {
+            continue;
+        };
+        let Some(alias) = entry
+            .alias
+            .clone()
+            .or(verified.config_alias)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let replace = match best_by_alias.get(&alias) {
+            None => true,
+            Some((prev_ts, prev_id)) => entry.verified_at > *prev_ts || (entry.verified_at == *prev_ts && node_id < prev_id),
+        };
+        if replace {
+            best_by_alias.insert(alias, (entry.verified_at, node_id.clone()));
+        }
+    }
+    let mut out: Vec<AuthorizedLocalNode> = best_by_alias
+        .into_iter()
+        .map(|(alias, (_ts, node_id))| AuthorizedLocalNode { node_id, alias })
+        .collect();
+    out.sort_by(|a, b| a.alias.cmp(&b.alias).then_with(|| a.node_id.cmp(&b.node_id)));
+    out
 }
 
 async fn ensure_hub_authorized(
@@ -1513,6 +1685,37 @@ pub async fn read_node_log(
             stop_watch_inner(&watch_id);
             Ok(ReadNodeLogResponse::WatchStopped { watch_id })
         }
+        ReadNodeLogRequest::ListAuthorized {
+            server_url,
+            token,
+            network_id,
+            refresh,
+        } => {
+            if token.trim().is_empty() || server_url.trim().is_empty() {
+                return Ok(ReadNodeLogResponse::AuthorizedNodes { nodes: Vec::new() });
+            }
+            let scope = auth_scope_fingerprint(&server_url, &token, network_id.as_deref());
+            if refresh == Some(true) {
+                let outcome = query_hub_visible_nodes(&server_url, &token, network_id.as_deref()).await;
+                let nodes = with_grant_cache(home.as_deref(), |grants, _| {
+                    let now = now_epoch_secs();
+                    sync_grants_with_hub_list(grants, &scope, now, outcome);
+                    list_authorized_local_nodes_in_grants(grants, &scope, now, home.as_deref())
+                });
+                return Ok(ReadNodeLogResponse::AuthorizedNodes { nodes });
+            }
+            let nodes = {
+                let mut guard = GRANT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                let grants = guard.get_or_insert_with(|| {
+                    grant_cache_path(home.as_deref())
+                        .as_deref()
+                        .map(load_grants_from_disk)
+                        .unwrap_or_default()
+                });
+                list_authorized_local_nodes_in_grants(grants, &scope, now_epoch_secs(), home.as_deref())
+            };
+            Ok(ReadNodeLogResponse::AuthorizedNodes { nodes })
+        }
         ReadNodeLogRequest::Read {
             node_id,
             server_url,
@@ -1703,13 +1906,14 @@ mod tests {
         // 断网时从未授权过的隐藏节点依然拒绝
         assert!(authorize_with_outcome(&mut grants, &scope_user_a, "n_hidden", t0 + 10, HubVisibilityOutcome::NetworkError).is_none());
 
-        // 2. 用户 A 看得到的节点：Hub 返回 Visible → 放行并记录授权缓存（含 Hub 上报的 config_path）
+        // 2. 用户 A 看得到的节点：Hub 返回 Visible → 放行并记录授权缓存（含 Hub 上报的 alias 与 config_path）
         let ok = authorize_with_outcome(
             &mut grants,
             &scope_user_a,
             "n_mine",
             t0,
             HubVisibilityOutcome::Visible {
+                alias: Some("mine".into()),
                 hub_config_path: Some("/work/custom/.anet/nodes/mine/config.json".into()),
             },
         );
@@ -1987,6 +2191,7 @@ mod tests {
             "n_proj_1",
             1_700_000_000,
             HubVisibilityOutcome::Visible {
+                alias: Some("a".into()),
                 hub_config_path: Some(proj_cfg_str.clone()),
             },
         )
@@ -2054,5 +2259,101 @@ mod tests {
                 "must reject Hub config_path with symlink .anet dir"
             );
         }
+    }
+
+    #[test]
+    fn cold_start_offline_persists_alias_node_id_isolates_accounts_and_revokes() {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+
+        // 本机 3 个节点：1 个在 ~/.anet（已授权），1 个在 home 外项目目录（已授权），1 个在 ~/.anet（未授权）
+        let (_cfg_home, logs_home) = write_home_node(home.path(), "home-a", "n_home_a", "ntok_home_secret_123");
+        fs::write(logs_home.join("2026-12-05.log"), "[12:00:00] [INFO ] [home-a] home log ok\n").unwrap();
+        let (_cfg_unauth, _logs_unauth) = write_home_node(home.path(), "secret-unauth", "n_unauth", "ntok_unauth_123");
+
+        let proj_dir = workspace.path().join("myproj").join(".anet").join("nodes").join("proj-a");
+        fs::create_dir_all(proj_dir.join("logs")).unwrap();
+        let proj_cfg = proj_dir.join("config.json");
+        fs::write(&proj_cfg, r#"{"node_id":"n_proj_a","alias":"proj-a"}"#).unwrap();
+        fs::write(proj_dir.join("logs").join("2026-12-05.log"), "[12:01:00] [ERROR] [proj-a] cold start crash\n").unwrap();
+
+        let scope_user_a = auth_scope_fingerprint("https://hub.example", "utok_user_a", Some("net_1"));
+        let scope_user_b = auth_scope_fingerprint("https://hub.example", "utok_user_b", Some("net_1"));
+        let scope_other_net = auth_scope_fingerprint("https://hub.example", "utok_user_a", Some("net_2"));
+        let t0 = 1_700_000_000u64;
+
+        // 1. 在线同步：用户 A 可见 home-a 与 proj-a，落盘持久化
+        let cache_file = grant_cache_path(Some(home.path())).unwrap();
+        let mut grants = PersistedGrants::default();
+        sync_grants_with_hub_list(
+            &mut grants,
+            &scope_user_a,
+            t0,
+            HubNodesListOutcome::Visible(vec![
+                HubVisibleNode {
+                    node_id: "n_home_a".into(),
+                    alias: Some("home-a".into()),
+                    hub_config_path: None,
+                },
+                HubVisibleNode {
+                    node_id: "n_proj_a".into(),
+                    alias: Some("proj-a".into()),
+                    hub_config_path: Some(proj_cfg.to_string_lossy().into_owned()),
+                },
+                HubVisibleNode {
+                    node_id: "n_remote_only".into(),
+                    alias: Some("remote-b".into()),
+                    hub_config_path: None,
+                },
+            ]),
+        );
+        save_grants_to_disk(&cache_file, &grants);
+
+        // 2. 模拟 App 冷启动 + Hub 不可达：从磁盘重新加载，绝不依赖内存缓存
+        let mut cold_grants = load_grants_from_disk(&cache_file);
+        sync_grants_with_hub_list(&mut cold_grants, &scope_user_a, t0 + 300, HubNodesListOutcome::NetworkError);
+        let listed = list_authorized_local_nodes_in_grants(&cold_grants, &scope_user_a, t0 + 300, Some(home.path()));
+        assert_eq!(
+            listed,
+            vec![
+                AuthorizedLocalNode { node_id: "n_home_a".into(), alias: "home-a".into() },
+                AuthorizedLocalNode { node_id: "n_proj_a".into(), alias: "proj-a".into() },
+            ],
+            "must list only authorized local nodes (both ~/.anet and project-dir), excluding unauth & remote"
+        );
+        // 通过冷启动拿到的 node_id 能直接离线读出项目目录日志
+        let cached_proj_cfg = authorize_with_outcome(&mut cold_grants, &scope_user_a, "n_proj_a", t0 + 300, HubVisibilityOutcome::NetworkError)
+            .expect("proj-a must remain authorized offline");
+        let verified_proj = resolve_local_node_by_id("n_proj_a", cached_proj_cfg.as_deref(), Some(home.path())).unwrap();
+        let read_proj = read_verified_node_chunked(&verified_proj, &LocalLogFilter::from_raw(Some(50), None, None, None), None);
+        assert!(read_proj.lines[0].text.contains("cold start crash"));
+
+        // 3. 换账号 / 换网络：绝不继承用户 A 的 alias→node_id 或节点列表
+        assert!(list_authorized_local_nodes_in_grants(&cold_grants, &scope_user_b, t0 + 300, Some(home.path())).is_empty());
+        assert!(list_authorized_local_nodes_in_grants(&cold_grants, &scope_other_net, t0 + 300, Some(home.path())).is_empty());
+
+        // 4. 收回 proj-a 可见性后落盘，再次冷启动断网：proj-a 不再出现
+        sync_grants_with_hub_list(
+            &mut cold_grants,
+            &scope_user_a,
+            t0 + 600,
+            HubNodesListOutcome::Visible(vec![HubVisibleNode {
+                node_id: "n_home_a".into(),
+                alias: Some("home-a".into()),
+                hub_config_path: None,
+            }]),
+        );
+        save_grants_to_disk(&cache_file, &cold_grants);
+        let reloaded = load_grants_from_disk(&cache_file);
+        let after_revoke = list_authorized_local_nodes_in_grants(&reloaded, &scope_user_a, t0 + 900, Some(home.path()));
+        assert_eq!(
+            after_revoke,
+            vec![AuthorizedLocalNode { node_id: "n_home_a".into(), alias: "home-a".into() }]
+        );
+
+        // 5. Token 失效（401/403）：整个作用域授权立刻清空
+        let mut unauth_grants = reloaded;
+        sync_grants_with_hub_list(&mut unauth_grants, &scope_user_a, t0 + 1000, HubNodesListOutcome::Unauthorized);
+        assert!(list_authorized_local_nodes_in_grants(&unauth_grants, &scope_user_a, t0 + 1010, Some(home.path())).is_empty());
     }
 }

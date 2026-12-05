@@ -2,14 +2,17 @@
 // @ts-expect-error app tsconfig 不带 node 类型; 运行时由 bun 提供。
 import { readFileSync } from 'node:fs';
 import {
+  AUTH_SYNC_THROTTLE_MS,
   LOCAL_LOGS_COMMAND,
   LOCAL_LOGS_INITIAL_LINES,
   LOCAL_LOGS_PAGE_LINES,
   canUseLocalNodeLogs,
   clearCachedLogTails,
+  consumeAuthSyncSlot,
   listAuthorizedLocalNodes,
   localNodeLogsScope,
   mergeOfflineAuthorizedSessions,
+  nodeIdSetFingerprint,
   normalizeAuthorizedLocalNodes,
   normalizeLocalLogLines,
   normalizeLocalLogPage,
@@ -114,6 +117,30 @@ const ck = (name: string, cond: boolean, extra = '') => {
   const nonTauriId = await resolveAuthorizedNodeIdForAlias({ serverUrl: 'https://hub.example', token: 'utok_test', networkId: 'net_1' }, '本机甲');
   ck('非 Tauri 环境 listAuthorizedLocalNodes / resolveAuthorizedNodeIdForAlias 静默返回空',
     nonTauriList.length === 0 && nonTauriId === null);
+
+  // 离线授权同步节流：10 分钟 + 节点 ID 集合变化立刻同步，不给 Hub 加常驻负载
+  clearCachedLogTails();
+  ck('AUTH_SYNC_THROTTLE_MS = 10 分钟（600_000ms）', AUTH_SYNC_THROTTLE_MS === 10 * 60_000);
+  ck('nodeIdSetFingerprint 忽略顺序、空值与重复项',
+    nodeIdSetFingerprint(['n_2', 'n_1', null, 'n_1', '']) === nodeIdSetFingerprint(['n_1', 'n_2']));
+  const t0 = 1_700_000_000_000;
+  ck('首次同步立刻放行', consumeAuthSyncSlot(scopeA, t0, { nodeIds: ['n_1', 'n_2'], source: 'sessions' }) === true);
+  ck('10 分钟内同集合（乱序）跳过，不重复拉 /api/nodes',
+    consumeAuthSyncSlot(scopeA, t0 + 30_000, { nodeIds: ['n_2', 'n_1'], source: 'sessions' }) === false
+    && consumeAuthSyncSlot(scopeA, t0 + 9 * 60_000, { nodeIds: ['n_1', 'n_2'], source: 'sessions' }) === false);
+  ck('同账号 10 分钟内首次切到 nodes 数据源建立基线不双拉',
+    consumeAuthSyncSlot(scopeA, t0 + 35_000, { nodeIds: ['n_1', 'n_2', 'n_reg'], source: 'nodes' }) === false);
+  ck('节点集合新增节点 → 10 分钟内立刻触发同步',
+    consumeAuthSyncSlot(scopeA, t0 + 60_000, { nodeIds: ['n_1', 'n_2', 'n_3'], source: 'sessions' }) === true);
+  ck('新增触发后同集合继续节流',
+    consumeAuthSyncSlot(scopeA, t0 + 90_000, { nodeIds: ['n_1', 'n_2', 'n_3'], source: 'sessions' }) === false);
+  ck('节点集合删除节点 → 10 分钟内立刻触发同步',
+    consumeAuthSyncSlot(scopeA, t0 + 120_000, { nodeIds: ['n_1', 'n_3'], source: 'sessions' }) === true);
+  ck('满 10 分钟无变化后再次放行一次并重置计时',
+    consumeAuthSyncSlot(scopeA, t0 + 120_000 + AUTH_SYNC_THROTTLE_MS - 1, { nodeIds: ['n_1', 'n_3'], source: 'sessions' }) === false
+    && consumeAuthSyncSlot(scopeA, t0 + 120_000 + AUTH_SYNC_THROTTLE_MS, { nodeIds: ['n_1', 'n_3'], source: 'sessions' }) === true);
+  ck('切换账号 scopeB 独立放行，不受 scopeA 节流影响',
+    consumeAuthSyncSlot(scopeB, t0 + 125_000, { nodeIds: ['n_x'], source: 'sessions' }) === true);
 
   clearCachedLogTails();
 }

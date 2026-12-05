@@ -378,7 +378,9 @@ export default function NodeDetailScreen({
         setNode(list.find(candidate => candidate.alias === alias) ?? null);
         setKnownNames(list.flatMap(item => [item.alias, item.node_name ?? ''].map(value => value.trim()).filter(Boolean)));
         setNodeListState('loaded');
-        if (canUseLocalNodeLogs()) void syncAuthorizedLocalNodes(cfg);
+        if (canUseLocalNodeLogs()) {
+          void syncAuthorizedLocalNodes(cfg, { nodeIds: list.map(item => item.node_id), source: 'nodes' });
+        }
       })
       .catch(() => setNodeListState('failed'));
     try {

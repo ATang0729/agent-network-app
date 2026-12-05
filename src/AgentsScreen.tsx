@@ -535,8 +535,10 @@ export default function AgentsScreen({
       setFailed(false);
       // Persist for the next cold start's stale-while-revalidate paint.
       saveSessionsCache(next, cfg.profileId);
-      // 桌面端在线时静默同步本账号+网络的离线日志授权缓存（alias → node_id + config_path），供冷启动断网直读。
-      if (canUseLocalNodeLogs()) void syncAuthorizedLocalNodes(cfg);
+      // 桌面端在线时静默同步本账号+网络的离线日志授权缓存（10 分钟节流，节点 ID 集合变化立刻同步），供冷启动断网直读。
+      if (canUseLocalNodeLogs()) {
+        void syncAuthorizedLocalNodes(cfg, { nodeIds: next.map(s => s.node_id), source: 'sessions' });
+      }
     } catch {
       /* keep last good list; on desktop cold-start offline, surface locally authorized nodes from Rust cache */
       if (canUseLocalNodeLogs()) {

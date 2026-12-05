@@ -75,8 +75,49 @@ const TAIL_CACHE_MAX = 24;
 const tailCache = new Map<string, CachedLogView>();
 const NODE_ID_CACHE_MAX = 64;
 const nodeIdCache = new Map<string, string>();
-const AUTH_SYNC_THROTTLE_MS = 30_000;
+export const AUTH_SYNC_THROTTLE_MS = 10 * 60_000;
 const lastAuthSyncByScope = new Map<string, number>();
+const lastAuthNodeSetBySource = new Map<string, string>();
+
+export function nodeIdSetFingerprint(nodeIds: readonly (string | null | undefined)[]): string {
+  const uniq = new Set<string>();
+  for (const raw of nodeIds) {
+    const id = typeof raw === 'string' ? raw.trim() : '';
+    if (id) uniq.add(id);
+  }
+  return Array.from(uniq).sort().join('\0');
+}
+
+/**
+ * 判断当前是否需要触发一次离线授权同步（纯判定 + 记录状态，供单测直接验证）：
+ * - 该账号作用域首次同步：立即触发；
+ * - 距上次同步满 10 分钟（AUTH_SYNC_THROTTLE_MS）：触发；
+ * - 同源列表里的 node_id 集合发生变化（新增或删除任意节点）：立刻触发；
+ * - 其余情况跳过，避免给 Hub 增加常驻 `/api/nodes` 轮询负载。
+ */
+export function consumeAuthSyncSlot(
+  scope: string,
+  now: number,
+  opts?: { nodeIds?: readonly (string | null | undefined)[]; source?: 'sessions' | 'nodes' },
+): boolean {
+  if (!scope) return false;
+  const sourceKey = opts?.nodeIds !== undefined ? `${scope}|${opts.source ?? 'nodes'}` : null;
+  const nextSet = opts?.nodeIds !== undefined ? nodeIdSetFingerprint(opts.nodeIds) : null;
+  const prevSet = sourceKey !== null ? lastAuthNodeSetBySource.get(sourceKey) : undefined;
+  const prevAt = lastAuthSyncByScope.get(scope);
+
+  const setChanged = sourceKey !== null && prevSet !== undefined && prevSet !== nextSet;
+  const throttleElapsed = prevAt === undefined || now - prevAt >= AUTH_SYNC_THROTTLE_MS;
+
+  if (sourceKey !== null && nextSet !== null) {
+    lastAuthNodeSetBySource.set(sourceKey, nextSet);
+  }
+  if (!setChanged && !throttleElapsed) {
+    return false;
+  }
+  lastAuthSyncByScope.set(scope, now);
+  return true;
+}
 
 function hashScopeToken(raw: string): string {
   // FNV-1a 32-bit x2（非可逆短指纹，避免内存 key 出现明文 token，同时按账号严格隔离）
@@ -123,6 +164,7 @@ export function clearCachedLogTails(): void {
   tailCache.clear();
   nodeIdCache.clear();
   lastAuthSyncByScope.clear();
+  lastAuthNodeSetBySource.clear();
 }
 
 export function rememberNodeIdForAlias(cfgScope: string, alias: string, nodeId: string | null | undefined): void {
@@ -305,16 +347,18 @@ export async function listAuthorizedLocalNodes(
   }
 }
 
-/** 在线态静默同步当前账号的离线授权（同作用域 30s 节流，避免频繁打 Hub）。 */
+/**
+ * 在线态静默同步当前账号的离线授权：
+ * - 同作用域 10 分钟（AUTH_SYNC_THROTTLE_MS）节流，避免给 Hub 增加常驻 `/api/nodes` 负载；
+ * - 列表里节点 ID 集合发生变化（新增或删掉）时立刻同步一次。
+ */
 export async function syncAuthorizedLocalNodes(
   cfg: Pick<HubConfig, 'serverUrl' | 'token' | 'networkId'> & { profileId?: string; username?: string },
+  opts?: { nodeIds?: readonly (string | null | undefined)[]; source?: 'sessions' | 'nodes'; now?: number },
 ): Promise<AuthorizedLocalNode[]> {
   if (!canUseLocalNodeLogs() || !cfg.serverUrl.trim() || !cfg.token.trim()) return [];
   const scope = localNodeLogsScope(cfg);
-  const now = Date.now();
-  const prev = lastAuthSyncByScope.get(scope) ?? 0;
-  if (now - prev < AUTH_SYNC_THROTTLE_MS) return [];
-  lastAuthSyncByScope.set(scope, now);
+  if (!consumeAuthSyncSlot(scope, opts?.now ?? Date.now(), opts)) return [];
   return listAuthorizedLocalNodes(cfg, { refresh: true });
 }
 

@@ -109,6 +109,7 @@ import ScopedSecretsSection from './ScopedSecretsSection';
 import NodeFilesSection from './NodeFilesSection';
 import NodeSchedulesSection from './NodeSchedulesSection';
 import NodeLogsSection from './NodeLogsSection';
+import { canUseLocalNodeLogs, peekNodeIdForAlias, rememberNodeIdForAlias } from './local-node-logs';
 import NodePermissionSection from './NodePermissionSection';
 import { canShowPermissionSection } from './node-permission-model';
 import { pointerUi } from './pointer-ui';
@@ -496,6 +497,12 @@ export default function NodeDetailScreen({
     </View>
   );
 
+  const cfgScope = `${cfg.profileId ?? ''}|${cfg.serverUrl}|${cfg.networkId ?? ''}`;
+  const onlineNodeId = state.kind === 'ready' ? (node?.node_id ?? state.session.node_id ?? null) : null;
+  useEffect(() => {
+    if (onlineNodeId) rememberNodeIdForAlias(cfgScope, alias, onlineNodeId);
+  }, [cfgScope, alias, onlineNodeId]);
+
   if (state.kind === 'loading') {
     return (
       <View style={styles.root}>
@@ -508,6 +515,33 @@ export default function NodeDetailScreen({
   }
 
   if (state.kind === 'error') {
+    const offlineNodeId = canUseLocalNodeLogs() ? peekNodeIdForAlias(cfgScope, alias) : null;
+    if (offlineNodeId) {
+      const offlineSession = { alias, status: 'offline', node_id: offlineNodeId } as Session;
+      return (
+        <View style={styles.root} testID="node-detail-offline-logs">
+          {header}
+          <View style={{ flex: 1, minHeight: 0, padding: spacing.lg, gap: spacing.md }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexWrap: 'wrap' }}>
+              <Text style={{ color: colors.text, fontSize: 16, fontWeight: '600' }}>{alias}</Text>
+              <Text style={{ color: colors.textMuted, fontSize: 12, flex: 1 }} numberOfLines={1}>
+                网络暂不可用，当前仍可直接查看运行日志
+              </Text>
+              <Pressable
+                style={({ pressed }) => [styles.retryBtn, { marginTop: 0, paddingVertical: 6, paddingHorizontal: 14 }, pressed && { opacity: 0.7 }]}
+                onPress={async () => {
+                  setState({ kind: 'loading' });
+                  void load();
+                }}
+              >
+                <Text style={styles.retryBtnText}>重试连接</Text>
+              </Pressable>
+            </View>
+            <NodeLogsSection cfg={cfg} alias={alias} nodeId={offlineNodeId} session={offlineSession} pointer={pointerUi(desktop)} />
+          </View>
+        </View>
+      );
+    }
     return (
       <View style={styles.root}>
         {header}
@@ -1047,8 +1081,8 @@ export default function NodeDetailScreen({
     if (section === 'logs') return (
       <View style={{ flex: 1, minHeight: 0 }}>
         <SectionTitle title="运行日志" />
-        {/* 节点自己的 agent-node 运行日志末尾(只读;节点上脱敏、hub 读后即删;同机桌面端优先本机直连)。 */}
-        <NodeLogsSection cfg={cfg} alias={alias} node={rulesTarget} nodeId={node?.node_id ?? s.node_id ?? null} configPath={node?.config_path ?? null} projectDir={s.project_dir ?? null} session={s} pointer={pointerUi(desktop)} />
+        {/* 节点自己的 agent-node 运行日志末尾(只读;桌面端自动同机直连,非同机静默回退远程)。 */}
+        <NodeLogsSection cfg={cfg} alias={alias} node={rulesTarget} nodeId={node?.node_id ?? s.node_id ?? null} session={s} pointer={pointerUi(desktop)} />
       </View>
     );
     if (section === 'tasks') return (

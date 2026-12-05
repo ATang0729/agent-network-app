@@ -118,7 +118,7 @@ export default function ChatToolRail({ cfg, alias, session, state, setState, doc
             ) : null}
             {active === 'skills' ? <NodeSkillsSection cfg={cfg} alias={alias} session={realSession ?? stubSession} /> : null}
             {active === 'files' && realSession ? <NodeFilesSection cfg={cfg} alias={alias} session={realSession} /> : null}
-            {active === 'logs' && realSession ? <NodeLogsSection cfg={cfg} alias={alias} nodeId={realSession.node_id ?? null} projectDir={realSession.project_dir ?? null} session={realSession} pointer /> : null}
+            {active === 'logs' && realSession ? <NodeLogsSection cfg={cfg} alias={alias} nodeId={realSession.node_id ?? null} session={realSession} pointer /> : null}
             {(active === 'files' || active === 'logs') && !realSession ? (
               <Text style={{ color: colors.textMuted, fontSize: typeScale.small, lineHeight: 18 }} testID="chat-tool-need-session">
                 这个会话还没有节点状态（或节点已离线），拿不到{active === 'files' ? '文件' : '日志'}。

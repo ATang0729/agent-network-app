@@ -1,49 +1,57 @@
 //! 桌面端同机节点日志本机直连（#5987）：
 //!
-//! 1. **安全同机核验**：绝不接受前端传入任意文件路径，也不单靠 hostname 猜测。
-//!    仅接受合法 `config.json`（规范化路径、防符号链接、≤ 64 KiB）且文件内 `node_id` 与请求严格一致；
-//!    支持 `config_path`（来自 Hub `/api/nodes`）、`project_dir` 提示与本机 `~/.anet` 目录兜底。
-//! 2. **受控日志集合**：仅开放已核验 `config.json` 同级 `logs/`（非符号链接）下的
-//!    `YYYY-MM-DD.log`（无日期日志时回退最新 `start-*.log`），与 `agent-node/src/runtime/node-logs.ts` 口径一致。
-//! 3. **零轮询实时跟随**：基于 `notify` crate 的 OS 原生文件系统事件（macOS FSEvents / Windows
-//!    ReadDirectoryChangesW / Linux inotify）按字节偏移增量读取并通过 Tauri Event 推送，
-//!    支持跨零点日期日志切换与关闭/切节点时干净释放 watcher。
-//! 4. **同口径凭据脱敏**：屏蔽 `ntok_` / `utok_` / `atok_` / `Bearer` / `Authorization` / JWT /
-//!    常见厂商密钥 / `TOKEN|KEY|SECRET|PASSWORD` 赋值以及该节点 `config.json` 与 `secrets.env` 中的已知凭据值；
-//!    `level` / `grep` 过滤严格在脱敏后执行，避免 grep 成为凭据探测神谕。
+//! 安全与体验硬约束：
+//! 1. **单一专用命令，前端零路径参数**：仅暴露 `read_node_log(req)`，前端严禁传路径。
+//!    Rust 侧仅在受控 anet 节点根目录下按 `node_id` 推导目标目录，且 `canonicalize` 后必须仍位于该根目录内
+//!    （彻底阻断 `../` 路径穿越与软链逃逸）。
+//! 2. **同机双重核验**：本机节点目录存在匹配 `node_id` 的 `config.json` **且**该 `node_id` 在 Hub 返回的
+//!    当前登录用户可见节点列表中；看不到的节点即使本机有日志也绝不返回。断网时仅允许当前登录用户此前经 Hub
+//!    核验过的节点使用受限本地授权缓存（按 `sha256(server_url|token|network_id)` 严格隔离）。
+//! 3. **Rust 侧统一脱敏**：复用 `agent-node`（`credential-redaction.ts` + `node-logs.ts`）同口径凭据脱敏规则，
+//!    读出字节即脱敏，`level` / `grep` 过滤严格在脱敏后执行。
+//! 4. **尾部按块分页 + OS 原生零轮询监听**：大日志只读尾部 256 KiB 分块，向上翻页按字节游标 `cursor` 增量前翻，
+//!    绝不一次读全文件；实时跟随使用 `notify` crate（macOS FSEvents / Windows ReadDirectoryChangesW / Linux inotify）
+//!    按字节偏移增量推 Tauri Event，支持跨零点切换与关闭释放。
 
 use chrono::{Local, NaiveDate, NaiveTime, TimeZone};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use regex::{Captures, Regex};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
-    path::{Component, Path, PathBuf},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, LazyLock, Mutex,
     },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::Emitter;
 
-pub const LOCAL_LOGS_DEFAULT_LINES: usize = 2_000;
+pub const LOCAL_LOGS_DEFAULT_LINES: usize = 500;
 pub const LOCAL_LOGS_MAX_LINES: usize = 20_000;
 pub const LOCAL_LOGS_GREP_MAX: usize = 200;
-/// 单文件最大尾部读取字节（16 MiB，突破 Hub 768 KB 限制同时防止异常大文件 OOM）。
-pub const LOCAL_LOGS_TAIL_READ_BYTES: u64 = 16 * 1024 * 1024;
-/// 本地翻页最多向前扫描最近 14 天的日期日志。
+/// 单次尾部/翻页默认读取块大小（256 KiB），避免大文件一次全读。
+pub const LOCAL_LOGS_CHUNK_BYTES: u64 = 256 * 1024;
+/// 单次调用在有过滤条件时最多向后扫描的字节上限（2 MiB）。
+pub const LOCAL_LOGS_MAX_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+/// 最多向前覆盖最近 14 天的日期日志。
 pub const LOCAL_LOGS_MAX_DATED_FILES: usize = 14;
 /// 单行最长字符数（与 agent-node node-logs.ts 对齐）。
 pub const LOGS_LINE_MAX_CHARS: usize = 4_000;
 pub const LOG_REDACTED: &str = "[REDACTED]";
+
 const MAX_CONFIG_JSON_BYTES: u64 = 64 * 1024;
 const MAX_SECRETS_ENV_BYTES: u64 = 256 * 1024;
 const MAX_SCAN_ENTRIES: usize = 128;
 const MAX_ACTIVE_WATCHES: usize = 16;
+const ONLINE_VERIFY_TTL_SECS: u64 = 30;
+const OFFLINE_GRANT_TTL_SECS: u64 = 7 * 24 * 3600;
+const HUB_VERIFY_TIMEOUT_MS: u64 = 3_000;
 const LOCAL_LOGS_EVENT_NAME: &str = "local-node-logs-event";
 
 static LINE_RE: LazyLock<Regex> =
@@ -54,12 +62,19 @@ static START_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^start-.*\.log$
 static SECRET_KEY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)token|key|secret|password|passwd|pwd").unwrap());
 
-// ── 脱敏正则（与 agent-node/src/runtime/node-logs.ts 逐项对齐）──
+// ── 脱敏正则（复用 agent-node credential-redaction.ts + node-logs.ts 同一套规则）──
 const SECRET_KEY_WORD: &str =
     r"(?:token|secret|password|passwd|pwd|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?key|key)";
 
 static RE_COMMHUB_TOK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(ntok|utok|atok)_[A-Za-z0-9_-]+").unwrap());
+static RE_GH_CLASSIC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bghp_[A-Za-z0-9]{36}\b").unwrap());
+static RE_GH_FINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b").unwrap());
+static RE_SLACK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bxox[abprs]-[A-Za-z0-9-]{20,}\b").unwrap());
+static RE_AWS_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b").unwrap());
+static RE_CONN_URI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^\s:@/]+:[^@\s/]+@[^\s"'<>]+"#).unwrap()
+});
 static RE_AUTH_DQUOTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)(["']?authorization["']?\s*[:=]\s*)"(?:\\.|[^"\\\r\n])*""#).unwrap());
 static RE_AUTH_SQUOTE: LazyLock<Regex> =
@@ -72,7 +87,7 @@ static RE_BEARER: LazyLock<Regex> =
 static RE_JWT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}").unwrap());
 static RE_VENDOR_SK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:sk|xai|gsk)[-_][A-Za-z0-9_-]{16,}").unwrap());
+    LazyLock::new(|| Regex::new(r"\b(?:sk-(?:ant-)?|xai-|gsk_)[A-Za-z0-9_-]{16,}").unwrap());
 static RE_AIZA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bAIza[0-9A-Za-z_-]{30,}").unwrap());
 static RE_KV_DQUOTE: LazyLock<Regex> = LazyLock::new(|| {
     let key = format!(r"[A-Za-z0-9_.-]*{SECRET_KEY_WORD}[A-Za-z0-9_.-]*");
@@ -99,27 +114,55 @@ pub struct LocalLogLine {
     pub key: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct LocalLogProbeResult {
-    pub matched: bool,
-    pub has_logs_dir: bool,
-    pub files: Vec<String>,
+/// 单一专用命令 `read_node_log` 的入参：严格不含任何文件路径字段。
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ReadNodeLogRequest {
+    Read {
+        node_id: String,
+        server_url: String,
+        token: String,
+        network_id: Option<String>,
+        lines: Option<usize>,
+        cursor: Option<u64>,
+        level: Option<String>,
+        grep: Option<String>,
+        since_ts: Option<i64>,
+    },
+    WatchStart {
+        watch_id: String,
+        node_id: String,
+        server_url: String,
+        token: String,
+        network_id: Option<String>,
+        level: Option<String>,
+        grep: Option<String>,
+    },
+    WatchStop {
+        watch_id: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct LocalLogsTailResult {
-    pub files: Vec<String>,
-    pub lines: Vec<LocalLogLine>,
-    pub truncated: bool,
-    pub matched: usize,
-    pub now_ts: i64,
-    pub local: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct LocalLogsWatchStarted {
-    pub watch_id: String,
-    pub files: Vec<String>,
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ReadNodeLogResponse {
+    Read {
+        matched: bool,
+        files: Vec<String>,
+        lines: Vec<LocalLogLine>,
+        truncated: bool,
+        matched_count: usize,
+        has_more: bool,
+        next_cursor: Option<u64>,
+        now_ts: i64,
+    },
+    WatchStarted {
+        watch_id: String,
+        files: Vec<String>,
+    },
+    WatchStopped {
+        watch_id: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -139,6 +182,7 @@ enum LocalLogsEventPayload {
 
 #[derive(Clone, Debug)]
 struct VerifiedNode {
+    root_dir: PathBuf,
     node_dir: PathBuf,
     log_dir: PathBuf,
     redactor: LocalLogRedactor,
@@ -214,7 +258,6 @@ impl LocalLogRedactor {
             }
         }
         let mut known_values: Vec<String> = uniq.into_iter().collect();
-        // 先替换更长的凭据，避免短串误伤长串。
         known_values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         Self { known_values }
     }
@@ -229,6 +272,11 @@ impl LocalLogRedactor {
         text = RE_COMMHUB_TOK
             .replace_all(&text, |caps: &Captures| format!("{}_{LOG_REDACTED}", &caps[1]))
             .into_owned();
+        text = RE_GH_CLASSIC.replace_all(&text, LOG_REDACTED).into_owned();
+        text = RE_GH_FINE.replace_all(&text, LOG_REDACTED).into_owned();
+        text = RE_SLACK.replace_all(&text, LOG_REDACTED).into_owned();
+        text = RE_AWS_KEY.replace_all(&text, LOG_REDACTED).into_owned();
+        text = RE_CONN_URI.replace_all(&text, LOG_REDACTED).into_owned();
         text = RE_AUTH_DQUOTE
             .replace_all(&text, |caps: &Captures| format!("{}\"{LOG_REDACTED}\"", &caps[1]))
             .into_owned();
@@ -312,6 +360,13 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn validate_node_id(raw: &str) -> Result<&str, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -341,16 +396,6 @@ fn is_config_json_name(path: &Path) -> bool {
     }
 }
 
-fn has_parent_dir_component(path: &Path) -> bool {
-    path.components().any(|c| matches!(c, Component::ParentDir))
-}
-
-fn is_symlink_path(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(true)
-}
-
 fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
@@ -377,8 +422,14 @@ fn collect_config_secrets(obj: &serde_json::Map<String, serde_json::Value>, out:
     }
 }
 
-fn collect_secrets_env(node_dir: &Path, out: &mut Vec<String>) {
+fn collect_secrets_env(node_dir: &Path, root_dir: &Path, out: &mut Vec<String>) {
     let secrets_path = node_dir.join("secrets.env");
+    let Ok(canonical) = fs::canonicalize(&secrets_path) else {
+        return;
+    };
+    if !canonical.starts_with(root_dir) {
+        return;
+    }
     let Some(raw) = read_bounded_utf8(&secrets_path, MAX_SECRETS_ENV_BYTES) else {
         return;
     };
@@ -403,79 +454,86 @@ fn collect_secrets_env(node_dir: &Path, out: &mut Vec<String>) {
     }
 }
 
-/// 严格校验一个候选 `config.json`：
-/// - 必须是绝对路径、无 `..`、文件名必须是 `config.json`；
-/// - `config.json` 与其父目录均不能是符号链接；
-/// - `config.json` 为合法 JSON 对象且 `node_id` 与请求严格相等；
-/// - 若同级 `logs/` 已存在，必须为非符号链接目录。
-fn verify_candidate_config(candidate: &Path, expected_node_id: &str) -> Option<VerifiedNode> {
-    if !candidate.is_absolute() || has_parent_dir_component(candidate) || !is_config_json_name(candidate) {
+/// 严格在受控 `canonical_root` 下校验单个候选 `config.json`：
+/// - `config.json`、其父目录均非符号链接；
+/// - `canonicalize` 后仍严格位于 `canonical_root` 之内（彻底防 `../` 和软链逃逸）；
+/// - 文件内 JSON `node_id` 与请求完全一致；
+/// - 若同级 `logs/` 存在，必须非符号链接且 `canonicalize` 后仍在 `canonical_root` 之内。
+fn verify_confined_config(candidate_cfg: &Path, canonical_root: &Path, expected_node_id: &str) -> Option<VerifiedNode> {
+    if !is_config_json_name(candidate_cfg) {
         return None;
     }
-    if is_symlink_path(candidate) {
+    let cfg_meta = fs::symlink_metadata(candidate_cfg).ok()?;
+    if cfg_meta.file_type().is_symlink() || !cfg_meta.is_file() {
         return None;
     }
-    let parent = candidate.parent()?;
+    let parent = candidate_cfg.parent()?;
     let parent_meta = fs::symlink_metadata(parent).ok()?;
     if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
         return None;
     }
     let canonical_dir = fs::canonicalize(parent).ok()?;
-    let canonical_cfg = fs::canonicalize(candidate).ok()?;
-    if canonical_cfg.parent()? != canonical_dir.as_path() || !is_config_json_name(&canonical_cfg) {
+    let canonical_cfg = fs::canonicalize(candidate_cfg).ok()?;
+    if !canonical_dir.starts_with(canonical_root)
+        || !canonical_cfg.starts_with(canonical_root)
+        || canonical_cfg.parent()? != canonical_dir.as_path()
+        || !is_config_json_name(&canonical_cfg)
+    {
         return None;
     }
 
     let raw = read_bounded_utf8(&canonical_cfg, MAX_CONFIG_JSON_BYTES)?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let obj = parsed.as_object()?;
-    let file_node_id = obj.get("node_id").and_then(|v| v.as_str())?;
-    if file_node_id != expected_node_id {
+    if obj.get("node_id").and_then(|v| v.as_str())? != expected_node_id {
         return None;
     }
 
     let log_dir = canonical_dir.join("logs");
     if let Ok(meta) = fs::symlink_metadata(&log_dir) {
-        // 安全红线：logs 指向符号链接或非目录时整条拒绝，防止符号链接越界读任意文件。
         if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        let canonical_logs = fs::canonicalize(&log_dir).ok()?;
+        if !canonical_logs.starts_with(canonical_root) || !canonical_logs.starts_with(&canonical_dir) {
             return None;
         }
     }
 
     let mut secrets = Vec::new();
     collect_config_secrets(obj, &mut secrets);
-    collect_secrets_env(&canonical_dir, &mut secrets);
+    collect_secrets_env(&canonical_dir, canonical_root, &mut secrets);
 
     Some(VerifiedNode {
+        root_dir: canonical_root.to_path_buf(),
         node_dir: canonical_dir,
         log_dir,
         redactor: LocalLogRedactor::new(secrets),
     })
 }
 
-fn scan_nodes_root_for_node_id(nodes_root: &Path, expected_node_id: &str, alias_hint: Option<&str>) -> Option<VerifiedNode> {
+fn scan_confined_nodes_root(nodes_root: &Path, expected_node_id: &str) -> Option<VerifiedNode> {
     let root_meta = fs::symlink_metadata(nodes_root).ok()?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
         return None;
     }
-    // 优先试 alias 同名子目录（仍必须通过 config.json node_id 精确校验），再有限扫描其余子目录。
-    if let Some(alias) = alias_hint.map(str::trim).filter(|a| !a.is_empty() && !a.contains('/') && !a.contains('\\') && *a != "." && *a != "..") {
-        let hinted = nodes_root.join(alias).join("config.json");
-        if let Some(v) = verify_candidate_config(&hinted, expected_node_id) {
-            return Some(v);
-        }
+    let canonical_root = fs::canonicalize(nodes_root).ok()?;
+    // 优先直查 <root>/<node_id>/config.json，再有限扫描其余直接子目录。
+    let direct = canonical_root.join(expected_node_id).join("config.json");
+    if let Some(v) = verify_confined_config(&direct, &canonical_root, expected_node_id) {
+        return Some(v);
     }
-    let entries = fs::read_dir(nodes_root).ok()?;
+    let entries = fs::read_dir(&canonical_root).ok()?;
     for entry in entries.flatten().take(MAX_SCAN_ENTRIES) {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        let child = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&child) else {
             continue;
         };
         if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
-        let cfg_path = path.join("config.json");
-        if let Some(v) = verify_candidate_config(&cfg_path, expected_node_id) {
+        let cfg_path = child.join("config.json");
+        if let Some(v) = verify_confined_config(&cfg_path, &canonical_root, expected_node_id) {
             return Some(v);
         }
     }
@@ -489,69 +547,270 @@ fn home_dir() -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
-fn resolve_verified_node_with_home(
-    node_id: &str,
-    config_path: Option<&str>,
-    project_dir: Option<&str>,
-    alias: Option<&str>,
-    home: Option<&Path>,
-) -> Option<VerifiedNode> {
+/// 仅从受控的本机 `~/.anet` 节点根目录中按 `node_id` 推导节点目录（绝不接受任何前端传入路径）。
+fn resolve_local_node_by_id(node_id: &str, home: Option<&Path>) -> Option<VerifiedNode> {
     let node_id = validate_node_id(node_id).ok()?;
-
-    // 1. 首选 Hub 上报的 config_path（强校验 config.json + 非软链 + node_id 一致）
-    if let Some(raw_cfg) = config_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let cand = PathBuf::from(raw_cfg);
-        if let Some(verified) = verify_candidate_config(&cand, node_id) {
-            return Some(verified);
-        }
+    let home = home?;
+    let anet = home.join(".anet");
+    let anet_meta = fs::symlink_metadata(&anet).ok()?;
+    if anet_meta.file_type().is_symlink() || !anet_meta.is_dir() {
+        return None;
     }
+    let canonical_anet = fs::canonicalize(&anet).ok()?;
 
-    // 2. 次选 session 上报的 project_dir/.anet/nodes/*/config.json（如聊天右侧工具栏未带 config_path 时）
-    if let Some(raw_proj) = project_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        let proj = PathBuf::from(raw_proj);
-        if proj.is_absolute() && !has_parent_dir_component(&proj) {
-            let nodes_root = proj.join(".anet").join("nodes");
-            if let Some(verified) = scan_nodes_root_for_node_id(&nodes_root, node_id, alias) {
+    let roots = [
+        canonical_anet.join("nodes"),
+        canonical_anet.join("app").join("local-daemon").join(".anet").join("nodes"),
+        canonical_anet
+            .join("app")
+            .join("local-daemon")
+            .join("home")
+            .join(".anet")
+            .join("nodes"),
+    ];
+    for root in roots {
+        if let Some(verified) = scan_confined_nodes_root(&root, node_id) {
+            if verified.node_dir.starts_with(&canonical_anet) {
                 return Some(verified);
             }
         }
     }
-
-    // 3. 本机 ~/.anet 常见目录兜底（严格按 config.json 内 node_id 核验）
-    if let Some(home) = home {
-        let anet = home.join(".anet");
-        let roots = [
-            anet.join("nodes"),
-            anet.join("app").join("local-daemon").join(".anet").join("nodes"),
-            anet.join("app").join("local-daemon").join("home").join(".anet").join("nodes"),
-        ];
-        for root in roots {
-            if let Some(verified) = scan_nodes_root_for_node_id(&root, node_id, alias) {
-                return Some(verified);
-            }
-        }
-        let root_cfg = anet.join("config.json");
-        if let Some(verified) = verify_candidate_config(&root_cfg, node_id) {
-            return Some(verified);
-        }
-    }
-
-    None
+    // 兼容单节点直接落在 ~/.anet/config.json 的布局（仍严格约束在 ~/.anet 内）
+    let root_cfg = canonical_anet.join("config.json");
+    verify_confined_config(&root_cfg, &canonical_anet, node_id)
 }
 
-fn resolve_verified_node(
+// ── 双重核验：Hub 当前登录用户可见节点校验 + 断网受限授权缓存 ──
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HubVisibilityOutcome {
+    Visible,
+    NotVisible,
+    Unauthorized,
+    NetworkError,
+}
+
+fn auth_scope_fingerprint(server_url: &str, token: &str, network_id: Option<&str>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(server_url.trim().trim_end_matches('/').as_bytes());
+    hasher.update(b"|");
+    hasher.update(token.trim().as_bytes());
+    hasher.update(b"|");
+    hasher.update(network_id.unwrap_or("").trim().as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct PersistedGrants {
+    /// scope_fingerprint -> (node_id -> verified_at_epoch_secs)
+    scopes: HashMap<String, HashMap<String, u64>>,
+}
+
+static GRANT_CACHE: LazyLock<Mutex<Option<PersistedGrants>>> = LazyLock::new(|| Mutex::new(None));
+
+fn grant_cache_path(home: Option<&Path>) -> Option<PathBuf> {
+    Some(home?.join(".anet").join("app").join("local-log-grants.json"))
+}
+
+fn load_grants_from_disk(path: &Path) -> PersistedGrants {
+    let Some(raw) = read_bounded_utf8(path, 256 * 1024) else {
+        return PersistedGrants::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_grants_to_disk(path: &Path, grants: &PersistedGrants) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let Ok(bytes) = serde_json::to_vec(grants) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(mut f) = File::create(&tmp) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        if f.write_all(&bytes).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+fn with_grant_cache<R>(home: Option<&Path>, f: impl FnOnce(&mut PersistedGrants, bool) -> R) -> R {
+    let path = grant_cache_path(home);
+    let mut guard = GRANT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let grants = guard.get_or_insert_with(|| {
+        path.as_deref()
+            .map(load_grants_from_disk)
+            .unwrap_or_default()
+    });
+    let res = f(grants, path.is_some());
+    if let Some(ref p) = path {
+        save_grants_to_disk(p, grants);
+    }
+    res
+}
+
+fn has_fresh_online_grant(grants: &PersistedGrants, scope: &str, node_id: &str, now_secs: u64) -> bool {
+    grants
+        .scopes
+        .get(scope)
+        .and_then(|m| m.get(node_id))
+        .map(|&ts| now_secs.saturating_sub(ts) <= ONLINE_VERIFY_TTL_SECS)
+        .unwrap_or(false)
+}
+
+fn has_offline_grant(grants: &PersistedGrants, scope: &str, node_id: &str, now_secs: u64) -> bool {
+    grants
+        .scopes
+        .get(scope)
+        .and_then(|m| m.get(node_id))
+        .map(|&ts| now_secs.saturating_sub(ts) <= OFFLINE_GRANT_TTL_SECS)
+        .unwrap_or(false)
+}
+
+static HUB_VERIFY_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(HUB_VERIFY_TIMEOUT_MS))
+        .timeout(Duration::from_millis(HUB_VERIFY_TIMEOUT_MS))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
+
+/// Rust 侧亲自向 Hub 校验：当前登录用户（`token`）是否能看到目标 `node_id`。
+async fn query_hub_node_visibility(
+    server_url: &str,
+    token: &str,
+    network_id: Option<&str>,
     node_id: &str,
-    config_path: Option<&str>,
-    project_dir: Option<&str>,
-    alias: Option<&str>,
-) -> Option<VerifiedNode> {
-    let home = home_dir();
-    resolve_verified_node_with_home(node_id, config_path, project_dir, alias, home.as_deref())
+) -> HubVisibilityOutcome {
+    let trimmed_token = token.trim();
+    if trimmed_token.is_empty() {
+        return HubVisibilityOutcome::Unauthorized;
+    }
+    let Ok(base) = reqwest::Url::parse(server_url.trim()) else {
+        return HubVisibilityOutcome::NetworkError;
+    };
+    if !matches!(base.scheme(), "http" | "https") {
+        return HubVisibilityOutcome::Unauthorized;
+    }
+    let mut url = match base.join("api/nodes") {
+        Ok(u) => u,
+        Err(_) => return HubVisibilityOutcome::NetworkError,
+    };
+    if let Some(net) = network_id.map(str::trim).filter(|s| !s.is_empty()) {
+        url.query_pairs_mut().append_pair("network_id", net);
+    }
+
+    let resp = match HUB_VERIFY_CLIENT
+        .get(url)
+        .bearer_auth(trimmed_token)
+        .header("Accept", "application/json")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return HubVisibilityOutcome::NetworkError,
+    };
+
+    let status = resp.status().as_u16();
+    if status == 401 || status == 403 {
+        return HubVisibilityOutcome::Unauthorized;
+    }
+    if !resp.status().is_success() {
+        return HubVisibilityOutcome::NetworkError;
+    }
+    let Ok(body) = resp.json::<serde_json::Value>().await else {
+        return HubVisibilityOutcome::NetworkError;
+    };
+    let visible = body
+        .get("nodes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .any(|item| item.get("node_id").and_then(|v| v.as_str()) == Some(node_id))
+        })
+        .unwrap_or(false);
+    if visible {
+        HubVisibilityOutcome::Visible
+    } else {
+        HubVisibilityOutcome::NotVisible
+    }
 }
 
-// ── 日志文件枚举与解析 ──
+/// 执行双重核验里的 Hub 可见性判定，并维护按用户指纹隔离的断网授权缓存：
+/// - 在线 30s 内已核验过直接放行（翻页零额外 Hub 请求）；
+/// - Hub 返回 Visible → 刷新授权并放行；
+/// - Hub 返回 NotVisible / Unauthorized → 撤销缓存并拒绝（看不到的节点本机有日志也不给）；
+/// - Hub 断网不可达 → 仅当该登录用户此前已被 Hub 核验过该 node_id 时放行（支持断网/崩掉查日志）。
+fn authorize_with_outcome(
+    grants: &mut PersistedGrants,
+    scope: &str,
+    node_id: &str,
+    now_secs: u64,
+    outcome: HubVisibilityOutcome,
+) -> bool {
+    match outcome {
+        HubVisibilityOutcome::Visible => {
+            grants
+                .scopes
+                .entry(scope.to_owned())
+                .or_default()
+                .insert(node_id.to_owned(), now_secs);
+            true
+        }
+        HubVisibilityOutcome::NotVisible => {
+            if let Some(m) = grants.scopes.get_mut(scope) {
+                m.remove(node_id);
+            }
+            false
+        }
+        HubVisibilityOutcome::Unauthorized => {
+            grants.scopes.remove(scope);
+            false
+        }
+        HubVisibilityOutcome::NetworkError => has_offline_grant(grants, scope, node_id, now_secs),
+    }
+}
 
-fn is_safe_regular_log_file(log_dir: &Path, name: &str) -> Option<(PathBuf, fs::Metadata)> {
+async fn ensure_hub_authorized(
+    server_url: &str,
+    token: &str,
+    network_id: Option<&str>,
+    node_id: &str,
+    home: Option<&Path>,
+) -> bool {
+    if token.trim().is_empty() || server_url.trim().is_empty() {
+        return false;
+    }
+    let scope = auth_scope_fingerprint(server_url, token, network_id);
+    let now = now_epoch_secs();
+    let fresh = {
+        let mut guard = GRANT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let grants = guard.get_or_insert_with(|| {
+            grant_cache_path(home)
+                .as_deref()
+                .map(load_grants_from_disk)
+                .unwrap_or_default()
+        });
+        has_fresh_online_grant(grants, &scope, node_id, now)
+    };
+    if fresh {
+        return true;
+    }
+
+    let outcome = query_hub_node_visibility(server_url, token, network_id, node_id).await;
+    with_grant_cache(home, |grants, _| {
+        authorize_with_outcome(grants, &scope, node_id, now_epoch_secs(), outcome)
+    })
+}
+
+// ── 日志文件枚举与尾部按块分页读取（绝不一次读全文件）──
+
+fn is_safe_regular_log_file(log_dir: &Path, root_dir: &Path, name: &str) -> Option<(PathBuf, fs::Metadata)> {
     if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
         return None;
     }
@@ -566,19 +825,27 @@ fn is_safe_regular_log_file(log_dir: &Path, name: &str) -> Option<(PathBuf, fs::
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
-    Some((full, meta))
+    let canonical = fs::canonicalize(&full).ok()?;
+    if !canonical.starts_with(root_dir) || canonical.parent()? != log_dir {
+        return None;
+    }
+    Some((canonical, meta))
 }
 
-/// 枚举 `log_dir` 下允许读取的日志文件（旧 → 新），与 `agent-node/src/runtime/node-logs.ts` 同口径：
-/// 优先 `YYYY-MM-DD.log`（最多保留最近 `max_dated` 个）；若没有任何日期日志，回退最新 `start-*.log`。
-pub fn list_allowed_log_files(log_dir: &Path, max_dated: usize) -> Vec<String> {
+pub fn list_allowed_log_files(log_dir: &Path, root_dir: &Path, max_dated: usize) -> Vec<String> {
     let Ok(dir_meta) = fs::symlink_metadata(log_dir) else {
         return Vec::new();
     };
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return Vec::new();
     }
-    let Ok(entries) = fs::read_dir(log_dir) else {
+    let Ok(canonical_dir) = fs::canonicalize(log_dir) else {
+        return Vec::new();
+    };
+    if !canonical_dir.starts_with(root_dir) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&canonical_dir) else {
         return Vec::new();
     };
     let mut dated: Vec<String> = Vec::new();
@@ -587,7 +854,7 @@ pub fn list_allowed_log_files(log_dir: &Path, max_dated: usize) -> Vec<String> {
         let Some(name) = entry.file_name().to_str().map(|s| s.to_owned()) else {
             continue;
         };
-        let Some((_full, meta)) = is_safe_regular_log_file(log_dir, &name) else {
+        let Some((_full, meta)) = is_safe_regular_log_file(&canonical_dir, root_dir, &name) else {
             continue;
         };
         if DATED_RE.is_match(&name) {
@@ -616,7 +883,6 @@ fn parse_file_utc_date(file_name: &str) -> Option<(i32, u32, u32)> {
     Some((y, m, d))
 }
 
-/// 日期日志文件名是 UTC 日期，行首时间是本机时区 HH:MM:SS（对齐 agent-node/src/runtime/node-logs.ts）。
 fn line_timestamp(file_utc_date: Option<(i32, u32, u32)>, hh: u32, mm: u32, ss: u32) -> Option<i64> {
     let (y, m, d) = file_utc_date?;
     let base_date = NaiveDate::from_ymd_opt(y, m, d)?;
@@ -659,32 +925,32 @@ struct ParseCarry {
     prev_level: Option<String>,
 }
 
-/// 解析一段 UTF-8 日志切片，保留字节偏移 key `<file>:<offset>`；若 `drop_first_partial` 为真（从文件中间读），丢弃首半行。
 fn parse_log_chunk(
     file_name: &str,
     chunk: &str,
     start_offset: u64,
     drop_first_partial: bool,
     carry: &mut ParseCarry,
-) -> Vec<LocalLogLine> {
+) -> (Vec<LocalLogLine>, u64) {
     let date = parse_file_utc_date(file_name);
     let mut out = Vec::new();
     let mut offset = start_offset;
     let mut slice = chunk;
     if drop_first_partial {
         let Some(nl) = slice.find('\n') else {
-            return out;
+            return (out, start_offset + chunk.len() as u64);
         };
         offset += (nl + 1) as u64;
         slice = &slice[nl + 1..];
     }
+    let aligned_start = offset;
 
     for seg in slice.split_inclusive('\n') {
         let seg_len = seg.len() as u64;
-        let raw = seg.trim_end_matches(['\r', '\n']);
         if seg.is_empty() {
             continue;
         }
+        let raw = seg.trim_end_matches(['\r', '\n']);
         let key = format!("{file_name}:{offset}");
         offset += seg_len;
         if let Some(caps) = LINE_RE.captures(raw) {
@@ -704,17 +970,16 @@ fn parse_log_chunk(
             key,
         });
     }
-    out
+    (out, aligned_start)
 }
 
-fn read_file_tail_bytes(path: &Path, max_bytes: u64) -> Option<(String, u64, bool)> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(max_bytes);
-    if start > 0 {
-        file.seek(SeekFrom::Start(start)).ok()?;
+fn read_file_range(path: &Path, start: u64, end: u64) -> Option<String> {
+    if end <= start {
+        return Some(String::new());
     }
-    let to_read = (len - start) as usize;
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let to_read = (end - start) as usize;
     let mut buf = vec![0u8; to_read];
     let mut got = 0usize;
     while got < to_read {
@@ -725,54 +990,152 @@ fn read_file_tail_bytes(path: &Path, max_bytes: u64) -> Option<(String, u64, boo
         got += n;
     }
     buf.truncate(got);
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    Some((text, start, start > 0))
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn tail_verified_node(verified: &VerifiedNode, filter: &LocalLogFilter, now_ts: i64) -> LocalLogsTailResult {
-    let files = list_allowed_log_files(&verified.log_dir, LOCAL_LOGS_MAX_DATED_FILES);
-    let mut all: Vec<LocalLogLine> = Vec::new();
-    let mut truncated = false;
+#[derive(Debug)]
+struct ChunkedReadResult {
+    files: Vec<String>,
+    lines: Vec<LocalLogLine>,
+    truncated: bool,
+    matched_count: usize,
+    has_more: bool,
+    next_cursor: Option<u64>,
+    #[cfg(test)]
+    bytes_read: u64,
+}
 
-    for name in &files {
-        let Some((full, _meta)) = is_safe_regular_log_file(&verified.log_dir, name) else {
-            continue;
-        };
-        let Some((text, start, cut)) = read_file_tail_bytes(&full, LOCAL_LOGS_TAIL_READ_BYTES) else {
-            continue;
-        };
-        if cut {
-            truncated = true;
-        }
-        let mut carry = ParseCarry::default();
-        // 严格顺序：先脱敏，再过滤（grep / level 只能看到脱敏后文本）。
-        for mut line in parse_log_chunk(name, &text, start, start > 0, &mut carry) {
-            line.text = verified.redactor.redact(&line.text);
-            if filter.matches(&line) {
-                all.push(line);
-            }
+/// 按虚拟字节游标 `cursor` 从尾部按块（256 KiB）向前分页读取，绝不一次读全文件。
+/// `cursor = None` 表示从末尾（EOF）读最新一页；向上翻页时传入上次返回的 `next_cursor`。
+fn read_verified_node_chunked(
+    verified: &VerifiedNode,
+    filter: &LocalLogFilter,
+    cursor: Option<u64>,
+) -> ChunkedReadResult {
+    let file_names = list_allowed_log_files(&verified.log_dir, &verified.root_dir, LOCAL_LOGS_MAX_DATED_FILES);
+    let mut entries: Vec<(String, PathBuf, u64, u64)> = Vec::new(); // (name, path, virt_start, len)
+    let mut total_bytes: u64 = 0;
+    for name in &file_names {
+        if let Some((full, meta)) = is_safe_regular_log_file(&verified.log_dir, &verified.root_dir, name) {
+            let len = meta.len();
+            entries.push((name.clone(), full, total_bytes, len));
+            total_bytes += len;
         }
     }
 
-    let matched = all.len();
-    let lines = if matched > filter.lines {
+    if entries.is_empty() || total_bytes == 0 {
+        return ChunkedReadResult {
+            files: file_names,
+            lines: Vec::new(),
+            truncated: false,
+            matched_count: 0,
+            has_more: false,
+            next_cursor: None,
+            #[cfg(test)]
+            bytes_read: 0,
+        };
+    }
+
+    let mut pos = cursor.map(|c| c.min(total_bytes)).unwrap_or(total_bytes);
+    let mut collected_chunks: Vec<Vec<LocalLogLine>> = Vec::new();
+    let mut collected_count: usize = 0;
+    let mut scanned_bytes: u64 = 0;
+    let mut last_aligned_virt: u64 = pos;
+
+    // 每次只读 256 KiB 分块，满足 requested_lines 或触达 2 MiB 单次扫描上限即停。
+    while pos > 0 && collected_count < filter.lines && scanned_bytes < LOCAL_LOGS_MAX_SCAN_BYTES {
+        // 找到包含 pos - 1 的那个文件
+        let Some((name, full, virt_start, _len)) = entries
+            .iter()
+            .rev()
+            .find(|(_, _, vs, len)| *vs < pos && pos <= *vs + *len)
+        else {
+            break;
+        };
+        let end_in_file = pos - *virt_start;
+        let budget = (LOCAL_LOGS_MAX_SCAN_BYTES - scanned_bytes).min(LOCAL_LOGS_CHUNK_BYTES);
+        let start_in_file = end_in_file.saturating_sub(budget);
+        let Some(text) = read_file_range(full, start_in_file, end_in_file) else {
+            break;
+        };
+        scanned_bytes += end_in_file - start_in_file;
+
+        let mut carry = ParseCarry::default();
+        let (parsed, aligned_in_file) = parse_log_chunk(name, &text, start_in_file, start_in_file > 0, &mut carry);
+        let mut kept: Vec<LocalLogLine> = Vec::new();
+        for mut line in parsed {
+            // 严格先脱敏，再过滤（grep / level 只能看到脱敏后文本）。
+            line.text = verified.redactor.redact(&line.text);
+            if filter.matches(&line) {
+                kept.push(line);
+            }
+        }
+        collected_count += kept.len();
+        collected_chunks.push(kept);
+
+        // 对齐游标：若因半行跳过了开头字节，下次翻页以 aligned_in_file 为右端点，不丢不重。
+        let next_pos = if start_in_file > 0 && aligned_in_file > start_in_file && aligned_in_file < end_in_file {
+            *virt_start + aligned_in_file
+        } else {
+            *virt_start + start_in_file
+        };
+        last_aligned_virt = next_pos;
+        if next_pos >= pos {
+            // 极端超长单行超过一个 chunk：强制前移避免死循环
+            pos = *virt_start + start_in_file;
+            last_aligned_virt = pos;
+        } else {
+            pos = next_pos;
+        }
+    }
+
+    // 逆序拼回时间正序（旧 → 新）
+    collected_chunks.reverse();
+    let mut all: Vec<LocalLogLine> = Vec::with_capacity(collected_count);
+    for mut chunk in collected_chunks {
+        all.append(&mut chunk);
+    }
+
+    let matched_count = all.len();
+    let mut truncated = last_aligned_virt > 0;
+    let mut next_cursor = if last_aligned_virt > 0 {
+        Some(last_aligned_virt)
+    } else {
+        None
+    };
+
+    let lines = if matched_count > filter.lines {
         truncated = true;
-        all.split_off(matched - filter.lines)
+        let cut_idx = matched_count - filter.lines;
+        // 若当前页被 filter.lines 截断，游标回退到本页第一条保留行的精确字节偏移！
+        if let Some(first_kept) = all.get(cut_idx) {
+            if let Some((fname, off_str)) = first_kept.key.rsplit_once(':') {
+                if let Ok(off) = off_str.parse::<u64>() {
+                    if let Some((_, _, virt_start, _)) = entries.iter().find(|(n, _, _, _)| n == fname) {
+                        next_cursor = Some(*virt_start + off);
+                    }
+                }
+            }
+        }
+        all.split_off(cut_idx)
     } else {
         all
     };
 
-    LocalLogsTailResult {
-        files,
+    let has_more = next_cursor.map(|c| c > 0).unwrap_or(false);
+    ChunkedReadResult {
+        files: file_names,
         lines,
         truncated,
-        matched,
-        now_ts,
-        local: true,
+        matched_count,
+        has_more,
+        next_cursor,
+        #[cfg(test)]
+        bytes_read: scanned_bytes,
     }
 }
 
-// ── 增量字节偏移状态（供 OS 文件监听回调复用，支持跨零点切换与不完整行缓读）──
+// ── 增量字节偏移状态（OS 原生监听，支持跨零点与半行缓读）──
 
 #[derive(Debug)]
 struct FileCursor {
@@ -782,6 +1145,7 @@ struct FileCursor {
 
 #[derive(Debug)]
 struct IncrementalReader {
+    root_dir: PathBuf,
     log_dir: PathBuf,
     redactor: LocalLogRedactor,
     filter: LocalLogFilter,
@@ -792,9 +1156,9 @@ struct IncrementalReader {
 impl IncrementalReader {
     fn new(verified: VerifiedNode, filter: LocalLogFilter) -> Self {
         let mut cursors = HashMap::new();
-        let files = list_allowed_log_files(&verified.log_dir, 2);
+        let files = list_allowed_log_files(&verified.log_dir, &verified.root_dir, 2);
         for name in &files {
-            if let Some((_full, meta)) = is_safe_regular_log_file(&verified.log_dir, name) {
+            if let Some((_full, meta)) = is_safe_regular_log_file(&verified.log_dir, &verified.root_dir, name) {
                 cursors.insert(
                     name.clone(),
                     FileCursor {
@@ -808,6 +1172,7 @@ impl IncrementalReader {
             .map(|m| !m.file_type().is_symlink() && m.is_dir())
             .unwrap_or(false);
         Self {
+            root_dir: verified.root_dir,
             log_dir: verified.log_dir,
             redactor: verified.redactor,
             filter,
@@ -817,28 +1182,25 @@ impl IncrementalReader {
     }
 
     fn current_files(&self) -> Vec<String> {
-        list_allowed_log_files(&self.log_dir, 2)
+        list_allowed_log_files(&self.log_dir, &self.root_dir, 2)
     }
 
-    /// 读取所有活跃日志文件的增量新行（只读完整换行结尾的字节，未写完的半行留在下次读，避免截断）。
     fn drain_new_lines(&mut self) -> (Vec<String>, Vec<LocalLogLine>) {
-        let files = list_allowed_log_files(&self.log_dir, 2);
+        let files = list_allowed_log_files(&self.log_dir, &self.root_dir, 2);
         let active_set: HashSet<&str> = files.iter().map(String::as_str).collect();
         self.cursors.retain(|k, _| active_set.contains(k.as_str()));
 
         let mut emitted = Vec::new();
         for name in &files {
-            let Some((full, meta)) = is_safe_regular_log_file(&self.log_dir, name) else {
+            let Some((full, meta)) = is_safe_regular_log_file(&self.log_dir, &self.root_dir, name) else {
                 continue;
             };
             let len = meta.len();
-            // 跨零点新出现的 YYYY-MM-DD.log：之前不在 cursors 中，从 0 开始读，不丢第一批行。
             let cursor = self.cursors.entry(name.clone()).or_insert_with(|| FileCursor {
                 offset: 0,
                 carry: ParseCarry::default(),
             });
             if len < cursor.offset {
-                // 文件被截断或轮转
                 cursor.offset = 0;
                 cursor.carry = ParseCarry::default();
             }
@@ -851,7 +1213,7 @@ impl IncrementalReader {
             if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
                 continue;
             }
-            let to_read = (len - cursor.offset).min(LOCAL_LOGS_TAIL_READ_BYTES) as usize;
+            let to_read = (len - cursor.offset).min(LOCAL_LOGS_MAX_SCAN_BYTES) as usize;
             let mut buf = vec![0u8; to_read];
             let mut got = 0usize;
             while got < to_read {
@@ -862,7 +1224,6 @@ impl IncrementalReader {
                 }
             }
             buf.truncate(got);
-            // 只消费到最后一个 `\n` 为止，未写完的尾行留待下次事件补齐。
             let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
                 continue;
             };
@@ -870,7 +1231,8 @@ impl IncrementalReader {
             let chunk_start = cursor.offset;
             cursor.offset += complete.len() as u64;
             let text = String::from_utf8_lossy(complete);
-            for mut line in parse_log_chunk(name, &text, chunk_start, false, &mut cursor.carry) {
+            let (parsed, _) = parse_log_chunk(name, &text, chunk_start, false, &mut cursor.carry);
+            for mut line in parsed {
                 line.text = self.redactor.redact(&line.text);
                 if self.filter.matches(&line) {
                     emitted.push(line);
@@ -889,17 +1251,14 @@ struct ActiveWatch {
 static ACTIVE_WATCHES: LazyLock<Mutex<HashMap<String, ActiveWatch>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// 清理指定 watcher（释放 OS FSEvents / ReadDirectoryChangesW / inotify 句柄）。
 pub fn stop_watch_inner(watch_id: &str) {
     if let Ok(mut map) = ACTIVE_WATCHES.lock() {
         if let Some(w) = map.remove(watch_id) {
             w.stop.store(true, Ordering::SeqCst);
-            // drop w._watcher 会关闭 channel sender，工作线程自动退出。
         }
     }
 }
 
-/// 应用退出时清理全部本机日志 watcher。
 pub fn stop_all_watches() {
     if let Ok(mut map) = ACTIVE_WATCHES.lock() {
         for (_, w) in map.drain() {
@@ -913,7 +1272,7 @@ fn start_watch_with_callback<F>(
     verified: VerifiedNode,
     filter: LocalLogFilter,
     mut on_lines: F,
-) -> Result<LocalLogsWatchStarted, String>
+) -> Result<Vec<String>, String>
 where
     F: FnMut(Vec<String>, Vec<LocalLogLine>) + Send + 'static,
 {
@@ -946,7 +1305,6 @@ where
     let reader_arc = Arc::new(Mutex::new(reader));
     let reader_worker = Arc::clone(&reader_arc);
 
-    // 将 watcher 存进全局表前再检查上限，防止泄露。
     {
         let mut map = ACTIVE_WATCHES
             .lock()
@@ -967,16 +1325,15 @@ where
         );
     }
 
-    let wid_for_upgrade = watch_id.clone();
-    let log_dir_for_upgrade = verified.log_dir.clone();
+    let wid_for_upgrade = watch_id;
+    let log_dir_for_upgrade = verified.log_dir;
+    let root_for_upgrade = verified.root_dir;
 
     thread::spawn(move || {
-        // 阻塞等待 OS 原生事件，空闲时 0 CPU。
         while let Ok(_first) = rx.recv() {
             if stop_worker.load(Ordering::SeqCst) {
                 break;
             }
-            // 合并同一批次突发写入事件，减少重复读盘。
             while rx.try_recv().is_ok() {
                 if stop_worker.load(Ordering::SeqCst) {
                     return;
@@ -994,6 +1351,9 @@ where
                 if !r.watching_log_dir
                     && fs::symlink_metadata(&log_dir_for_upgrade)
                         .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                        .unwrap_or(false)
+                    && fs::canonicalize(&log_dir_for_upgrade)
+                        .map(|c| c.starts_with(&root_for_upgrade))
                         .unwrap_or(false)
                 {
                     r.watching_log_dir = true;
@@ -1018,130 +1378,122 @@ where
         }
     });
 
-    Ok(LocalLogsWatchStarted {
-        watch_id,
-        files: initial_files,
-    })
+    Ok(initial_files)
 }
 
-// ── Tauri Commands ──
+// ── 单一专用 Tauri 命令 ──
 
 #[tauri::command]
-pub fn probe_local_node_logs(
-    node_id: String,
-    config_path: Option<String>,
-    project_dir: Option<String>,
-    alias: Option<String>,
-) -> Result<LocalLogProbeResult, String> {
-    let Some(verified) = resolve_verified_node(
-        &node_id,
-        config_path.as_deref(),
-        project_dir.as_deref(),
-        alias.as_deref(),
-    ) else {
-        return Ok(LocalLogProbeResult {
-            matched: false,
-            has_logs_dir: false,
-            files: Vec::new(),
-        });
-    };
-    let has_logs_dir = fs::symlink_metadata(&verified.log_dir)
-        .map(|m| !m.file_type().is_symlink() && m.is_dir())
-        .unwrap_or(false);
-    let files = if has_logs_dir {
-        list_allowed_log_files(&verified.log_dir, LOCAL_LOGS_MAX_DATED_FILES)
-    } else {
-        Vec::new()
-    };
-    Ok(LocalLogProbeResult {
-        matched: true,
-        has_logs_dir,
-        files,
-    })
-}
-
-#[tauri::command]
-pub fn read_local_node_logs(
-    node_id: String,
-    config_path: Option<String>,
-    project_dir: Option<String>,
-    alias: Option<String>,
-    lines: Option<usize>,
-    level: Option<String>,
-    grep: Option<String>,
-    since_ts: Option<i64>,
-) -> Result<LocalLogsTailResult, String> {
-    let verified = resolve_verified_node(
-        &node_id,
-        config_path.as_deref(),
-        project_dir.as_deref(),
-        alias.as_deref(),
-    )
-    .ok_or_else(|| "local_node_not_verified".to_owned())?;
-    let filter = LocalLogFilter::from_raw(lines, level, grep, since_ts);
-    Ok(tail_verified_node(&verified, &filter, now_epoch_ms()))
-}
-
-#[tauri::command]
-pub fn start_local_node_logs_watch(
+pub async fn read_node_log(
     app: tauri::AppHandle,
-    watch_id: String,
-    node_id: String,
-    config_path: Option<String>,
-    project_dir: Option<String>,
-    alias: Option<String>,
-    level: Option<String>,
-    grep: Option<String>,
-) -> Result<LocalLogsWatchStarted, String> {
-    let verified = resolve_verified_node(
-        &node_id,
-        config_path.as_deref(),
-        project_dir.as_deref(),
-        alias.as_deref(),
-    )
-    .ok_or_else(|| "local_node_not_verified".to_owned())?;
-    let filter = LocalLogFilter::from_raw(Some(LOCAL_LOGS_MAX_LINES), level, grep, None);
-    let wid = watch_id.clone();
-    let wid_err = watch_id.clone();
-    let app_cb = app.clone();
-    start_watch_with_callback(watch_id, verified, filter, move |files, lines| {
-        let _ = app_cb.emit(
-            LOCAL_LOGS_EVENT_NAME,
-            LocalLogsEventPayload::Lines {
-                watch_id: wid.clone(),
-                files,
-                lines,
+    req: ReadNodeLogRequest,
+) -> Result<ReadNodeLogResponse, String> {
+    let home = home_dir();
+    match req {
+        ReadNodeLogRequest::WatchStop { watch_id } => {
+            stop_watch_inner(&watch_id);
+            Ok(ReadNodeLogResponse::WatchStopped { watch_id })
+        }
+        ReadNodeLogRequest::Read {
+            node_id,
+            server_url,
+            token,
+            network_id,
+            lines,
+            cursor,
+            level,
+            grep,
+            since_ts,
+        } => {
+            let Some(verified) = resolve_local_node_by_id(&node_id, home.as_deref()) else {
+                return Ok(ReadNodeLogResponse::Read {
+                    matched: false,
+                    files: Vec::new(),
+                    lines: Vec::new(),
+                    truncated: false,
+                    matched_count: 0,
+                    has_more: false,
+                    next_cursor: None,
+                    now_ts: now_epoch_ms(),
+                });
+            };
+            // 双重核验：本机存在 + 当前登录用户在 Hub 可见（断网时仅认该用户已核验缓存）。
+            if !ensure_hub_authorized(&server_url, &token, network_id.as_deref(), &node_id, home.as_deref()).await {
+                return Ok(ReadNodeLogResponse::Read {
+                    matched: false,
+                    files: Vec::new(),
+                    lines: Vec::new(),
+                    truncated: false,
+                    matched_count: 0,
+                    has_more: false,
+                    next_cursor: None,
+                    now_ts: now_epoch_ms(),
+                });
+            }
+            let filter = LocalLogFilter::from_raw(lines, level, grep, since_ts);
+            let res = read_verified_node_chunked(&verified, &filter, cursor);
+            Ok(ReadNodeLogResponse::Read {
+                matched: true,
+                files: res.files,
+                lines: res.lines,
+                truncated: res.truncated,
+                matched_count: res.matched_count,
+                has_more: res.has_more,
+                next_cursor: res.next_cursor,
                 now_ts: now_epoch_ms(),
-            },
-        );
-    })
-    .map_err(|err| {
-        let _ = app.emit(
-            LOCAL_LOGS_EVENT_NAME,
-            LocalLogsEventPayload::Error {
-                watch_id: wid_err,
-                error: err.clone(),
-            },
-        );
-        err
-    })
-}
-
-#[tauri::command]
-pub fn stop_local_node_logs_watch(watch_id: String) -> Result<(), String> {
-    stop_watch_inner(&watch_id);
-    Ok(())
+            })
+        }
+        ReadNodeLogRequest::WatchStart {
+            watch_id,
+            node_id,
+            server_url,
+            token,
+            network_id,
+            level,
+            grep,
+        } => {
+            let verified = resolve_local_node_by_id(&node_id, home.as_deref())
+                .ok_or_else(|| "local_node_not_verified".to_owned())?;
+            if !ensure_hub_authorized(&server_url, &token, network_id.as_deref(), &node_id, home.as_deref()).await {
+                return Err("local_node_not_verified".to_owned());
+            }
+            let filter = LocalLogFilter::from_raw(Some(LOCAL_LOGS_MAX_LINES), level, grep, None);
+            let wid = watch_id.clone();
+            let wid_err = watch_id.clone();
+            let app_cb = app.clone();
+            let files = start_watch_with_callback(watch_id.clone(), verified, filter, move |files, lines| {
+                let _ = app_cb.emit(
+                    LOCAL_LOGS_EVENT_NAME,
+                    LocalLogsEventPayload::Lines {
+                        watch_id: wid.clone(),
+                        files,
+                        lines,
+                        now_ts: now_epoch_ms(),
+                    },
+                );
+            })
+            .map_err(|err| {
+                let _ = app.emit(
+                    LOCAL_LOGS_EVENT_NAME,
+                    LocalLogsEventPayload::Error {
+                        watch_id: wid_err,
+                        error: err.clone(),
+                    },
+                );
+                err
+            })?;
+            Ok(ReadNodeLogResponse::WatchStarted { watch_id, files })
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use std::time::Duration;
     use tempfile::tempdir;
 
-    fn write_node_fixture(root: &Path, dir_name: &str, node_id: &str, token: &str) -> (PathBuf, PathBuf) {
-        let node_dir = root.join(dir_name);
+    fn write_home_node(home: &Path, dir_name: &str, node_id: &str, token: &str) -> (PathBuf, PathBuf) {
+        let node_dir = home.join(".anet").join("nodes").join(dir_name);
         let logs_dir = node_dir.join("logs");
         fs::create_dir_all(&logs_dir).unwrap();
         let cfg = node_dir.join("config.json");
@@ -1159,113 +1511,97 @@ mod tests {
     }
 
     #[test]
-    fn rejects_arbitrary_paths_traversal_and_mismatched_node_id() {
-        let dir = tempdir().unwrap();
-        let (cfg, _logs) = write_node_fixture(dir.path(), "alpha", "n_real_1", "ntok_secret_real_123456");
+    fn blocks_path_traversal_and_rejects_mismatched_node_id() {
+        let home = tempdir().unwrap();
+        let (_cfg, _logs) = write_home_node(home.path(), "alpha", "n_real_1", "ntok_secret_real_123456");
 
-        // 合法 config.json 且 node_id 一致 → 通过
-        assert!(verify_candidate_config(&cfg, "n_real_1").is_some());
-
-        // node_id 不一致 → 必须拒绝
-        assert!(verify_candidate_config(&cfg, "n_other_2").is_none());
-
-        // 任意非 config.json 文件（哪怕里面含相同 JSON）→ 必须拒绝
-        let evil = dir.path().join("alpha").join("other.json");
-        fs::copy(&cfg, &evil).unwrap();
-        assert!(verify_candidate_config(&evil, "n_real_1").is_none());
-
-        // 含 .. 路径穿越 → 必须拒绝
-        let traversal = dir.path().join("alpha").join("..").join("alpha").join("config.json");
-        assert!(verify_candidate_config(&traversal, "n_real_1").is_none());
-
-        // 相对路径 → 必须拒绝
-        assert!(verify_candidate_config(Path::new("alpha/config.json"), "n_real_1").is_none());
-
-        // 非法 node_id → 必须拒绝
-        assert!(resolve_verified_node_with_home("../n_real_1", cfg.to_str(), None, None, None).is_none());
+        // 正常推导命中
+        assert!(resolve_local_node_by_id("n_real_1", Some(home.path())).is_some());
+        // 不存在的 node_id 拒绝
+        assert!(resolve_local_node_by_id("n_other_2", Some(home.path())).is_none());
+        // 含 ../ 或路径分隔符的恶意 node_id 全部拒绝
+        for bad in ["../alpha", "..\\alpha", "a/b", "n_real_1\0", " ", ""] {
+            assert!(
+                resolve_local_node_by_id(bad, Some(home.path())).is_none(),
+                "must reject malicious node_id: {bad:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn rejects_symlink_config_logs_dir_and_log_files() {
+    fn blocks_symlink_escape_at_node_dir_config_logs_dir_and_log_file() {
         use std::os::unix::fs::symlink;
-        let dir = tempdir().unwrap();
-        let (cfg, logs) = write_node_fixture(dir.path(), "real", "n_sym_1", "ntok_sym_secret_999");
-
-        // 1. config.json 本身是符号链接 → 拒绝
-        let fake_dir = dir.path().join("fake_cfg");
-        fs::create_dir_all(&fake_dir).unwrap();
-        let cfg_link = fake_dir.join("config.json");
-        symlink(&cfg, &cfg_link).unwrap();
-        assert!(verify_candidate_config(&cfg_link, "n_sym_1").is_none());
-
-        // 2. logs/ 目录是符号链接 → 整个节点拒绝
-        let outside = dir.path().join("outside");
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(outside.join("2026-12-05.log"), "[12:00:00] [INFO ] leak\n").unwrap();
-        let bad_node_dir = dir.path().join("bad_logs_link");
-        fs::create_dir_all(&bad_node_dir).unwrap();
-        let bad_cfg = bad_node_dir.join("config.json");
-        fs::write(&bad_cfg, r#"{"node_id":"n_sym_2"}"#).unwrap();
-        symlink(&outside, bad_node_dir.join("logs")).unwrap();
-        assert!(verify_candidate_config(&bad_cfg, "n_sym_2").is_none());
-
-        // 3. logs/ 内单个日志文件是符号链接 → 忽略不读
-        symlink(outside.join("2026-12-05.log"), logs.join("2026-12-05.log")).unwrap();
-        assert!(list_allowed_log_files(&logs, 14).is_empty());
-    }
-
-    #[test]
-    fn prefers_dated_logs_and_falls_back_to_latest_start_log() {
-        let dir = tempdir().unwrap();
-        let (cfg, logs) = write_node_fixture(dir.path(), "n1", "n_date_1", "ntok_test_secret_111");
-
-        // 只有 start-*.log 时回退最新一个
-        fs::write(logs.join("start-1.log"), "[09:00:00] [INFO ] [n1] older start\n").unwrap();
-        thread::sleep(Duration::from_millis(20));
-        fs::write(logs.join("start-2.log"), "[09:01:00] [INFO ] [n1] newer start\n").unwrap();
-        fs::write(logs.join("random.txt"), "should ignore\n").unwrap();
-        let verified = verify_candidate_config(&cfg, "n_date_1").unwrap();
-        let res_start = tail_verified_node(&verified, &LocalLogFilter::from_raw(None, None, None, None), 1_000);
-        assert_eq!(res_start.files, vec!["start-2.log"]);
-        assert_eq!(res_start.lines.len(), 1);
-        assert!(res_start.lines[0].text.contains("newer start"));
-
-        // 一旦有 YYYY-MM-DD.log，只读日期日志，不混入 start-*.log
-        fs::write(logs.join("2026-12-04.log"), "[23:59:59] [INFO ] [n1] day1\n").unwrap();
-        fs::write(logs.join("2026-12-05.log"), "[00:00:01] [WARN ] [n1] day2\n").unwrap();
-        let res_dated = tail_verified_node(&verified, &LocalLogFilter::from_raw(None, None, None, None), 2_000);
-        assert_eq!(res_dated.files, vec!["2026-12-04.log", "2026-12-05.log"]);
-        assert_eq!(res_dated.lines.len(), 2);
-        assert_eq!(res_dated.lines[0].level.as_deref(), Some("info"));
-        assert_eq!(res_dated.lines[1].level.as_deref(), Some("warn"));
-    }
-
-    #[test]
-    fn fallback_discovers_node_under_home_anet_by_exact_node_id() {
         let home = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let outside_node = outside.path().join("escaped_node");
+        fs::create_dir_all(outside_node.join("logs")).unwrap();
+        fs::write(outside_node.join("config.json"), r#"{"node_id":"n_esc_1"}"#).unwrap();
+        fs::write(outside_node.join("logs").join("2026-12-05.log"), "[12:00:00] [INFO ] escaped\n").unwrap();
+
         let nodes_root = home.path().join(".anet").join("nodes");
-        let (_cfg_a, logs_a) = write_node_fixture(&nodes_root, "node-a", "n_home_a", "ntok_home_a_123");
-        let (_cfg_b, _logs_b) = write_node_fixture(&nodes_root, "node-b", "n_home_b", "ntok_home_b_456");
-        fs::write(logs_a.join("2026-12-05.log"), "[10:00:00] [INFO ] [node-a] ok\n").unwrap();
+        fs::create_dir_all(&nodes_root).unwrap();
 
-        let found = resolve_verified_node_with_home("n_home_a", None, None, Some("wrong-alias"), Some(home.path()))
-            .expect("should locate via ~/.anet/nodes scan by exact node_id");
-        let tail = tail_verified_node(&found, &LocalLogFilter::from_raw(None, None, None, None), 1_000);
-        assert_eq!(tail.lines.len(), 1);
-        assert!(tail.lines[0].text.contains("[node-a] ok"));
+        // 1. 节点目录是软链指向 anet 外部 → 必须拒绝
+        symlink(&outside_node, nodes_root.join("n_esc_1")).unwrap();
+        assert!(resolve_local_node_by_id("n_esc_1", Some(home.path())).is_none());
 
-        // 不存在的 node_id 返回 None
-        assert!(resolve_verified_node_with_home("n_missing", None, None, Some("node-a"), Some(home.path())).is_none());
+        // 2. config.json 是软链 → 必须拒绝
+        let link_cfg_dir = nodes_root.join("n_esc_2");
+        fs::create_dir_all(&link_cfg_dir).unwrap();
+        let outside_cfg = outside.path().join("cfg2.json");
+        fs::write(&outside_cfg, r#"{"node_id":"n_esc_2"}"#).unwrap();
+        symlink(&outside_cfg, link_cfg_dir.join("config.json")).unwrap();
+        assert!(resolve_local_node_by_id("n_esc_2", Some(home.path())).is_none());
+
+        // 3. logs/ 目录是软链指向外部 → 整个节点拒绝
+        let link_logs_dir = nodes_root.join("n_esc_3");
+        fs::create_dir_all(&link_logs_dir).unwrap();
+        fs::write(link_logs_dir.join("config.json"), r#"{"node_id":"n_esc_3"}"#).unwrap();
+        symlink(outside_node.join("logs"), link_logs_dir.join("logs")).unwrap();
+        assert!(resolve_local_node_by_id("n_esc_3", Some(home.path())).is_none());
+
+        // 4. logs/ 内单个日志文件是软链指向外部 → 忽略不读
+        let (_cfg4, logs4) = write_home_node(home.path(), "n_esc_4", "n_esc_4", "ntok_secret_444");
+        symlink(outside_node.join("logs").join("2026-12-05.log"), logs4.join("2026-12-05.log")).unwrap();
+        let verified4 = resolve_local_node_by_id("n_esc_4", Some(home.path())).unwrap();
+        assert!(list_allowed_log_files(&verified4.log_dir, &verified4.root_dir, 14).is_empty());
+    }
+
+    #[test]
+    fn double_verification_blocks_invisible_node_and_supports_offline_for_authorized_user() {
+        let mut grants = PersistedGrants::default();
+        let scope_user_a = auth_scope_fingerprint("https://hub.example", "utok_user_a", Some("net_1"));
+        let scope_user_b = auth_scope_fingerprint("https://hub.example", "utok_user_b", Some("net_1"));
+        let t0 = 1_700_000_000u64;
+
+        // 1. 看不到的节点：即使本机有日志，Hub 返回 NotVisible → 拒绝
+        assert!(!authorize_with_outcome(&mut grants, &scope_user_a, "n_hidden", t0, HubVisibilityOutcome::NotVisible));
+        // 断网时从未授权过的隐藏节点依然拒绝
+        assert!(!authorize_with_outcome(&mut grants, &scope_user_a, "n_hidden", t0 + 10, HubVisibilityOutcome::NetworkError));
+
+        // 2. 用户 A 看得到的节点：Hub 返回 Visible → 放行并记录授权缓存
+        assert!(authorize_with_outcome(&mut grants, &scope_user_a, "n_mine", t0, HubVisibilityOutcome::Visible));
+        assert!(has_fresh_online_grant(&grants, &scope_user_a, "n_mine", t0 + 10));
+
+        // 3. 断网后：用户 A 仍可看自己已核验过的同机节点日志
+        assert!(authorize_with_outcome(&mut grants, &scope_user_a, "n_mine", t0 + 600, HubVisibilityOutcome::NetworkError));
+
+        // 4. 换登录用户 B（同台电脑）：绝不能继承用户 A 的缓存授权！
+        assert!(!authorize_with_outcome(&mut grants, &scope_user_b, "n_mine", t0 + 600, HubVisibilityOutcome::NetworkError));
+
+        // 5. 权限被回收（Hub 恢复在线并返回 NotVisible）：立刻吊销缓存，再次断网也不再放行
+        assert!(!authorize_with_outcome(&mut grants, &scope_user_a, "n_mine", t0 + 700, HubVisibilityOutcome::NotVisible));
+        assert!(!authorize_with_outcome(&mut grants, &scope_user_a, "n_mine", t0 + 710, HubVisibilityOutcome::NetworkError));
     }
 
     #[test]
     fn redacts_all_credential_shapes_and_filters_grep_after_redaction() {
-        let dir = tempdir().unwrap();
-        let (cfg, logs) = write_node_fixture(dir.path(), "sec", "n_sec_1", "customCfgSecretValue999");
+        let home = tempdir().unwrap();
+        let (_cfg, logs) = write_home_node(home.path(), "sec", "n_sec_1", "customCfgSecretValue999");
         fs::write(
-            dir.path().join("sec").join("secrets.env"),
-            "GITHUB_PAT=\"envSecretValueABC123\"\n# comment\n",
+            home.path().join(".anet").join("nodes").join("sec").join("secrets.env"),
+            "GITHUB_PAT=\"envSecretValueABC123\"\n",
         )
         .unwrap();
 
@@ -1274,14 +1610,15 @@ mod tests {
             "[12:00:02] [INFO ] [sec] Authorization: Bearer superSecretBearer999",
             "[12:00:03] [INFO ] [sec] {\"authorization\": \"Basic dXNlcjpwYXNz\"}",
             "[12:00:04] [INFO ] [sec] jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
-            "[12:00:05] [INFO ] [sec] vendor sk-abcdef1234567890abcd xai-abcdef1234567890abcd AIzaSyD123456789012345678901234567890",
-            "[12:00:06] [ERROR] [sec] api_key=myRawApiKey123 password=\"myRawPass\" customCfgSecretValue999 envSecretValueABC123",
+            "[12:00:05] [INFO ] [sec] gh=ghp_1234567890abcdef1234567890abcdef1234 aws=AKIAIOSFODNN7EXAMPLE db=postgres://admin:superpass@db.local:5432/app",
+            "[12:00:06] [INFO ] [sec] vendor sk-abcdef1234567890abcd xai-abcdef1234567890abcd AIzaSyD123456789012345678901234567890",
+            "[12:00:07] [ERROR] [sec] api_key=myRawApiKey123 password=\"myRawPass\" customCfgSecretValue999 envSecretValueABC123",
         ];
         fs::write(logs.join("2026-12-05.log"), format!("{}\n", raw_lines.join("\n"))).unwrap();
 
-        let verified = verify_candidate_config(&cfg, "n_sec_1").unwrap();
-        let all = tail_verified_node(&verified, &LocalLogFilter::from_raw(None, None, None, None), 1_000);
-        assert_eq!(all.lines.len(), 6);
+        let verified = resolve_local_node_by_id("n_sec_1", Some(home.path())).unwrap();
+        let all = read_verified_node_chunked(&verified, &LocalLogFilter::from_raw(Some(500), None, None, None), None);
+        assert_eq!(all.lines.len(), 7);
         let joined = all.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
         for leak in [
             "ntok_abc123XYZ",
@@ -1289,6 +1626,9 @@ mod tests {
             "superSecretBearer999",
             "dXNlcjpwYXNz",
             "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "ghp_1234567890abcdef1234567890abcdef1234",
+            "AKIAIOSFODNN7EXAMPLE",
+            "superpass",
             "sk-abcdef1234567890abcd",
             "xai-abcdef1234567890abcd",
             "AIzaSyD123456789012345678901234567890",
@@ -1299,117 +1639,118 @@ mod tests {
         ] {
             assert!(!joined.contains(leak), "leaked secret: {leak}\n{joined}");
         }
-        assert!(joined.contains("ntok_[REDACTED]"));
-        assert!(joined.contains("utok_[REDACTED]"));
 
-        // grep 在脱敏后运行：搜索原始密钥片段不得命中（防探测神谕）
-        let oracle = tail_verified_node(
+        // grep 在脱敏后运行：搜原始密钥不得命中（防探测神谕）
+        let oracle = read_verified_node_chunked(
             &verified,
-            &LocalLogFilter::from_raw(None, None, Some("superSecretBearer".into()), None),
-            1_000,
+            &LocalLogFilter::from_raw(Some(500), None, Some("superSecretBearer".into()), None),
+            None,
         );
         assert_eq!(oracle.lines.len(), 0);
-
-        // 搜索脱敏后的保留字仍正常命中
-        let normal = tail_verified_node(
-            &verified,
-            &LocalLogFilter::from_raw(None, Some("error".into()), Some("api_key".into()), None),
-            1_000,
-        );
-        assert_eq!(normal.lines.len(), 1);
     }
 
     #[test]
-    fn breaks_hub_768kb_and_2000_line_cap() {
-        let dir = tempdir().unwrap();
-        let (cfg, logs) = write_node_fixture(dir.path(), "big", "n_big_1", "ntok_big_secret_123");
-        let pad = "x".repeat(360);
+    fn large_log_reads_only_tail_chunk_and_paginates_upward_by_cursor() {
+        let home = tempdir().unwrap();
+        let (_cfg, logs) = write_home_node(home.path(), "big", "n_big_1", "ntok_big_secret_123");
+        // 写约 1.2 MB（> 4 个 256 KiB 分块），验证首次只读尾部块而不读全文件
+        let pad = "p".repeat(380);
         let mut content = String::new();
-        for i in 0..2_500 {
-            content.push_str(&format!("[12:00:00] [INFO ] [big] line-{i} {pad}\n"));
+        for i in 0..3_000 {
+            content.push_str(&format!("[12:00:00] [INFO ] [big] line-{i:04} {pad}\n"));
         }
-        assert!(content.len() > 900 * 1024, "test payload should exceed Hub 768KB cap");
+        let file_len = content.len() as u64;
+        assert!(file_len > 1_100_000);
         fs::write(logs.join("2026-12-05.log"), &content).unwrap();
 
-        let verified = verify_candidate_config(&cfg, "n_big_1").unwrap();
-        let res = tail_verified_node(&verified, &LocalLogFilter::from_raw(Some(2_500), None, None, None), 1_000);
-        assert_eq!(res.lines.len(), 2_500);
-        assert_eq!(res.matched, 2_500);
-        assert!(!res.truncated);
-        assert!(res.lines[0].text.contains("line-0"));
-        assert!(res.lines[2_499].text.contains("line-2499"));
+        let verified = resolve_local_node_by_id("n_big_1", Some(home.path())).unwrap();
+        let page1 = read_verified_node_chunked(&verified, &LocalLogFilter::from_raw(Some(300), None, None, None), None);
+        assert_eq!(page1.lines.len(), 300);
+        assert!(page1.has_more);
+        assert!(page1.next_cursor.is_some());
+        assert!(page1.bytes_read <= LOCAL_LOGS_CHUNK_BYTES, "must only read tail chunk, read={}", page1.bytes_read);
+        assert!(page1.lines.last().unwrap().text.contains("line-2999"));
+        assert!(page1.lines.first().unwrap().text.contains("line-2700"));
+
+        // 向上翻页：传入 cursor，读前 300 行（line-2400..line-2699），零重复、零遗漏
+        let page2 = read_verified_node_chunked(
+            &verified,
+            &LocalLogFilter::from_raw(Some(300), None, None, None),
+            page1.next_cursor,
+        );
+        assert_eq!(page2.lines.len(), 300);
+        assert!(page2.lines.last().unwrap().text.contains("line-2699"), "got {}", page2.lines.last().unwrap().text);
+        assert!(page2.lines.first().unwrap().text.contains("line-2400"), "got {}", page2.lines.first().unwrap().text);
+        assert!(page2.bytes_read <= LOCAL_LOGS_CHUNK_BYTES);
     }
 
     #[test]
-    fn incremental_reader_handles_partial_line_and_midnight_rollover() {
-        let dir = tempdir().unwrap();
-        let (cfg, logs) = write_node_fixture(dir.path(), "roll", "n_roll_1", "ntok_roll_secret_123");
+    fn prefers_dated_logs_falls_back_to_start_log_and_handles_midnight_rollover() {
+        let home = tempdir().unwrap();
+        let (_cfg, logs) = write_home_node(home.path(), "roll", "n_roll_1", "ntok_roll_secret_123");
+        fs::write(logs.join("start-1.log"), "[09:00:00] [INFO ] [roll] old start\n").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        fs::write(logs.join("start-2.log"), "[09:01:00] [INFO ] [roll] new start\n").unwrap();
+        let verified = resolve_local_node_by_id("n_roll_1", Some(home.path())).unwrap();
+        let start_res = read_verified_node_chunked(&verified, &LocalLogFilter::from_raw(Some(100), None, None, None), None);
+        assert_eq!(start_res.files, vec!["start-2.log"]);
+        assert!(start_res.lines[0].text.contains("new start"));
+
+        // 写入日期日志后自动切到日期日志并支持跨零点增量读取
         let day1 = logs.join("2026-12-04.log");
-        fs::write(&day1, "[23:59:58] [INFO ] [roll] initial\n").unwrap();
-
-        let verified = verify_candidate_config(&cfg, "n_roll_1").unwrap();
-        let mut reader = IncrementalReader::new(verified, LocalLogFilter::from_raw(Some(2_000), None, None, None));
-
-        // 写半行：尚未换行时不提前发出
+        fs::write(&day1, "[23:59:58] [INFO ] [roll] d1\n").unwrap();
+        let mut reader = IncrementalReader::new(verified, LocalLogFilter::from_raw(Some(500), None, None, None));
         {
             let mut f = fs::OpenOptions::new().append(true).open(&day1).unwrap();
             f.write_all(b"[23:59:59] [INFO ] [roll] half-").unwrap();
         }
-        let (_f1, l1) = reader.drain_new_lines();
-        assert!(l1.is_empty());
-
-        // 补齐换行：完整发出且不重复
+        assert!(reader.drain_new_lines().1.is_empty());
         {
             let mut f = fs::OpenOptions::new().append(true).open(&day1).unwrap();
-            f.write_all(b"completed\n").unwrap();
+            f.write_all(b"done\n").unwrap();
         }
-        let (_f2, l2) = reader.drain_new_lines();
-        assert_eq!(l2.len(), 1);
-        assert!(l2[0].text.contains("half-completed"));
+        let (_f, l1) = reader.drain_new_lines();
+        assert_eq!(l1.len(), 1);
+        assert!(l1[0].text.contains("half-done"));
 
-        // 跨零点写入新日期文件：自动从偏移 0 读取
         let day2 = logs.join("2026-12-05.log");
-        fs::write(&day2, "[00:00:01] [WARN ] [roll] after midnight\n").unwrap();
-        let (files3, l3) = reader.drain_new_lines();
-        assert_eq!(files3, vec!["2026-12-04.log", "2026-12-05.log"]);
-        assert_eq!(l3.len(), 1);
-        assert!(l3[0].text.contains("after midnight"));
-        assert_eq!(l3[0].key, "2026-12-05.log:0");
+        fs::write(&day2, "[00:00:01] [WARN ] [roll] midnight\n").unwrap();
+        let (f2, l2) = reader.drain_new_lines();
+        assert_eq!(f2, vec!["2026-12-04.log", "2026-12-05.log"]);
+        assert_eq!(l2.len(), 1);
+        assert_eq!(l2[0].key, "2026-12-05.log:0");
     }
 
     #[test]
-    fn native_watcher_emits_redacted_incremental_lines_and_stops_cleanly() {
-        let dir = tempdir().unwrap();
-        let (cfg, logs) = write_node_fixture(dir.path(), "live", "n_live_1", "ntok_watch_secret_777");
+    fn native_watcher_emits_redacted_incremental_lines_and_releases_cleanly() {
+        let home = tempdir().unwrap();
+        let (_cfg, logs) = write_home_node(home.path(), "live", "n_live_1", "ntok_watch_secret_777");
         let log_file = logs.join("2026-12-05.log");
         fs::write(&log_file, "[12:00:00] [INFO ] [live] boot\n").unwrap();
 
-        let verified = verify_candidate_config(&cfg, "n_live_1").unwrap();
+        let verified = resolve_local_node_by_id("n_live_1", Some(home.path())).unwrap();
         let (tx, rx) = mpsc::channel::<Vec<LocalLogLine>>();
         let watch_id = format!("test-watch-{}", now_epoch_ms());
-
-        let started = start_watch_with_callback(
+        let files = start_watch_with_callback(
             watch_id.clone(),
             verified,
-            LocalLogFilter::from_raw(Some(2_000), None, None, None),
+            LocalLogFilter::from_raw(Some(500), None, None, None),
             move |_files, lines| {
                 let _ = tx.send(lines);
             },
         )
         .expect("watcher should start");
-        assert_eq!(started.files, vec!["2026-12-05.log"]);
+        assert_eq!(files, vec!["2026-12-05.log"]);
 
-        // 稍微等 OS watcher 完成注册再追加一行含敏感词的日志
         thread::sleep(Duration::from_millis(80));
         {
             let mut f = fs::OpenOptions::new().append(true).open(&log_file).unwrap();
-            writeln!(f, "[12:00:02] [ERROR] [live] boom token=ntok_watch_secret_777").unwrap();
+            writeln!(f, "[12:00:02] [ERROR] [live] crash token=ntok_watch_secret_777").unwrap();
             f.flush().unwrap();
         }
-
         let got = rx.recv_timeout(Duration::from_secs(3)).expect("should receive OS notify event");
         assert_eq!(got.len(), 1);
-        assert!(got[0].text.contains("boom"));
+        assert!(got[0].text.contains("crash"));
         assert!(!got[0].text.contains("ntok_watch_secret_777"));
         assert!(got[0].text.contains("[REDACTED]"));
 

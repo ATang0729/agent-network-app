@@ -1,51 +1,62 @@
-// 桌面端同机节点日志本机直连桥接（#5987）。
+// 桌面端同机节点日志直连桥接（#5987）。
 //
-// 仅在 Tauri 桌面端生效（非 Tauri / Web / iOS / Android 一律返回未命中，无缝回退 Hub logs_tail）。
-// 严禁前端拼路径或传任意路径：只把 node_id 与 Hub 上报的 config_path / project_dir 交给 Rust 侧
-// 严格核验 config.json 内 node_id 一致性并防符号链接；脱敏与过滤均在 Rust 侧完成。
+// 硬约束：
+// 1. Tauri 侧仅调用单一专用命令 `read_node_log`，前端绝不传任何路径参数（仅传 node_id + 游标/过滤 + 当前登录凭据供 Rust 双重核验）。
+// 2. 非 Tauri / Web / iOS / Android 一律返回 matched=false，静默回退现有远程链路。
+// 3. 内存 LRU 缓存上次尾部结果（按账号/网络/节点/筛选隔离），面板再次打开 <100ms 先呈现缓存尾部再后台刷新。
 // 纯逻辑，不 import react-native。
 
+import type { HubConfig } from './api';
 import { isTauriDesktop } from './desktop-download';
 import { logFileBase, normalizeLogKey, type LogLevel, type LogLevelFilter, type LogLine, type LogsTail } from './node-logs';
 
-/** 本机直连首屏读取行数（突破 Hub 150 行默认与 768 KB 上限）。 */
-export const LOCAL_LOGS_INITIAL_LINES = 2000;
-/** 本机直连「加载更早的」每次步进。 */
-export const LOCAL_LOGS_MORE_STEP = 2000;
-/** 本机直连最大加载行数上限（远高于 Hub 2000 行上限）。 */
-export const LOCAL_LOGS_MAX_LINES = 20_000;
-/** 本机实时跟随内存保留上限。 */
+/** 首次尾部读取行数（单次只读尾部 256 KiB 分块，不读全文件）。 */
+export const LOCAL_LOGS_INITIAL_LINES = 500;
+/** 向上翻页每次按游标读取行数。 */
+export const LOCAL_LOGS_PAGE_LINES = 500;
+/** 实时跟随内存保留上限。 */
 export const LOCAL_LOGS_KEEP_MAX = 20_000;
 
+export const LOCAL_LOGS_COMMAND = 'read_node_log';
 export const LOCAL_LOGS_EVENT_NAME = 'local-node-logs-event';
 
 export type NodeLogSourceMode = 'local' | 'remote';
 
-export interface LocalNodeIdentity {
-  nodeId: string;
-  configPath?: string | null;
-  projectDir?: string | null;
-  alias?: string | null;
-}
-
-export interface LocalNodeLogProbe {
+export interface LocalLogsPage {
   matched: boolean;
-  hasLogsDir: boolean;
-  files: string[];
+  tail: LogsTail;
+  hasMore: boolean;
+  nextCursor: number | null;
 }
 
-export interface LocalNodeLogReadQuery extends LocalNodeIdentity {
+export interface LocalNodeLogReadParams {
+  nodeId: string;
+  cfg: Pick<HubConfig, 'serverUrl' | 'token' | 'networkId'>;
   lines?: number;
+  cursor?: number | null;
   level?: LogLevelFilter;
   grep?: string;
   sinceTs?: number | null;
 }
 
-export interface LocalNodeLogWatchOptions extends LocalNodeIdentity {
+export interface LocalNodeLogWatchOptions {
+  nodeId: string;
+  cfg: Pick<HubConfig, 'serverUrl' | 'token' | 'networkId'>;
   level?: LogLevelFilter;
   grep?: string;
   onLines: (lines: LogLine[], files: string[], nowTs: number | null) => void;
   onError?: (message: string) => void;
+}
+
+export interface CachedLogView {
+  source: NodeLogSourceMode;
+  lines: LogLine[];
+  files: number;
+  truncated: boolean;
+  matched: number;
+  nodeNow: number | null;
+  hasMore: boolean;
+  nextCursor: number | null;
 }
 
 type RawLocalEvent =
@@ -54,17 +65,54 @@ type RawLocalEvent =
 
 const LEVELS = new Set<string>(['debug', 'info', 'warn', 'error']);
 
+// ── 面板秒开缓存（<100ms，按账号/网络/节点/筛选严格隔离，有界 LRU）──
+const TAIL_CACHE_MAX = 24;
+const tailCache = new Map<string, CachedLogView>();
+const NODE_ID_CACHE_MAX = 64;
+const nodeIdCache = new Map<string, string>();
+
+export function peekCachedLogTail(cacheKey: string): CachedLogView | null {
+  const hit = tailCache.get(cacheKey);
+  if (!hit) return null;
+  tailCache.delete(cacheKey);
+  tailCache.set(cacheKey, hit);
+  return hit;
+}
+
+export function rememberCachedLogTail(cacheKey: string, view: CachedLogView): void {
+  if (!cacheKey) return;
+  tailCache.delete(cacheKey);
+  tailCache.set(cacheKey, view);
+  if (tailCache.size > TAIL_CACHE_MAX) {
+    const oldest = tailCache.keys().next().value;
+    if (oldest !== undefined) tailCache.delete(oldest);
+  }
+}
+
+export function clearCachedLogTails(): void {
+  tailCache.clear();
+  nodeIdCache.clear();
+}
+
+export function rememberNodeIdForAlias(cfgScope: string, alias: string, nodeId: string | null | undefined): void {
+  const id = nodeId?.trim();
+  if (!cfgScope || !alias || !id) return;
+  const key = `${cfgScope}|${alias}`;
+  nodeIdCache.delete(key);
+  nodeIdCache.set(key, id);
+  if (nodeIdCache.size > NODE_ID_CACHE_MAX) {
+    const oldest = nodeIdCache.keys().next().value;
+    if (oldest !== undefined) nodeIdCache.delete(oldest);
+  }
+}
+
+export function peekNodeIdForAlias(cfgScope: string, alias: string): string | null {
+  if (!cfgScope || !alias) return null;
+  return nodeIdCache.get(`${cfgScope}|${alias}`) ?? null;
+}
+
 export function canUseLocalNodeLogs(): boolean {
   return isTauriDesktop();
-}
-
-export function localMoreLinesCount(have: number, matched: number): number | null {
-  if (have >= LOCAL_LOGS_MAX_LINES || matched <= have) return null;
-  return Math.min(LOCAL_LOGS_MAX_LINES, have + LOCAL_LOGS_MORE_STEP);
-}
-
-export function logSourceLabel(mode: NodeLogSourceMode): string {
-  return mode === 'local' ? '本机直连' : '经 Hub 远程';
 }
 
 export function normalizeLocalLogLines(rawLines: unknown): LogLine[] {
@@ -84,89 +132,105 @@ export function normalizeLocalLogLines(rawLines: unknown): LogLine[] {
   return out;
 }
 
-export function normalizeLocalLogsTail(raw: unknown): LogsTail | null {
+export function normalizeLocalLogPage(raw: unknown): LocalLogsPage | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
+  if (obj.matched !== true) {
+    return {
+      matched: false,
+      tail: { files: [], lines: [], truncated: false, matched: 0, now_ts: null },
+      hasMore: false,
+      nextCursor: null,
+    };
+  }
   if (!Array.isArray(obj.lines)) return null;
   const lines = normalizeLocalLogLines(obj.lines);
   const files = Array.isArray(obj.files)
     ? obj.files.filter((f): f is string => typeof f === 'string').map(logFileBase)
     : [];
+  const nextCursor = typeof obj.next_cursor === 'number' && Number.isFinite(obj.next_cursor) && obj.next_cursor > 0
+    ? obj.next_cursor
+    : null;
   return {
-    files,
-    lines,
-    truncated: obj.truncated === true,
-    matched: typeof obj.matched === 'number' && Number.isFinite(obj.matched) ? obj.matched : lines.length,
-    now_ts: typeof obj.now_ts === 'number' && Number.isFinite(obj.now_ts) ? obj.now_ts : null,
+    matched: true,
+    tail: {
+      files,
+      lines,
+      truncated: obj.truncated === true,
+      matched: typeof obj.matched_count === 'number' && Number.isFinite(obj.matched_count) ? obj.matched_count : lines.length,
+      now_ts: typeof obj.now_ts === 'number' && Number.isFinite(obj.now_ts) ? obj.now_ts : null,
+    },
+    hasMore: obj.has_more === true && nextCursor !== null,
+    nextCursor,
   };
 }
 
-async function invokeTauri<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
+/** 将更早的一页（时间正序）接到现有列表之前，按 key 去重、保序。 */
+export function prependOlderLocalLines(existing: readonly LogLine[], olderPage: readonly LogLine[]): LogLine[] {
+  if (!olderPage.length) return existing as LogLine[];
+  const seen = new Set(existing.map(l => l.key));
+  const fresh = olderPage.filter(l => !seen.has(l.key) && (seen.add(l.key), true));
+  if (!fresh.length) return existing as LogLine[];
+  return [...fresh, ...existing];
+}
+
+async function invokeReadNodeLog<T>(req: Record<string, unknown>): Promise<T> {
   const { invoke } = await import('@tauri-apps/api/core');
-  return invoke<T>(cmd, args);
+  return invoke<T>(LOCAL_LOGS_COMMAND, { req });
 }
 
-/** 探测目标节点是否与桌面端同机（Rust 侧严格核验 config.json 内 node_id 一致性）。 */
-export async function probeLocalNodeLogs(id: LocalNodeIdentity): Promise<LocalNodeLogProbe> {
-  if (!canUseLocalNodeLogs() || !id.nodeId.trim()) {
-    return { matched: false, hasLogsDir: false, files: [] };
-  }
-  try {
-    const raw = await invokeTauri<Record<string, unknown> | null>('probe_local_node_logs', {
-      nodeId: id.nodeId.trim(),
-      configPath: id.configPath ?? null,
-      projectDir: id.projectDir ?? null,
-      alias: id.alias ?? null,
-    });
-    if (!raw || typeof raw !== 'object' || raw.matched !== true) {
-      return { matched: false, hasLogsDir: false, files: [] };
-    }
-    const files = Array.isArray(raw.files)
-      ? raw.files.filter((f): f is string => typeof f === 'string').map(logFileBase)
-      : [];
+/**
+ * 通过单一 Tauri 命令 `read_node_log` 读取同机节点日志（无任何路径参数）。
+ * 未命中同机或当前用户无权查看时返回 `{ ok: true, page: { matched: false, ... } }`，前端静默回退远程。
+ */
+export async function readNodeLogDirect(
+  p: LocalNodeLogReadParams,
+): Promise<{ ok: true; page: LocalLogsPage } | { ok: false; message: string }> {
+  if (!canUseLocalNodeLogs() || !p.nodeId.trim()) {
     return {
-      matched: true,
-      hasLogsDir: raw.has_logs_dir === true,
-      files,
+      ok: true,
+      page: {
+        matched: false,
+        tail: { files: [], lines: [], truncated: false, matched: 0, now_ts: null },
+        hasMore: false,
+        nextCursor: null,
+      },
     };
-  } catch {
-    return { matched: false, hasLogsDir: false, files: [] };
-  }
-}
-
-/** 从本机直接读取已核验节点的运行日志（已脱敏、后过滤，突破 Hub 768 KB / 2000 行上限）。 */
-export async function readLocalNodeLogs(
-  q: LocalNodeLogReadQuery,
-): Promise<{ ok: true; tail: LogsTail } | { ok: false; message: string }> {
-  if (!canUseLocalNodeLogs() || !q.nodeId.trim()) {
-    return { ok: false, message: '当前环境不支持本机直连读取' };
   }
   try {
-    const raw = await invokeTauri<unknown>('read_local_node_logs', {
-      nodeId: q.nodeId.trim(),
-      configPath: q.configPath ?? null,
-      projectDir: q.projectDir ?? null,
-      alias: q.alias ?? null,
-      lines: q.lines ?? LOCAL_LOGS_INITIAL_LINES,
-      level: q.level && q.level !== 'all' ? q.level : null,
-      grep: q.grep?.trim() ? q.grep.trim() : null,
-      sinceTs: typeof q.sinceTs === 'number' && q.sinceTs > 0 ? q.sinceTs : null,
+    const raw = await invokeReadNodeLog<unknown>({
+      op: 'read',
+      node_id: p.nodeId.trim(),
+      server_url: p.cfg.serverUrl,
+      token: p.cfg.token,
+      network_id: p.cfg.networkId ?? null,
+      lines: p.lines ?? LOCAL_LOGS_INITIAL_LINES,
+      cursor: typeof p.cursor === 'number' && p.cursor >= 0 ? p.cursor : null,
+      level: p.level && p.level !== 'all' ? p.level : null,
+      grep: p.grep?.trim() ? p.grep.trim() : null,
+      since_ts: typeof p.sinceTs === 'number' && p.sinceTs > 0 ? p.sinceTs : null,
     });
-    const tail = normalizeLocalLogsTail(raw);
-    if (!tail) return { ok: false, message: '本机日志返回格式无法解析' };
-    return { ok: true, tail };
+    const page = normalizeLocalLogPage(raw);
+    if (!page) {
+      return {
+        ok: true,
+        page: {
+          matched: false,
+          tail: { files: [], lines: [], truncated: false, matched: 0, now_ts: null },
+          hasMore: false,
+          nextCursor: null,
+        },
+      };
+    }
+    return { ok: true, page };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    if (msg.includes('local_node_not_verified')) {
-      return { ok: false, message: '本机节点校验未通过，已无法直连读取' };
-    }
-    return { ok: false, message: `本机读取日志失败：${msg}` };
+    return { ok: false, message: `读取日志失败：${msg}` };
   }
 }
 
 /**
- * 启动 OS 原生文件监听（Rust notify crate），按字节偏移增量推送新日志行。
- * 返回同步 stop() 清理函数：关闭页面、切换节点或关闭跟随时立即注销事件并释放 watcher。
+ * 通过同一 Tauri 命令 `read_node_log` 启动 OS 原生文件监听（零轮询），返回同步 stop() 清理函数。
  */
 export function watchLocalNodeLogs(opts: LocalNodeLogWatchOptions): () => void {
   if (!canUseLocalNodeLogs() || !opts.nodeId.trim()) {
@@ -191,7 +255,7 @@ export function watchLocalNodeLogs(opts: LocalNodeLogWatchOptions): () => void {
           return;
         }
         if (payload.kind === 'error') {
-          opts.onError?.(typeof payload.error === 'string' && payload.error ? payload.error : '本机日志监听异常');
+          opts.onError?.(typeof payload.error === 'string' && payload.error ? payload.error : '实时监听异常');
         }
       });
       if (stopped) {
@@ -199,14 +263,17 @@ export function watchLocalNodeLogs(opts: LocalNodeLogWatchOptions): () => void {
         unlisten = undefined;
         return;
       }
-      await core.invoke('start_local_node_logs_watch', {
-        watchId,
-        nodeId: opts.nodeId.trim(),
-        configPath: opts.configPath ?? null,
-        projectDir: opts.projectDir ?? null,
-        alias: opts.alias ?? null,
-        level: opts.level && opts.level !== 'all' ? opts.level : null,
-        grep: opts.grep?.trim() ? opts.grep.trim() : null,
+      await core.invoke(LOCAL_LOGS_COMMAND, {
+        req: {
+          op: 'watch_start',
+          watch_id: watchId,
+          node_id: opts.nodeId.trim(),
+          server_url: opts.cfg.serverUrl,
+          token: opts.cfg.token,
+          network_id: opts.cfg.networkId ?? null,
+          level: opts.level && opts.level !== 'all' ? opts.level : null,
+          grep: opts.grep?.trim() ? opts.grep.trim() : null,
+        },
       });
     })
     .catch((e) => {
@@ -219,6 +286,6 @@ export function watchLocalNodeLogs(opts: LocalNodeLogWatchOptions): () => void {
     stopped = true;
     unlisten?.();
     unlisten = undefined;
-    void invokeTauri('stop_local_node_logs_watch', { watchId }).catch(() => undefined);
+    void invokeReadNodeLog({ op: 'watch_stop', watch_id: watchId }).catch(() => undefined);
   };
 }

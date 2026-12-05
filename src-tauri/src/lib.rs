@@ -1105,10 +1105,7 @@ pub fn run() {
             tray::tray_panel_hide,
             chat_notify::show_chat_notification,
             hub_http::pooled_fetch,
-            local_logs::probe_local_node_logs,
-            local_logs::read_local_node_logs,
-            local_logs::start_local_node_logs_watch,
-            local_logs::stop_local_node_logs_watch,
+            local_logs::read_node_log,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

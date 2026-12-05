@@ -5,6 +5,10 @@
 export const BUNDLED_RELEASE_BODY: string = [
   "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.",
   "",
+  "What's new in 0.2.656:",
+  "- 新增：桌面端可直接读取同一台电脑上节点的运行日志——在线、节点离线、Hub 连不上（含冷启动）都能看；日志在离开磁盘前完成脱敏。",
+  "- 改进：节点权限页新增「允许创建与启停子节点」和「允许删除它建的子节点」两个独立开关，节点详情同时显示创建来源与操作审计。",
+  "",
   "What's new in 0.2.655:",
   "- 新增：iOS 聊天页支持从左边缘右滑返回会话列表，半途松手可取消；键盘弹出时也可右滑收起并返回。",
   "- 改进：返回时保留会话列表滚动位置和聊天草稿，设置子页支持逐级右滑返回；气泡与代码块中部横拖不会误触返回。",

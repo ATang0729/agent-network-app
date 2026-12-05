@@ -382,18 +382,97 @@ fn validate_node_id(raw: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
-fn is_config_json_name(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
+fn eq_path_name(name: &str, expected: &str) -> bool {
     #[cfg(windows)]
     {
-        name.eq_ignore_ascii_case("config.json")
+        name.eq_ignore_ascii_case(expected)
     }
     #[cfg(not(windows))]
     {
-        name == "config.json"
+        name == expected
     }
+}
+
+fn is_config_json_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|name| eq_path_name(name, "config.json"))
+        .unwrap_or(false)
+}
+
+/// 校验整条路径上的所有组件均非符号链接（macOS 仅放行系统根别名 `/var`、`/tmp`、`/etc`）。
+fn has_no_symlink_along_path(path: &Path) -> bool {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                cur.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => return false,
+            Component::Normal(part) => {
+                cur.push(part);
+                let Ok(meta) = fs::symlink_metadata(&cur) else {
+                    return false;
+                };
+                if meta.file_type().is_symlink() {
+                    #[cfg(target_os = "macos")]
+                    {
+                        if cur == Path::new("/var")
+                            || cur == Path::new("/tmp")
+                            || cur == Path::new("/etc")
+                        {
+                            continue;
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// 校验规范化后的 Hub `config_path` 形态，并返回受控约束根目录：
+/// - `.../.anet/nodes/<dir>/config.json` → 约束根为该节点所在的 `.anet/nodes`；
+/// - `.../.anet/config.json` → 约束根为该节点所在的 `.anet`；
+/// 其他任何路径形态一律拒绝。
+fn extract_hub_config_confinement_root(canonical_cfg: &Path) -> Option<PathBuf> {
+    if !is_config_json_name(canonical_cfg) {
+        return None;
+    }
+    let parent = canonical_cfg.parent()?;
+    let parent_name = parent.file_name().and_then(|n| n.to_str())?;
+    // 形态 1：.../.anet/config.json
+    if eq_path_name(parent_name, ".anet") {
+        return Some(parent.to_path_buf());
+    }
+    // 形态 2：.../.anet/nodes/<dir>/config.json
+    let nodes_dir = parent.parent()?;
+    let nodes_name = nodes_dir.file_name().and_then(|n| n.to_str())?;
+    if !eq_path_name(nodes_name, "nodes") {
+        return None;
+    }
+    let anet_dir = nodes_dir.parent()?;
+    let anet_name = anet_dir.file_name().and_then(|n| n.to_str())?;
+    if !eq_path_name(anet_name, ".anet") {
+        return None;
+    }
+    Some(nodes_dir.to_path_buf())
+}
+
+fn resolve_hub_config_path(raw_cfg: &str, expected_node_id: &str) -> Option<VerifiedNode> {
+    let trimmed = raw_cfg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cand = PathBuf::from(trimmed);
+    if !cand.is_absolute() || !has_no_symlink_along_path(&cand) {
+        return None;
+    }
+    let canonical_cfg = fs::canonicalize(&cand).ok()?;
+    let confinement_root = extract_hub_config_confinement_root(&canonical_cfg)?;
+    verify_confined_config(&cand, &confinement_root, expected_node_id)
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
@@ -547,8 +626,8 @@ fn home_dir() -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
-/// 仅从受控的本机 `~/.anet` 节点根目录，或 Hub `/api/nodes` 亲口返回的 `config_path` 中按 `node_id` 推导节点目录
-/// （前端绝不传路径；两种路径均强制拒绝 `..`、拒绝 symlink、`canonicalize` 边界核验与 `config.json` `node_id` 精确匹配）。
+/// 仅从 Hub `/api/nodes` 亲口返回的 `config_path`（严格形态 + 整条路径无软链 + 约束在对应 `.anet/nodes` 或 `.anet` 根内），
+/// 或受控的本机 `~/.anet` 节点根目录兜底按 `node_id` 推导节点目录（前端绝不传路径）。
 fn resolve_local_node_by_id(
     node_id: &str,
     hub_config_path: Option<&str>,
@@ -556,7 +635,14 @@ fn resolve_local_node_by_id(
 ) -> Option<VerifiedNode> {
     let node_id = validate_node_id(node_id).ok()?;
 
-    // 1. 优先查受控 ~/.anet 节点根目录
+    // 1. 优先解析 Hub /api/nodes 亲口返回的 config_path（覆盖项目目录 `.anet/nodes/<alias>/config.json` 与 `.anet/config.json`）
+    if let Some(raw_cfg) = hub_config_path {
+        if let Some(verified) = resolve_hub_config_path(raw_cfg, node_id) {
+            return Some(verified);
+        }
+    }
+
+    // 2. 兜底扫描受控 `~/.anet` 节点根目录（兼容离线/未上报 config_path 的场景）
     if let Some(home) = home {
         let anet = home.join(".anet");
         if let Ok(anet_meta) = fs::symlink_metadata(&anet) {
@@ -582,24 +668,6 @@ fn resolve_local_node_by_id(
                     let root_cfg = canonical_anet.join("config.json");
                     if let Some(verified) = verify_confined_config(&root_cfg, &canonical_anet, node_id) {
                         return Some(verified);
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. 兼容自定义工作目录节点（仅使用 Hub /api/nodes 亲口返回的 config_path，非前端入参；仍严格禁 .. / 软链并约束在其父目录内）
-    if let Some(raw_cfg) = hub_config_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let cand = PathBuf::from(raw_cfg);
-        if cand.is_absolute() && !cand.components().any(|c| matches!(c, Component::ParentDir)) {
-            if let Some(parent) = cand.parent() {
-                if let Ok(pmeta) = fs::symlink_metadata(parent) {
-                    if !pmeta.file_type().is_symlink() && pmeta.is_dir() {
-                        if let Ok(canonical_parent) = fs::canonicalize(parent) {
-                            if let Some(verified) = verify_confined_config(&cand, &canonical_parent, node_id) {
-                                return Some(verified);
-                            }
-                        }
                     }
                 }
             }
@@ -1865,6 +1933,126 @@ mod tests {
         let redactor = LocalLogRedactor::default();
         for c in cases {
             assert_eq!(redactor.redact(&c.input), c.expected, "fixture mismatch: {}", c.name);
+        }
+    }
+
+    #[test]
+    fn resolves_project_dir_node_outside_home_and_rejects_bad_shape_or_symlink() {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+
+        // 1. 项目目录在 home 之外：<tmp>/proj/.anet/nodes/a/config.json + logs/2026-12-05.log
+        let proj_nodes_root = workspace.path().join("proj").join(".anet").join("nodes");
+        let proj_node_dir = proj_nodes_root.join("a");
+        let proj_logs_dir = proj_node_dir.join("logs");
+        fs::create_dir_all(&proj_logs_dir).unwrap();
+        let proj_cfg = proj_node_dir.join("config.json");
+        fs::write(
+            &proj_cfg,
+            serde_json::json!({
+                "node_id": "n_proj_1",
+                "token": "ntok_proj_secret_987654",
+                "alias": "a"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            proj_logs_dir.join("2026-12-05.log"),
+            "[12:00:01] [INFO ] [a] started from project dir\n[12:00:02] [ERROR] [a] auth token=ntok_proj_secret_987654\n",
+        )
+        .unwrap();
+
+        // 仅扫 home 时找不到（确认确实在 ~/.anet 之外）
+        assert!(resolve_local_node_by_id("n_proj_1", None, Some(home.path())).is_none());
+
+        // 通过 Hub /api/nodes 返回的 config_path 命中，且约束根严格为对应的 .anet/nodes 目录
+        let proj_cfg_str = proj_cfg.to_string_lossy().into_owned();
+        let verified = resolve_local_node_by_id("n_proj_1", Some(&proj_cfg_str), Some(home.path()))
+            .expect("project-dir node under .anet/nodes/<dir>/config.json must resolve");
+        assert_eq!(verified.root_dir, fs::canonicalize(&proj_nodes_root).unwrap());
+        let read = read_verified_node_chunked(&verified, &LocalLogFilter::from_raw(Some(50), None, None, None), None);
+        assert_eq!(read.files, vec!["2026-12-05.log"]);
+        assert_eq!(read.lines.len(), 2);
+        assert!(read.lines[0].text.contains("started from project dir"));
+        assert!(!read.lines[1].text.contains("ntok_proj_secret_987654"));
+        assert!(read.lines[1].text.contains("[REDACTED]"));
+
+        // 断网恢复：授权缓存里记住的 Hub config_path 断网后仍能解析并读日志
+        let mut grants = PersistedGrants::default();
+        let scope = auth_scope_fingerprint("https://hub.example", "utok_proj_user", Some("net_1"));
+        assert!(authorize_with_outcome(
+            &mut grants,
+            &scope,
+            "n_proj_1",
+            1_700_000_000,
+            HubVisibilityOutcome::Visible {
+                hub_config_path: Some(proj_cfg_str.clone()),
+            },
+        )
+        .is_some());
+        let cached_cfg = authorize_with_outcome(
+            &mut grants,
+            &scope,
+            "n_proj_1",
+            1_700_000_600,
+            HubVisibilityOutcome::NetworkError,
+        )
+        .flatten()
+        .expect("offline grant must retain Hub config_path");
+        assert!(resolve_local_node_by_id("n_proj_1", Some(&cached_cfg), Some(home.path())).is_some());
+
+        // 2. 也接受 .../.anet/config.json 形态（约束根为对应 .anet 目录）
+        let flat_anet = workspace.path().join("flat_proj").join(".anet");
+        fs::create_dir_all(flat_anet.join("logs")).unwrap();
+        let flat_cfg = flat_anet.join("config.json");
+        fs::write(&flat_cfg, r#"{"node_id":"n_flat_1"}"#).unwrap();
+        fs::write(flat_anet.join("logs").join("2026-12-05.log"), "[12:01:00] [INFO ] flat ok\n").unwrap();
+        let flat_verified =
+            resolve_local_node_by_id("n_flat_1", Some(&flat_cfg.to_string_lossy()), Some(home.path()))
+                .expect(".anet/config.json shape must resolve");
+        assert_eq!(flat_verified.root_dir, fs::canonicalize(&flat_anet).unwrap());
+
+        // 3. 负例：同样结构但缺少 .anet/nodes（或路径形态不符）一律拒绝！
+        for bad_rel in [
+            "bad_no_anet/a",
+            "bad_nodes_only/nodes/a",
+            "bad_wrong_parent/.anet/other/a",
+            "bad_too_deep/.anet/nodes/a/sub",
+        ] {
+            let dir = workspace.path().join(bad_rel);
+            fs::create_dir_all(dir.join("logs")).unwrap();
+            let cfg = dir.join("config.json");
+            fs::write(&cfg, r#"{"node_id":"n_bad_shape"}"#).unwrap();
+            fs::write(dir.join("logs").join("2026-12-05.log"), "[12:02:00] [INFO ] nope\n").unwrap();
+            assert!(
+                resolve_local_node_by_id("n_bad_shape", Some(&cfg.to_string_lossy()), Some(home.path())).is_none(),
+                "must reject non-.anet/nodes path shape: {bad_rel}"
+            );
+        }
+
+        // 4. 负例（Unix）：路径中间任意一层含软链一律拒绝！
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_proj = workspace.path().join("link_proj");
+            symlink(workspace.path().join("proj"), &link_proj).unwrap();
+            let via_proj_link = link_proj.join(".anet").join("nodes").join("a").join("config.json");
+            assert!(
+                resolve_local_node_by_id("n_proj_1", Some(&via_proj_link.to_string_lossy()), Some(home.path()))
+                    .is_none(),
+                "must reject Hub config_path with symlink ancestor"
+            );
+
+            let holder = workspace.path().join("link_anet_holder");
+            fs::create_dir_all(&holder).unwrap();
+            symlink(workspace.path().join("proj").join(".anet"), holder.join(".anet")).unwrap();
+            let via_anet_link = holder.join(".anet").join("nodes").join("a").join("config.json");
+            assert!(
+                resolve_local_node_by_id("n_proj_1", Some(&via_anet_link.to_string_lossy()), Some(home.path()))
+                    .is_none(),
+                "must reject Hub config_path with symlink .anet dir"
+            );
         }
     }
 }

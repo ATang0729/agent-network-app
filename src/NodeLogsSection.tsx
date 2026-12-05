@@ -575,8 +575,15 @@ function LogsViewer({
     ? (meta.hasMore ? ' · 还有更早的日志' : '')
     : (meta.matched > lines.length ? ` · 还有更早的 ${meta.matched - lines.length} 行` : '');
 
+  const offlineHint = source === 'local' && session.status === 'offline' ? (
+    <Text style={{ color: colors.textMuted, fontSize: type.small }} testID="node-logs-offline-hint">
+      节点离线了，下面是它这台电脑上的日志
+    </Text>
+  ) : null;
+
   return (
     <View style={{ flex: 1, minHeight: 0, gap: spacing.sm }}>
+      {offlineHint}
       {toolbar}
       <View style={{ flex: 1, minHeight: 160, backgroundColor: colors.card, borderRadius: radius.lg, overflow: 'hidden' }} testID="node-logs-viewer">
         {status ?? (
@@ -603,14 +610,6 @@ function LogsViewer({
         )}
       </View>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, minHeight: 18 }}>
-        {source === 'local' ? (
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }} testID="node-logs-direct-mark">
-            <View style={{ width: 6, height: 6, borderRadius: radius.pill, backgroundColor: colors.running }} />
-            <Text style={{ color: colors.textMuted, fontSize: type.caption }}>
-              {session.status === 'offline' ? '离线可读' : '直连'}
-            </Text>
-          </View>
-        ) : null}
         <Text style={{ color: colors.textMuted, fontSize: type.caption }} testID="node-logs-footer">
           {lines.length ? `${lines.length} 行${olderSummary}${!detailed && shown.length < lines.length ? ` · 简洁模式藏了 ${lines.length - shown.length} 行调试` : ''}` : ''}
           {follow ? `${lines.length ? ' · ' : ''}${source === 'local' ? '实时跟随中' : `实时跟随中，每 ${LOGS_FOLLOW_MS / 1000} 秒刷新`}` : ''}

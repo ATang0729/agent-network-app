@@ -22,9 +22,9 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, LazyLock, Mutex,
     },
     thread,
@@ -48,7 +48,7 @@ pub const LOG_REDACTED: &str = "[REDACTED]";
 const MAX_CONFIG_JSON_BYTES: u64 = 64 * 1024;
 const MAX_SECRETS_ENV_BYTES: u64 = 256 * 1024;
 const MAX_SCAN_ENTRIES: usize = 128;
-const MAX_ACTIVE_WATCHES: usize = 16;
+const MAX_ACTIVE_WATCHES: usize = 8;
 const ONLINE_VERIFY_TTL_SECS: u64 = 30;
 const OFFLINE_GRANT_TTL_SECS: u64 = 7 * 24 * 3600;
 const HUB_VERIFY_TIMEOUT_MS: u64 = 3_000;
@@ -547,44 +547,73 @@ fn home_dir() -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
-/// 仅从受控的本机 `~/.anet` 节点根目录中按 `node_id` 推导节点目录（绝不接受任何前端传入路径）。
-fn resolve_local_node_by_id(node_id: &str, home: Option<&Path>) -> Option<VerifiedNode> {
+/// 仅从受控的本机 `~/.anet` 节点根目录，或 Hub `/api/nodes` 亲口返回的 `config_path` 中按 `node_id` 推导节点目录
+/// （前端绝不传路径；两种路径均强制拒绝 `..`、拒绝 symlink、`canonicalize` 边界核验与 `config.json` `node_id` 精确匹配）。
+fn resolve_local_node_by_id(
+    node_id: &str,
+    hub_config_path: Option<&str>,
+    home: Option<&Path>,
+) -> Option<VerifiedNode> {
     let node_id = validate_node_id(node_id).ok()?;
-    let home = home?;
-    let anet = home.join(".anet");
-    let anet_meta = fs::symlink_metadata(&anet).ok()?;
-    if anet_meta.file_type().is_symlink() || !anet_meta.is_dir() {
-        return None;
-    }
-    let canonical_anet = fs::canonicalize(&anet).ok()?;
 
-    let roots = [
-        canonical_anet.join("nodes"),
-        canonical_anet.join("app").join("local-daemon").join(".anet").join("nodes"),
-        canonical_anet
-            .join("app")
-            .join("local-daemon")
-            .join("home")
-            .join(".anet")
-            .join("nodes"),
-    ];
-    for root in roots {
-        if let Some(verified) = scan_confined_nodes_root(&root, node_id) {
-            if verified.node_dir.starts_with(&canonical_anet) {
-                return Some(verified);
+    // 1. 优先查受控 ~/.anet 节点根目录
+    if let Some(home) = home {
+        let anet = home.join(".anet");
+        if let Ok(anet_meta) = fs::symlink_metadata(&anet) {
+            if !anet_meta.file_type().is_symlink() && anet_meta.is_dir() {
+                if let Ok(canonical_anet) = fs::canonicalize(&anet) {
+                    let roots = [
+                        canonical_anet.join("nodes"),
+                        canonical_anet.join("app").join("local-daemon").join(".anet").join("nodes"),
+                        canonical_anet
+                            .join("app")
+                            .join("local-daemon")
+                            .join("home")
+                            .join(".anet")
+                            .join("nodes"),
+                    ];
+                    for root in roots {
+                        if let Some(verified) = scan_confined_nodes_root(&root, node_id) {
+                            if verified.node_dir.starts_with(&canonical_anet) {
+                                return Some(verified);
+                            }
+                        }
+                    }
+                    let root_cfg = canonical_anet.join("config.json");
+                    if let Some(verified) = verify_confined_config(&root_cfg, &canonical_anet, node_id) {
+                        return Some(verified);
+                    }
+                }
             }
         }
     }
-    // 兼容单节点直接落在 ~/.anet/config.json 的布局（仍严格约束在 ~/.anet 内）
-    let root_cfg = canonical_anet.join("config.json");
-    verify_confined_config(&root_cfg, &canonical_anet, node_id)
+
+    // 2. 兼容自定义工作目录节点（仅使用 Hub /api/nodes 亲口返回的 config_path，非前端入参；仍严格禁 .. / 软链并约束在其父目录内）
+    if let Some(raw_cfg) = hub_config_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let cand = PathBuf::from(raw_cfg);
+        if cand.is_absolute() && !cand.components().any(|c| matches!(c, Component::ParentDir)) {
+            if let Some(parent) = cand.parent() {
+                if let Ok(pmeta) = fs::symlink_metadata(parent) {
+                    if !pmeta.file_type().is_symlink() && pmeta.is_dir() {
+                        if let Ok(canonical_parent) = fs::canonicalize(parent) {
+                            if let Some(verified) = verify_confined_config(&cand, &canonical_parent, node_id) {
+                                return Some(verified);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
 
 // ── 双重核验：Hub 当前登录用户可见节点校验 + 断网受限授权缓存 ──
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HubVisibilityOutcome {
-    Visible,
+    Visible { hub_config_path: Option<String> },
     NotVisible,
     Unauthorized,
     NetworkError,
@@ -600,10 +629,17 @@ fn auth_scope_fingerprint(server_url: &str, token: &str, network_id: Option<&str
     format!("{:x}", hasher.finalize())
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct GrantEntry {
+    verified_at: u64,
+    #[serde(default)]
+    hub_config_path: Option<String>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct PersistedGrants {
-    /// scope_fingerprint -> (node_id -> verified_at_epoch_secs)
-    scopes: HashMap<String, HashMap<String, u64>>,
+    /// scope_fingerprint -> (node_id -> GrantEntry)
+    scopes: HashMap<String, HashMap<String, GrantEntry>>,
 }
 
 static GRANT_CACHE: LazyLock<Mutex<Option<PersistedGrants>>> = LazyLock::new(|| Mutex::new(None));
@@ -654,22 +690,22 @@ fn with_grant_cache<R>(home: Option<&Path>, f: impl FnOnce(&mut PersistedGrants,
     res
 }
 
-fn has_fresh_online_grant(grants: &PersistedGrants, scope: &str, node_id: &str, now_secs: u64) -> bool {
+fn fresh_online_grant(grants: &PersistedGrants, scope: &str, node_id: &str, now_secs: u64) -> Option<Option<String>> {
     grants
         .scopes
         .get(scope)
         .and_then(|m| m.get(node_id))
-        .map(|&ts| now_secs.saturating_sub(ts) <= ONLINE_VERIFY_TTL_SECS)
-        .unwrap_or(false)
+        .filter(|e| now_secs.saturating_sub(e.verified_at) <= ONLINE_VERIFY_TTL_SECS)
+        .map(|e| e.hub_config_path.clone())
 }
 
-fn has_offline_grant(grants: &PersistedGrants, scope: &str, node_id: &str, now_secs: u64) -> bool {
+fn offline_grant(grants: &PersistedGrants, scope: &str, node_id: &str, now_secs: u64) -> Option<Option<String>> {
     grants
         .scopes
         .get(scope)
         .and_then(|m| m.get(node_id))
-        .map(|&ts| now_secs.saturating_sub(ts) <= OFFLINE_GRANT_TTL_SECS)
-        .unwrap_or(false)
+        .filter(|e| now_secs.saturating_sub(e.verified_at) <= OFFLINE_GRANT_TTL_SECS)
+        .map(|e| e.hub_config_path.clone())
 }
 
 static HUB_VERIFY_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -680,7 +716,7 @@ static HUB_VERIFY_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .unwrap_or_else(|_| reqwest::Client::new())
 });
 
-/// Rust 侧亲自向 Hub 校验：当前登录用户（`token`）是否能看到目标 `node_id`。
+/// Rust 侧亲自向 Hub 校验：当前登录用户（`token`）是否能看到目标 `node_id`（并获取 Hub 上报的 config_path）。
 async fn query_hub_node_visibility(
     server_url: &str,
     token: &str,
@@ -726,53 +762,57 @@ async fn query_hub_node_visibility(
     let Ok(body) = resp.json::<serde_json::Value>().await else {
         return HubVisibilityOutcome::NetworkError;
     };
-    let visible = body
+    let found = body
         .get("nodes")
         .and_then(|v| v.as_array())
-        .map(|arr| {
+        .and_then(|arr| {
             arr.iter()
-                .any(|item| item.get("node_id").and_then(|v| v.as_str()) == Some(node_id))
-        })
-        .unwrap_or(false);
-    if visible {
-        HubVisibilityOutcome::Visible
+                .find(|item| item.get("node_id").and_then(|v| v.as_str()) == Some(node_id))
+        });
+    if let Some(item) = found {
+        let hub_config_path = item
+            .get("config_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        HubVisibilityOutcome::Visible { hub_config_path }
     } else {
         HubVisibilityOutcome::NotVisible
     }
 }
 
 /// 执行双重核验里的 Hub 可见性判定，并维护按用户指纹隔离的断网授权缓存：
-/// - 在线 30s 内已核验过直接放行（翻页零额外 Hub 请求）；
-/// - Hub 返回 Visible → 刷新授权并放行；
-/// - Hub 返回 NotVisible / Unauthorized → 撤销缓存并拒绝（看不到的节点本机有日志也不给）；
-/// - Hub 断网不可达 → 仅当该登录用户此前已被 Hub 核验过该 node_id 时放行（支持断网/崩掉查日志）。
+/// 返回 `Some(hub_config_path)` 表示允许访问，返回 `None` 表示拒绝。
 fn authorize_with_outcome(
     grants: &mut PersistedGrants,
     scope: &str,
     node_id: &str,
     now_secs: u64,
     outcome: HubVisibilityOutcome,
-) -> bool {
+) -> Option<Option<String>> {
     match outcome {
-        HubVisibilityOutcome::Visible => {
-            grants
-                .scopes
-                .entry(scope.to_owned())
-                .or_default()
-                .insert(node_id.to_owned(), now_secs);
-            true
+        HubVisibilityOutcome::Visible { hub_config_path } => {
+            grants.scopes.entry(scope.to_owned()).or_default().insert(
+                node_id.to_owned(),
+                GrantEntry {
+                    verified_at: now_secs,
+                    hub_config_path: hub_config_path.clone(),
+                },
+            );
+            Some(hub_config_path)
         }
         HubVisibilityOutcome::NotVisible => {
             if let Some(m) = grants.scopes.get_mut(scope) {
                 m.remove(node_id);
             }
-            false
+            None
         }
         HubVisibilityOutcome::Unauthorized => {
             grants.scopes.remove(scope);
-            false
+            None
         }
-        HubVisibilityOutcome::NetworkError => has_offline_grant(grants, scope, node_id, now_secs),
+        HubVisibilityOutcome::NetworkError => offline_grant(grants, scope, node_id, now_secs),
     }
 }
 
@@ -782,9 +822,9 @@ async fn ensure_hub_authorized(
     network_id: Option<&str>,
     node_id: &str,
     home: Option<&Path>,
-) -> bool {
+) -> Option<Option<String>> {
     if token.trim().is_empty() || server_url.trim().is_empty() {
-        return false;
+        return None;
     }
     let scope = auth_scope_fingerprint(server_url, token, network_id);
     let now = now_epoch_secs();
@@ -796,10 +836,10 @@ async fn ensure_hub_authorized(
                 .map(load_grants_from_disk)
                 .unwrap_or_default()
         });
-        has_fresh_online_grant(grants, &scope, node_id, now)
+        fresh_online_grant(grants, &scope, node_id, now)
     };
-    if fresh {
-        return true;
+    if let Some(cfg_path) = fresh {
+        return Some(cfg_path);
     }
 
     let outcome = query_hub_node_visibility(server_url, token, network_id, node_id).await;
@@ -1246,8 +1286,10 @@ impl IncrementalReader {
 struct ActiveWatch {
     _watcher: RecommendedWatcher,
     stop: Arc<AtomicBool>,
+    created_seq: u64,
 }
 
+static WATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_WATCHES: LazyLock<Mutex<HashMap<String, ActiveWatch>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -1309,18 +1351,27 @@ where
         let mut map = ACTIVE_WATCHES
             .lock()
             .map_err(|_| "watch registry poisoned".to_owned())?;
-        if map.len() >= MAX_ACTIVE_WATCHES {
-            if let Some(oldest) = map.keys().next().cloned() {
-                if let Some(removed) = map.remove(&oldest) {
+        // 并发监听上限（MAX_ACTIVE_WATCHES = 8）：超限时按 created_seq 淘汰最旧的 watcher，防泄漏。
+        while map.len() >= MAX_ACTIVE_WATCHES {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, w)| w.created_seq)
+                .map(|(k, _)| k.clone());
+            if let Some(oldest_key) = oldest {
+                if let Some(removed) = map.remove(&oldest_key) {
                     removed.stop.store(true, Ordering::SeqCst);
                 }
+            } else {
+                break;
             }
         }
+        let seq = WATCH_SEQ.fetch_add(1, Ordering::Relaxed);
         map.insert(
             watch_id.clone(),
             ActiveWatch {
                 _watcher: watcher,
                 stop,
+                created_seq: seq,
             },
         );
     }
@@ -1405,7 +1456,10 @@ pub async fn read_node_log(
             grep,
             since_ts,
         } => {
-            let Some(verified) = resolve_local_node_by_id(&node_id, home.as_deref()) else {
+            // 先做 Hub 可见性双重核验（同时拿 Hub 亲口上报的 config_path，前端零路径入参）。
+            let Some(hub_config_path) =
+                ensure_hub_authorized(&server_url, &token, network_id.as_deref(), &node_id, home.as_deref()).await
+            else {
                 return Ok(ReadNodeLogResponse::Read {
                     matched: false,
                     files: Vec::new(),
@@ -1417,8 +1471,7 @@ pub async fn read_node_log(
                     now_ts: now_epoch_ms(),
                 });
             };
-            // 双重核验：本机存在 + 当前登录用户在 Hub 可见（断网时仅认该用户已核验缓存）。
-            if !ensure_hub_authorized(&server_url, &token, network_id.as_deref(), &node_id, home.as_deref()).await {
+            let Some(verified) = resolve_local_node_by_id(&node_id, hub_config_path.as_deref(), home.as_deref()) else {
                 return Ok(ReadNodeLogResponse::Read {
                     matched: false,
                     files: Vec::new(),
@@ -1429,7 +1482,7 @@ pub async fn read_node_log(
                     next_cursor: None,
                     now_ts: now_epoch_ms(),
                 });
-            }
+            };
             let filter = LocalLogFilter::from_raw(lines, level, grep, since_ts);
             let res = read_verified_node_chunked(&verified, &filter, cursor);
             Ok(ReadNodeLogResponse::Read {
@@ -1452,11 +1505,13 @@ pub async fn read_node_log(
             level,
             grep,
         } => {
-            let verified = resolve_local_node_by_id(&node_id, home.as_deref())
-                .ok_or_else(|| "local_node_not_verified".to_owned())?;
-            if !ensure_hub_authorized(&server_url, &token, network_id.as_deref(), &node_id, home.as_deref()).await {
+            let Some(hub_config_path) =
+                ensure_hub_authorized(&server_url, &token, network_id.as_deref(), &node_id, home.as_deref()).await
+            else {
                 return Err("local_node_not_verified".to_owned());
-            }
+            };
+            let verified = resolve_local_node_by_id(&node_id, hub_config_path.as_deref(), home.as_deref())
+                .ok_or_else(|| "local_node_not_verified".to_owned())?;
             let filter = LocalLogFilter::from_raw(Some(LOCAL_LOGS_MAX_LINES), level, grep, None);
             let wid = watch_id.clone();
             let wid_err = watch_id.clone();
@@ -1516,13 +1571,13 @@ mod tests {
         let (_cfg, _logs) = write_home_node(home.path(), "alpha", "n_real_1", "ntok_secret_real_123456");
 
         // 正常推导命中
-        assert!(resolve_local_node_by_id("n_real_1", Some(home.path())).is_some());
+        assert!(resolve_local_node_by_id("n_real_1", None, Some(home.path())).is_some());
         // 不存在的 node_id 拒绝
-        assert!(resolve_local_node_by_id("n_other_2", Some(home.path())).is_none());
+        assert!(resolve_local_node_by_id("n_other_2", None, Some(home.path())).is_none());
         // 含 ../ 或路径分隔符的恶意 node_id 全部拒绝
         for bad in ["../alpha", "..\\alpha", "a/b", "n_real_1\0", " ", ""] {
             assert!(
-                resolve_local_node_by_id(bad, Some(home.path())).is_none(),
+                resolve_local_node_by_id(bad, None, Some(home.path())).is_none(),
                 "must reject malicious node_id: {bad:?}"
             );
         }
@@ -1544,7 +1599,7 @@ mod tests {
 
         // 1. 节点目录是软链指向 anet 外部 → 必须拒绝
         symlink(&outside_node, nodes_root.join("n_esc_1")).unwrap();
-        assert!(resolve_local_node_by_id("n_esc_1", Some(home.path())).is_none());
+        assert!(resolve_local_node_by_id("n_esc_1", None, Some(home.path())).is_none());
 
         // 2. config.json 是软链 → 必须拒绝
         let link_cfg_dir = nodes_root.join("n_esc_2");
@@ -1552,19 +1607,19 @@ mod tests {
         let outside_cfg = outside.path().join("cfg2.json");
         fs::write(&outside_cfg, r#"{"node_id":"n_esc_2"}"#).unwrap();
         symlink(&outside_cfg, link_cfg_dir.join("config.json")).unwrap();
-        assert!(resolve_local_node_by_id("n_esc_2", Some(home.path())).is_none());
+        assert!(resolve_local_node_by_id("n_esc_2", None, Some(home.path())).is_none());
 
         // 3. logs/ 目录是软链指向外部 → 整个节点拒绝
         let link_logs_dir = nodes_root.join("n_esc_3");
         fs::create_dir_all(&link_logs_dir).unwrap();
         fs::write(link_logs_dir.join("config.json"), r#"{"node_id":"n_esc_3"}"#).unwrap();
         symlink(outside_node.join("logs"), link_logs_dir.join("logs")).unwrap();
-        assert!(resolve_local_node_by_id("n_esc_3", Some(home.path())).is_none());
+        assert!(resolve_local_node_by_id("n_esc_3", None, Some(home.path())).is_none());
 
         // 4. logs/ 内单个日志文件是软链指向外部 → 忽略不读
         let (_cfg4, logs4) = write_home_node(home.path(), "n_esc_4", "n_esc_4", "ntok_secret_444");
         symlink(outside_node.join("logs").join("2026-12-05.log"), logs4.join("2026-12-05.log")).unwrap();
-        let verified4 = resolve_local_node_by_id("n_esc_4", Some(home.path())).unwrap();
+        let verified4 = resolve_local_node_by_id("n_esc_4", None, Some(home.path())).unwrap();
         assert!(list_allowed_log_files(&verified4.log_dir, &verified4.root_dir, 14).is_empty());
     }
 
@@ -1576,23 +1631,32 @@ mod tests {
         let t0 = 1_700_000_000u64;
 
         // 1. 看不到的节点：即使本机有日志，Hub 返回 NotVisible → 拒绝
-        assert!(!authorize_with_outcome(&mut grants, &scope_user_a, "n_hidden", t0, HubVisibilityOutcome::NotVisible));
+        assert!(authorize_with_outcome(&mut grants, &scope_user_a, "n_hidden", t0, HubVisibilityOutcome::NotVisible).is_none());
         // 断网时从未授权过的隐藏节点依然拒绝
-        assert!(!authorize_with_outcome(&mut grants, &scope_user_a, "n_hidden", t0 + 10, HubVisibilityOutcome::NetworkError));
+        assert!(authorize_with_outcome(&mut grants, &scope_user_a, "n_hidden", t0 + 10, HubVisibilityOutcome::NetworkError).is_none());
 
-        // 2. 用户 A 看得到的节点：Hub 返回 Visible → 放行并记录授权缓存
-        assert!(authorize_with_outcome(&mut grants, &scope_user_a, "n_mine", t0, HubVisibilityOutcome::Visible));
-        assert!(has_fresh_online_grant(&grants, &scope_user_a, "n_mine", t0 + 10));
+        // 2. 用户 A 看得到的节点：Hub 返回 Visible → 放行并记录授权缓存（含 Hub 上报的 config_path）
+        let ok = authorize_with_outcome(
+            &mut grants,
+            &scope_user_a,
+            "n_mine",
+            t0,
+            HubVisibilityOutcome::Visible {
+                hub_config_path: Some("/work/custom/.anet/nodes/mine/config.json".into()),
+            },
+        );
+        assert_eq!(ok, Some(Some("/work/custom/.anet/nodes/mine/config.json".into())));
+        assert!(fresh_online_grant(&grants, &scope_user_a, "n_mine", t0 + 10).is_some());
 
         // 3. 断网后：用户 A 仍可看自己已核验过的同机节点日志
-        assert!(authorize_with_outcome(&mut grants, &scope_user_a, "n_mine", t0 + 600, HubVisibilityOutcome::NetworkError));
+        assert!(authorize_with_outcome(&mut grants, &scope_user_a, "n_mine", t0 + 600, HubVisibilityOutcome::NetworkError).is_some());
 
         // 4. 换登录用户 B（同台电脑）：绝不能继承用户 A 的缓存授权！
-        assert!(!authorize_with_outcome(&mut grants, &scope_user_b, "n_mine", t0 + 600, HubVisibilityOutcome::NetworkError));
+        assert!(authorize_with_outcome(&mut grants, &scope_user_b, "n_mine", t0 + 600, HubVisibilityOutcome::NetworkError).is_none());
 
         // 5. 权限被回收（Hub 恢复在线并返回 NotVisible）：立刻吊销缓存，再次断网也不再放行
-        assert!(!authorize_with_outcome(&mut grants, &scope_user_a, "n_mine", t0 + 700, HubVisibilityOutcome::NotVisible));
-        assert!(!authorize_with_outcome(&mut grants, &scope_user_a, "n_mine", t0 + 710, HubVisibilityOutcome::NetworkError));
+        assert!(authorize_with_outcome(&mut grants, &scope_user_a, "n_mine", t0 + 700, HubVisibilityOutcome::NotVisible).is_none());
+        assert!(authorize_with_outcome(&mut grants, &scope_user_a, "n_mine", t0 + 710, HubVisibilityOutcome::NetworkError).is_none());
     }
 
     #[test]
@@ -1616,7 +1680,7 @@ mod tests {
         ];
         fs::write(logs.join("2026-12-05.log"), format!("{}\n", raw_lines.join("\n"))).unwrap();
 
-        let verified = resolve_local_node_by_id("n_sec_1", Some(home.path())).unwrap();
+        let verified = resolve_local_node_by_id("n_sec_1", None, Some(home.path())).unwrap();
         let all = read_verified_node_chunked(&verified, &LocalLogFilter::from_raw(Some(500), None, None, None), None);
         assert_eq!(all.lines.len(), 7);
         let joined = all.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
@@ -1663,7 +1727,7 @@ mod tests {
         assert!(file_len > 1_100_000);
         fs::write(logs.join("2026-12-05.log"), &content).unwrap();
 
-        let verified = resolve_local_node_by_id("n_big_1", Some(home.path())).unwrap();
+        let verified = resolve_local_node_by_id("n_big_1", None, Some(home.path())).unwrap();
         let page1 = read_verified_node_chunked(&verified, &LocalLogFilter::from_raw(Some(300), None, None, None), None);
         assert_eq!(page1.lines.len(), 300);
         assert!(page1.has_more);
@@ -1691,7 +1755,7 @@ mod tests {
         fs::write(logs.join("start-1.log"), "[09:00:00] [INFO ] [roll] old start\n").unwrap();
         thread::sleep(Duration::from_millis(20));
         fs::write(logs.join("start-2.log"), "[09:01:00] [INFO ] [roll] new start\n").unwrap();
-        let verified = resolve_local_node_by_id("n_roll_1", Some(home.path())).unwrap();
+        let verified = resolve_local_node_by_id("n_roll_1", None, Some(home.path())).unwrap();
         let start_res = read_verified_node_chunked(&verified, &LocalLogFilter::from_raw(Some(100), None, None, None), None);
         assert_eq!(start_res.files, vec!["start-2.log"]);
         assert!(start_res.lines[0].text.contains("new start"));
@@ -1728,7 +1792,7 @@ mod tests {
         let log_file = logs.join("2026-12-05.log");
         fs::write(&log_file, "[12:00:00] [INFO ] [live] boot\n").unwrap();
 
-        let verified = resolve_local_node_by_id("n_live_1", Some(home.path())).unwrap();
+        let verified = resolve_local_node_by_id("n_live_1", None, Some(home.path())).unwrap();
         let (tx, rx) = mpsc::channel::<Vec<LocalLogLine>>();
         let watch_id = format!("test-watch-{}", now_epoch_ms());
         let files = start_watch_with_callback(
@@ -1756,5 +1820,51 @@ mod tests {
 
         stop_watch_inner(&watch_id);
         assert!(!ACTIVE_WATCHES.lock().unwrap().contains_key(&watch_id));
+    }
+
+    #[test]
+    fn evicts_oldest_watcher_when_cap_of_eight_is_exceeded() {
+        let home = tempdir().unwrap();
+        let (_cfg, logs) = write_home_node(home.path(), "cap", "n_cap_1", "ntok_cap_secret_123");
+        fs::write(logs.join("2026-12-05.log"), "[12:00:00] [INFO ] [cap] ok\n").unwrap();
+        let verified = resolve_local_node_by_id("n_cap_1", None, Some(home.path())).unwrap();
+
+        let prefix = format!("cap-test-{}", now_epoch_ms());
+        let ids: Vec<String> = (0..=MAX_ACTIVE_WATCHES).map(|i| format!("{prefix}-{i}")).collect();
+        for id in &ids {
+            start_watch_with_callback(
+                id.clone(),
+                verified.clone(),
+                LocalLogFilter::from_raw(Some(100), None, None, None),
+                |_, _| {},
+            )
+            .expect("watcher should start");
+        }
+        {
+            let map = ACTIVE_WATCHES.lock().unwrap();
+            assert!(map.len() <= MAX_ACTIVE_WATCHES);
+            assert!(!map.contains_key(&ids[0]), "oldest watcher should be evicted");
+            assert!(map.contains_key(&ids[MAX_ACTIVE_WATCHES]), "newest watcher should be retained");
+        }
+        for id in &ids {
+            stop_watch_inner(id);
+        }
+    }
+
+    #[test]
+    fn matches_shared_redaction_fixture() {
+        #[derive(Deserialize)]
+        struct Case {
+            name: String,
+            input: String,
+            expected: String,
+        }
+        let raw = include_str!("../../src/log-redaction-fixtures.json");
+        let cases: Vec<Case> = serde_json::from_str(raw).expect("valid shared fixture json");
+        assert!(cases.len() >= 8);
+        let redactor = LocalLogRedactor::default();
+        for c in cases {
+            assert_eq!(redactor.redact(&c.input), c.expected, "fixture mismatch: {}", c.name);
+        }
     }
 }

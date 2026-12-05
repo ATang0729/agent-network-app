@@ -121,18 +121,27 @@ const ck = (name: string, cond: boolean, extra = '') => {
     !bridge.includes('config_path') && !bridge.includes('project_dir')
     && !section.includes('configPath') && !section.includes('projectDir')
     && !detail.includes('configPath={') && !rail.includes('projectDir={'));
-  ck('界面不出现「本机 / Hub」切换设置项，仅保留克制微标',
+  ck('界面零内部词与切换开关，仅在节点离线时展示自然提示',
     !section.includes('本机直连') && !section.includes('经 Hub 远程')
-    && !section.includes('node-logs-source-switch')
-    && section.includes('testID="node-logs-direct-mark"'));
+    && !section.includes('本机文件监听') && !section.includes('node-logs-source-switch')
+    && !section.includes('node-logs-direct-mark')
+    && section.includes('节点离线了，下面是它这台电脑上的日志'));
   ck('NodeDetailScreen 断网错误态仍可凭离线缓存 node_id 查看日志',
     detail.includes('testID="node-detail-offline-logs"') && detail.includes('peekNodeIdForAlias'));
-  ck('Rust 侧强制 anet 根目录 canonicalize 禁逃逸 + Hub 可见节点双重核验 + 先脱敏后过滤',
+  ck('Rust 侧强制 anet 根目录 canonicalize 禁逃逸 + Hub 可见节点双重核验 + watcher 上限 8 + 先脱敏后过滤 + 共享脱敏样例',
     rustLogs.includes('starts_with(canonical_root)')
     && rustLogs.includes('file_type().is_symlink()')
     && rustLogs.includes('ensure_hub_authorized')
     && rustLogs.includes('authorize_with_outcome')
+    && rustLogs.includes('MAX_ACTIVE_WATCHES: usize = 8')
+    && rustLogs.includes('log-redaction-fixtures.json')
     && rustLogs.includes('line.text = verified.redactor.redact(&line.text);'));
+
+  const fixtures = JSON.parse(readFileSync(new URL('./log-redaction-fixtures.json', import.meta.url), 'utf8')) as Array<{ name: string; input: string; expected: string }>;
+  ck('共享脱敏样例 fixture 完整且无明文泄漏',
+    Array.isArray(fixtures)
+    && fixtures.length >= 8
+    && fixtures.every(f => typeof f.input === 'string' && typeof f.expected === 'string' && (f.name === 'ordinary_log_unchanged' || f.expected.includes('[REDACTED]'))));
 }
 
 console.log(`\nlocal node logs: ${pass}/${total} checks passed`);

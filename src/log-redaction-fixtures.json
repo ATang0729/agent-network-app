@@ -1,0 +1,47 @@
+[
+  {
+    "name": "commhub_tokens",
+    "input": "[12:00:01] [INFO ] [n] tok=ntok_abc123XYZ and utok_xyz789 and atok_demo001",
+    "expected": "[12:00:01] [INFO ] [n] tok=ntok_[REDACTED] and utok_[REDACTED] and atok_[REDACTED]"
+  },
+  {
+    "name": "authorization_bearer_bare",
+    "input": "[12:00:02] [INFO ] [n] Authorization: Bearer superSecretBearer999",
+    "expected": "[12:00:02] [INFO ] [n] Authorization: [REDACTED]"
+  },
+  {
+    "name": "authorization_json_quoted",
+    "input": "[12:00:03] [INFO ] [n] {\"authorization\": \"Basic dXNlcjpwYXNz\"}",
+    "expected": "[12:00:03] [INFO ] [n] {\"authorization\": \"[REDACTED]\"}"
+  },
+  {
+    "name": "bearer_standalone",
+    "input": "[12:00:04] [INFO ] [n] header Bearer tok_part.123_abc-def",
+    "expected": "[12:00:04] [INFO ] [n] header Bearer [REDACTED]"
+  },
+  {
+    "name": "jwt",
+    "input": "[12:00:05] [INFO ] [n] jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+    "expected": "[12:00:05] [INFO ] [n] jwt=[REDACTED]"
+  },
+  {
+    "name": "vendor_keys",
+    "input": "[12:00:06] [INFO ] [n] sk-abcdef1234567890abcd xai-abcdef1234567890abcd gsk_abcdef1234567890abcd AIzaSyD123456789012345678901234567890",
+    "expected": "[12:00:06] [INFO ] [n] [REDACTED] [REDACTED] [REDACTED] [REDACTED]"
+  },
+  {
+    "name": "github_aws_db_url",
+    "input": "[12:00:07] [INFO ] [n] ghp_1234567890abcdef1234567890abcdef1234 AKIAIOSFODNN7EXAMPLE postgres://admin:superpass@db.local:5432/app",
+    "expected": "[12:00:07] [INFO ] [n] [REDACTED] [REDACTED] [REDACTED]"
+  },
+  {
+    "name": "secret_key_assignments",
+    "input": "[12:00:08] [ERROR] [n] api_key=myRawApiKey123 password=\"myRawPass\" accessToken='mySinglePass'",
+    "expected": "[12:00:08] [ERROR] [n] api_key=[REDACTED] password=\"[REDACTED]\" accessToken='[REDACTED]'"
+  },
+  {
+    "name": "ordinary_log_unchanged",
+    "input": "[12:00:09] [INFO ] [n] heartbeat ok seq=42 latency=12ms",
+    "expected": "[12:00:09] [INFO ] [n] heartbeat ok seq=42 latency=12ms"
+  }
+]

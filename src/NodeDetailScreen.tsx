@@ -523,10 +523,7 @@ export default function NodeDetailScreen({
           {header}
           <View style={{ flex: 1, minHeight: 0, padding: spacing.lg, gap: spacing.md }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexWrap: 'wrap' }}>
-              <Text style={{ color: colors.text, fontSize: 16, fontWeight: '600' }}>{alias}</Text>
-              <Text style={{ color: colors.textMuted, fontSize: 12, flex: 1 }} numberOfLines={1}>
-                网络暂不可用，当前仍可直接查看运行日志
-              </Text>
+              <Text style={{ color: colors.text, fontSize: 16, fontWeight: '600', flex: 1 }} numberOfLines={1}>{alias}</Text>
               <Pressable
                 style={({ pressed }) => [styles.retryBtn, { marginTop: 0, paddingVertical: 6, paddingHorizontal: 14 }, pressed && { opacity: 0.7 }]}
                 onPress={async () => {

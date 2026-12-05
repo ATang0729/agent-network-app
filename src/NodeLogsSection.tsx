@@ -1,10 +1,8 @@
 // 节点页「运行日志」(只读)—— 节点自己的 agent-node 运行日志末尾。
 //
-// 数据流与规则文件 / 项目文件夹同一条门铃:tailNodeLogs → hub 落 node_rules_requests(op=logs_tail)
-// + 门铃 → 节点读**自己的**日志目录、逐行脱敏、按级别 / 关键词过滤 → waitForRulesFileResult 轮询到终态。
-// 🔴 请求里没有路径;脱敏在节点上做完。hub 把结果只交给发请求的这个登录一次、读完即删,
-//    所以「实时跟随」每 3 秒发一个新请求(带 since_ts),不去跟别人的请求。
-// 版本不够(没上报 logs_capable)当场说「节点版本过旧，升级后可查看日志」,不发请求。
+// 桌面端自动核验同机（Rust 单一命令 read_node_log，零路径入参 + 双重核验 + 尾部按块分页 + OS 原生监听）；
+// 非同机或非桌面端静默回退现有门铃链路（tailNodeLogs → waitForRulesFileResult），界面不暴露内部通道词。
+// 面板再次打开先呈现上次缓存的尾部（<100ms），后台静默刷新。
 //
 // 平台(Owner 2026-09-27「Windows / Mac 跟安卓版肯定是不一样的」):
 //   桌面(pointer)—— 鼠标键盘:日志文字可拖选,Ctrl/⌘+F 聚焦搜索框,悬停高亮,导出 = 另存为 .log;
@@ -27,6 +25,11 @@ import {
   logsStatusMessage, logsSupport, logsTarget, logsText, mergeFollow, mergeOlder, moreLinesCount, nextSinceTs, parseLogsTail,
   type LogLevelFilter, type LogLine, type LogsTail,
 } from './node-logs';
+import {
+  LOCAL_LOGS_INITIAL_LINES, LOCAL_LOGS_KEEP_MAX, LOCAL_LOGS_PAGE_LINES, canUseLocalNodeLogs, peekCachedLogTail,
+  prependOlderLocalLines, readNodeLogDirect, rememberCachedLogTail, watchLocalNodeLogs,
+  type NodeLogSourceMode,
+} from './local-node-logs';
 import { isTerminal, nextPollDelayMs } from './node-rules';
 import { isFindShortcut } from './rules-find';
 import { isMacKeyboard } from './shortcuts-store';
@@ -34,29 +37,44 @@ import { colors, radius, spacing, type } from './theme';
 
 const MONO = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
 const WEB = Platform.OS === 'web';
-const INFO = '这个节点 agent-node 进程自己写的运行日志(只读,最新的在最上面;先读最新的 150 行,往下翻到底点「加载更早的」再要)。「详细」打开显示每行原文和调试行。令牌、Bearer / Authorization、带 TOKEN / KEY / SECRET / PASSWORD 的配置值在节点上就被遮住了,不会离开节点。';
+const INFO = '这个节点 agent-node 进程自己写的运行日志(只读,最新的在最上面;先读尾部,往下翻到底点「加载更早的」再要)。「详细」打开显示每行原文和调试行。令牌、Bearer / Authorization、带 TOKEN / KEY / SECRET / PASSWORD 的配置值在离开磁盘前就被遮住了。';
 
 export type NodeLogsSectionProps = {
-  cfg: HubConfig; alias?: string; node?: RulesTarget | null; session: Session;
+  cfg: HubConfig; alias?: string; node?: RulesTarget | null;
+  nodeId?: string | null;
+  session: Session;
   /** 鼠标 + 键盘的界面(pointer-ui.ts pointerUi);false = 手指。 */
   pointer: boolean;
 };
 
-export function NodeLogsSection({ cfg, alias, node, session, pointer }: NodeLogsSectionProps) {
+export function NodeLogsSection({ cfg, alias, node, nodeId, session, pointer }: NodeLogsSectionProps) {
   const s = { ...session, alias: session.alias || alias || '' };
   const support = logsSupport(s);
   const target = support.kind === 'capable' ? logsTarget({ node: node ?? null, session: s }) : null;
-  if (support.kind !== 'capable' || !target) {
+  const resolvedNodeId = (nodeId ?? node?.node_id ?? session.node_id ?? '').trim() || null;
+  const desktopDirectCapable = canUseLocalNodeLogs() && !!resolvedNodeId;
+
+  if (!desktopDirectCapable && (support.kind !== 'capable' || !target)) {
     return (
       <Card testID="node-logs-unsupported">
         <Text style={{ color: colors.failed, fontSize: type.small, lineHeight: 18 }}>{support.kind === 'unsupported' ? support.message : '找不到可以发请求的节点'}</Text>
       </Card>
     );
   }
-  return <LogsViewer cfg={cfg} target={target} alias={s.alias} pointer={pointer} session={session} />;
+  return (
+    <LogsViewer
+      cfg={cfg}
+      target={target}
+      alias={s.alias}
+      pointer={pointer}
+      session={session}
+      resolvedNodeId={resolvedNodeId}
+      unsupportedMessage={support.kind === 'unsupported' ? support.message : '找不到可以发请求的节点'}
+    />
+  );
 }
 
-type Phase = 'loading' | 'ready' | 'error';
+type Phase = 'loading' | 'ready' | 'error' | 'unsupported';
 
 // 「详细」开关:同一次打开 App 里记住(关掉面板再开不用重选);简洁是默认。
 let detailedPref = false;
@@ -75,10 +93,26 @@ function useForeground(): boolean {
   return fg;
 }
 
-function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session }: { cfg: HubConfig; target: RulesTarget; alias: string; pointer: boolean; session: Session }) {
+function LogsViewer({
+  cfg: cfgProp,
+  target: targetProp,
+  alias,
+  pointer,
+  session,
+  resolvedNodeId,
+  unsupportedMessage,
+}: {
+  cfg: HubConfig;
+  target: RulesTarget | null;
+  alias: string;
+  pointer: boolean;
+  session: Session;
+  resolvedNodeId: string | null;
+  unsupportedMessage: string;
+}) {
   // 节点页每 10 秒轮询一次,父组件每次都给出新的 target / cfg 对象。按内容固定下来 —— 否则 fetchTail 换身份,
   // 整页重读每 10 秒触发一次,跟随关掉了日志照样在刷(measure.mjs「stops when off」量出来的)。
-  const targetKey = `${targetProp.node_id ?? ''}|${targetProp.alias}`;
+  const targetKey = `${targetProp?.node_id ?? ''}|${targetProp?.alias ?? ''}`;
   const cfgKey = `${cfgProp.profileId ?? ''}|${cfgProp.serverUrl}|${cfgProp.token}|${cfgProp.networkId ?? ''}`;
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const target = useMemo(() => targetProp, [targetKey]);
@@ -87,14 +121,29 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
   const [level, setLevel] = useState<LogLevelFilter>('all');
   const [search, setSearch] = useState('');
   const [applied, setApplied] = useState('');
+  const cacheKey = `${cfgKey}|${resolvedNodeId ?? targetKey}|${alias}|${level}|${applied}`;
+  const initialCached = useMemo(() => peekCachedLogTail(cacheKey), [cacheKey]);
+
+  const [source, setSource] = useState<NodeLogSourceMode>(() => initialCached?.source ?? 'remote');
   const [follow, setFollow] = useState(false);
   const [detailed, setDetailedState] = useState(detailedPref);
   const setDetailed = (v: boolean) => { detailedPref = v; setDetailedState(v); };
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const [phase, setPhase] = useState<Phase>('loading');
+  const [phase, setPhase] = useState<Phase>(() => (initialCached ? 'ready' : 'loading'));
   const [message, setMessage] = useState('');
-  const [lines, setLines] = useState<LogLine[]>([]);
-  const [meta, setMeta] = useState<{ files: number; truncated: boolean; matched: number; nodeNow: number | null }>({ files: 0, truncated: false, matched: 0, nodeNow: null });
+  const [lines, setLines] = useState<LogLine[]>(() => initialCached?.lines ?? []);
+  const [meta, setMeta] = useState<{ files: number; truncated: boolean; matched: number; nodeNow: number | null; hasMore: boolean; nextCursor: number | null }>(() => (
+    initialCached
+      ? {
+          files: initialCached.files,
+          truncated: initialCached.truncated,
+          matched: initialCached.matched,
+          nodeNow: initialCached.nodeNow,
+          hasMore: initialCached.hasMore,
+          nextCursor: initialCached.nextCursor,
+        }
+      : { files: 0, truncated: false, matched: 0, nodeNow: null, hasMore: false, nextCursor: null }
+  ));
   const [notice, setNotice] = useState('');
   const foreground = useForeground();
   const cancelled = useRef(false);
@@ -104,6 +153,8 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
   linesRef.current = lines;
   const metaRef = useRef(meta);
   metaRef.current = meta;
+  const sourceRef = useRef<NodeLogSourceMode>(source);
+  sourceRef.current = source;
   const searchRef = useRef<any>(null);
   const scrollRef = useRef<any>(null);
   useEffect(() => () => { cancelled.current = true; }, []);
@@ -111,8 +162,9 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
   const sessionRef = useRef(session);
   sessionRef.current = session;
 
-  // 一次请求:发 → 等终态 → 解析。节点上一条还没答完(单飞)就先等它结束再发自己的。
-  const fetchTail = useCallback(async (query: ReturnType<typeof logsQuery>): Promise<Fetched | null> => {
+  // 一次远程请求:发 → 等终态 → 解析。节点上一条还没答完(单飞)就先等它结束再发自己的。
+  const fetchRemoteTail = useCallback(async (query: ReturnType<typeof logsQuery>): Promise<Fetched | null> => {
+    if (!target) return { ok: false, message: unsupportedMessage };
     for (let attempt = 0; attempt < 2; attempt++) {
       let enq = await tailNodeLogs(cfg, target, query);
       if (cancelled.current) return null;
@@ -132,22 +184,91 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
       return tail ? { ok: true, tail } : { ok: false, message: '节点返回的日志无法解析' };
     }
     return { ok: false, message: '日志内容已被读取过，请点「刷新」' };
-  }, [cfg, target]);
+  }, [cfg, target, unsupportedMessage]);
 
-  // 整页重读:进来时、换级别 / 搜索词、点刷新。旧请求的结果晚到就丢掉(seq)。
-  const reload = useCallback(async () => {
+  // 整页重读:先看缓存（秒开），同时桌面端自动探测同机直连，未命中静默回退远程。
+  const reload = useCallback(async (opts?: { forceSpinner?: boolean }) => {
     const my = ++seq.current;
     busy.current = true;
-    setPhase('loading'); setMessage('');
-    const r = await fetchTail(logsQuery({ level, search: applied }));
-    if (my !== seq.current) return; // 更新的一次重读接管了 busy
+    const cached = !opts?.forceSpinner ? peekCachedLogTail(cacheKey) : null;
+    if (cached) {
+      setSource(cached.source);
+      setLines(cached.lines);
+      setMeta({
+        files: cached.files,
+        truncated: cached.truncated,
+        matched: cached.matched,
+        nodeNow: cached.nodeNow,
+        hasMore: cached.hasMore,
+        nextCursor: cached.nextCursor,
+      });
+      setPhase('ready');
+      setMessage('');
+    } else {
+      setPhase('loading');
+      setMessage('');
+    }
+
+    // 1. 桌面端自动尝试单一专用命令 read_node_log（前端不传路径，Rust 按 node_id 推导并双重核验）。
+    if (canUseLocalNodeLogs() && resolvedNodeId) {
+      const direct = await readNodeLogDirect({
+        nodeId: resolvedNodeId,
+        cfg,
+        lines: LOCAL_LOGS_INITIAL_LINES,
+        cursor: null,
+        level,
+        grep: applied,
+      });
+      if (my !== seq.current) return;
+      if (direct.ok && direct.page.matched) {
+        busy.current = false;
+        const nextMeta = {
+          files: direct.page.tail.files.length,
+          truncated: direct.page.tail.truncated,
+          matched: direct.page.tail.matched,
+          nodeNow: direct.page.tail.now_ts,
+          hasMore: direct.page.hasMore,
+          nextCursor: direct.page.nextCursor,
+        };
+        setSource('local');
+        setLines(direct.page.tail.lines);
+        setMeta(nextMeta);
+        setPhase('ready');
+        setMessage('');
+        rememberCachedLogTail(cacheKey, { source: 'local', lines: direct.page.tail.lines, ...nextMeta });
+        return;
+      }
+    }
+
+    // 2. 非同机或非桌面端：静默回退现有远程链路。
+    if (!target) {
+      busy.current = false;
+      setSource('remote');
+      setPhase('unsupported');
+      setMessage(unsupportedMessage);
+      return;
+    }
+
+    const r = await fetchRemoteTail(logsQuery({ level, search: applied }));
+    if (my !== seq.current) return;
     busy.current = false;
     if (!r) return;
-    if (!r.ok) { setPhase('error'); setMessage(r.message); return; }
+    if (!r.ok) { setSource('remote'); setPhase('error'); setMessage(r.message); return; }
+    const nextMeta = {
+      files: r.tail.files.length,
+      truncated: r.tail.truncated,
+      matched: r.tail.matched,
+      nodeNow: r.tail.now_ts,
+      hasMore: false,
+      nextCursor: null,
+    };
+    setSource('remote');
     setLines(r.tail.lines);
-    setMeta({ files: r.tail.files.length, truncated: r.tail.truncated, matched: r.tail.matched, nodeNow: r.tail.now_ts });
+    setMeta(nextMeta);
     setPhase('ready');
-  }, [fetchTail, level, applied]);
+    setMessage('');
+    rememberCachedLogTail(cacheKey, { source: 'remote', lines: r.tail.lines, ...nextMeta });
+  }, [cacheKey, cfg, resolvedNodeId, level, applied, target, unsupportedMessage, fetchRemoteTail]);
   useEffect(() => { void reload(); }, [reload]);
 
   // 搜索框停手 400ms 再发(每个字母一个节点请求太吵)。
@@ -157,9 +278,10 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
     return () => clearTimeout(t);
   }, [search, applied]);
 
-  // 实时跟随:打开、页面在前台、首轮已读完时,每 3 秒要一次 since_ts 之后的行;关掉 / 切走 / 卸载就停。
+  // 实时跟随（远程模式）:打开、页面在前台、首轮已读完时,每 5 秒要一次 since_ts 之后的行;关掉 / 切走 / 卸载就停。
   useEffect(() => {
     if (!follow || !foreground || phase !== 'ready') return;
+    if (source !== 'remote') return;
     let stop = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const tick = async () => {
@@ -168,7 +290,7 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
         busy.current = true;
         const my = seq.current;
         const since = nextSinceTs(linesRef.current, metaRef.current.nodeNow);
-        const r = await fetchTail(logsQuery({ level, search: applied, sinceTs: since }));
+        const r = await fetchRemoteTail(logsQuery({ level, search: applied, sinceTs: since }));
         busy.current = false;
         if (stop || my !== seq.current || !r) return;
         if (r.ok) {
@@ -181,17 +303,95 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
     };
     timer = setTimeout(tick, LOGS_FOLLOW_MS);
     return () => { stop = true; if (timer) clearTimeout(timer); };
-  }, [follow, foreground, phase, fetchTail, level, applied]);
+  }, [follow, foreground, phase, source, fetchRemoteTail, level, applied]);
 
-  // 加载更早的:只在用户点的时候发(不自动拉,省 hub)。节点只回「最新的 N 行」,所以把 N 调大再要一次、只接上更早的部分。
-  const more = moreLinesCount(lines.length, meta.matched);
+  // 实时跟随（同机直连）:OS 原生文件监听零轮询按字节偏移增量推送;关掉 / 切走 / 卸载立即释放 watcher。
+  useEffect(() => {
+    if (!follow || !foreground || phase !== 'ready' || source !== 'local' || !resolvedNodeId) return;
+    const stopWatch = watchLocalNodeLogs({
+      nodeId: resolvedNodeId,
+      cfg,
+      level,
+      grep: applied,
+      onLines: (incoming, files, nowTs) => {
+        if (cancelled.current) return;
+        setLines(prev => {
+          const merged = mergeFollow(prev, incoming, LOCAL_LOGS_KEEP_MAX);
+          rememberCachedLogTail(cacheKey, {
+            source: 'local',
+            lines: merged,
+            files: files.length || metaRef.current.files,
+            truncated: metaRef.current.truncated,
+            matched: metaRef.current.matched + incoming.length,
+            nodeNow: nowTs ?? metaRef.current.nodeNow,
+            hasMore: metaRef.current.hasMore,
+            nextCursor: metaRef.current.nextCursor,
+          });
+          return merged;
+        });
+        setMeta(m => ({
+          ...m,
+          files: files.length || m.files,
+          matched: m.matched + incoming.length,
+          nodeNow: nowTs ?? m.nodeNow,
+        }));
+        setMessage('');
+      },
+      onError: err => {
+        if (!cancelled.current) setMessage(err);
+      },
+    });
+    return () => stopWatch();
+  }, [follow, foreground, phase, source, resolvedNodeId, cfg, level, applied, cacheKey]);
+
+  // 加载更早的:同机直连按字节游标 cursor 分页前翻（不读全文件）;远程走既有调大 lines 逻辑。
+  const more = source === 'local'
+    ? (meta.hasMore && meta.nextCursor !== null ? LOCAL_LOGS_PAGE_LINES : null)
+    : moreLinesCount(lines.length, meta.matched);
+
   const loadOlder = useCallback(async () => {
+    if (busy.current) return;
+    if (sourceRef.current === 'local') {
+      const cursor = metaRef.current.nextCursor;
+      if (!resolvedNodeId || !metaRef.current.hasMore || cursor === null) return;
+      busy.current = true;
+      setLoadingOlder(true);
+      const my = seq.current;
+      const r = await readNodeLogDirect({
+        nodeId: resolvedNodeId,
+        cfg,
+        lines: LOCAL_LOGS_PAGE_LINES,
+        cursor,
+        level,
+        grep: applied,
+      });
+      busy.current = false;
+      setLoadingOlder(false);
+      if (my !== seq.current) return;
+      if (!r.ok) { setMessage(r.message); return; }
+      if (!r.page.matched) return;
+      const nextLines = prependOlderLocalLines(linesRef.current, r.page.tail.lines);
+      const nextMeta = {
+        files: r.page.tail.files.length || metaRef.current.files,
+        truncated: r.page.tail.truncated,
+        matched: Math.max(metaRef.current.matched, nextLines.length),
+        nodeNow: r.page.tail.now_ts ?? metaRef.current.nodeNow,
+        hasMore: r.page.hasMore,
+        nextCursor: r.page.nextCursor,
+      };
+      setLines(nextLines);
+      setMeta(nextMeta);
+      setMessage('');
+      rememberCachedLogTail(cacheKey, { source: 'local', lines: nextLines, ...nextMeta });
+      return;
+    }
+
     const n = moreLinesCount(linesRef.current.length, metaRef.current.matched);
-    if (!n || busy.current) return;
+    if (!n) return;
     busy.current = true;
     setLoadingOlder(true);
     const my = seq.current;
-    const r = await fetchTail(logsQuery({ level, search: applied, lines: n }));
+    const r = await fetchRemoteTail(logsQuery({ level, search: applied, lines: n }));
     busy.current = false;
     setLoadingOlder(false);
     if (my !== seq.current || !r) return;
@@ -199,7 +399,8 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
     setLines(prev => mergeOlder(prev, r.tail.lines));
     setMeta(m => ({ ...m, matched: r.tail.matched, truncated: r.tail.truncated, nodeNow: r.tail.now_ts ?? m.nodeNow }));
     setMessage('');
-  }, [fetchTail, level, applied]);
+  }, [resolvedNodeId, cfg, level, applied, cacheKey, fetchRemoteTail]);
+
   const shown = useMemo(() => displayLines(lines, detailed), [lines, detailed]);
 
   // 桌面:Ctrl/⌘+F 聚焦搜索框(只在这个分区挂着时监听)。手机没有键盘快捷键。
@@ -266,6 +467,23 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
     }
   };
 
+  // 同机大日志：滚到列表底（更早一端）自动按游标分页加载更早的分块，不一次读全文件。
+  const onScroll = useCallback((e: any) => {
+    if (sourceRef.current !== 'local' || !metaRef.current.hasMore || busy.current) return;
+    const ne = e?.nativeEvent;
+    if (!ne?.contentSize || !ne?.layoutMeasurement || !ne?.contentOffset) return;
+    const remaining = ne.contentSize.height - (ne.contentOffset.y + ne.layoutMeasurement.height);
+    if (remaining <= 80) void loadOlder();
+  }, [loadOlder]);
+
+  if (phase === 'unsupported') {
+    return (
+      <Card testID="node-logs-unsupported">
+        <Text style={{ color: colors.failed, fontSize: type.small, lineHeight: 18 }}>{message || unsupportedMessage}</Text>
+      </Card>
+    );
+  }
+
   const chipH = pointer ? 28 : 36;
   const chips = (
     <View style={{ flexDirection: 'row', gap: spacing.xs, alignItems: 'center' }} accessibilityRole="radiogroup" testID="node-logs-levels">
@@ -315,7 +533,7 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
         {followBtn}{detailBtn}
         <SmallBtn label="复制" onPress={copy} disabled={!lines.length} height={chipH} pointer testID="node-logs-copy" />
         <SmallBtn label={exportLabel} onPress={exportLog} disabled={!lines.length} height={chipH} pointer testID="node-logs-export" />
-        <SmallBtn label="刷新" onPress={() => void reload()} height={chipH} pointer testID="node-logs-refresh" />
+        <SmallBtn label="刷新" onPress={() => void reload({ forceSpinner: true })} height={chipH} pointer testID="node-logs-refresh" />
         {info}
       </View>
     </View>
@@ -327,7 +545,7 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
         {searchBox}
         <IconBtn icon="copy-outline" label="复制" onPress={copy} disabled={!lines.length} size={chipH} testID="node-logs-copy" />
         <IconBtn icon={WEB ? 'download-outline' : 'share-outline'} label={exportLabel} onPress={exportLog} disabled={!lines.length} size={chipH} testID="node-logs-export" />
-        <IconBtn icon="refresh-outline" label="刷新" onPress={() => void reload()} size={chipH} testID="node-logs-refresh" />
+        <IconBtn icon="refresh-outline" label="刷新" onPress={() => void reload({ forceSpinner: true })} size={chipH} testID="node-logs-refresh" />
       </View>
     </View>
   );
@@ -342,7 +560,7 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
     if (phase === 'error') return (
       <View style={{ gap: spacing.sm, padding: spacing.md, alignItems: 'flex-start' }} testID="node-logs-error">
         <Text style={{ color: colors.failed, fontSize: type.small, lineHeight: 18 }}>{message}</Text>
-        <SmallBtn label="重试" onPress={() => void reload()} height={chipH} pointer={pointer} />
+        <SmallBtn label="重试" onPress={() => void reload({ forceSpinner: true })} height={chipH} pointer={pointer} />
       </View>
     );
     if (phase === 'ready' && !shown.length) return (
@@ -353,12 +571,23 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
     return null;
   })();
 
+  const olderSummary = source === 'local'
+    ? (meta.hasMore ? ' · 还有更早的日志' : '')
+    : (meta.matched > lines.length ? ` · 还有更早的 ${meta.matched - lines.length} 行` : '');
+
+  const offlineHint = source === 'local' && session.status === 'offline' ? (
+    <Text style={{ color: colors.textMuted, fontSize: type.small }} testID="node-logs-offline-hint">
+      节点离线了，下面是它这台电脑上的日志
+    </Text>
+  ) : null;
+
   return (
     <View style={{ flex: 1, minHeight: 0, gap: spacing.sm }}>
+      {offlineHint}
       {toolbar}
       <View style={{ flex: 1, minHeight: 160, backgroundColor: colors.card, borderRadius: radius.lg, overflow: 'hidden' }} testID="node-logs-viewer">
         {status ?? (
-          <ScrollView ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={{ padding: spacing.md, gap: spacing.sm }} scrollEventThrottle={100} testID="node-logs-scroll">
+          <ScrollView ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={{ padding: spacing.md, gap: spacing.sm }} scrollEventThrottle={100} onScroll={onScroll} testID="node-logs-scroll">
             {/* 最新的在最上面。一整块可选文本:桌面拖选跨行、复制保留换行;每行按级别上色(错误红、警告琥珀)。
                 简洁:去掉「[INFO ] [节点名]」前缀、只留第一行、过长截断;详细:原文。复制 / 导出永远是原文。 */}
             <Text selectable={pointer || WEB} testID="node-logs-text" style={{ fontFamily: MONO, fontSize: 12, lineHeight: 18, color: colors.text }}>
@@ -382,8 +611,8 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
       </View>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, minHeight: 18 }}>
         <Text style={{ color: colors.textMuted, fontSize: type.caption }} testID="node-logs-footer">
-          {lines.length ? `${lines.length} 行${meta.matched > lines.length ? ` · 还有更早的 ${meta.matched - lines.length} 行` : ''}${!detailed && shown.length < lines.length ? ` · 简洁模式藏了 ${lines.length - shown.length} 行调试` : ''}` : ''}
-          {follow ? `${lines.length ? ' · ' : ''}实时跟随中，每 ${LOGS_FOLLOW_MS / 1000} 秒刷新` : ''}
+          {lines.length ? `${lines.length} 行${olderSummary}${!detailed && shown.length < lines.length ? ` · 简洁模式藏了 ${lines.length - shown.length} 行调试` : ''}` : ''}
+          {follow ? `${lines.length ? ' · ' : ''}${source === 'local' ? '实时跟随中' : `实时跟随中，每 ${LOGS_FOLLOW_MS / 1000} 秒刷新`}` : ''}
         </Text>
         {phase === 'loading' && lines.length ? <ActivityIndicator size="small" color={colors.textMuted} /> : null}
         {message && phase === 'ready' ? <Text style={{ color: colors.failed, fontSize: type.caption }}>{message}</Text> : null}

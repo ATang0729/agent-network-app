@@ -78,6 +78,7 @@ import {
   replyUnreadCounts,
   subscribeUnread,
 } from './unread-store';
+import { canUseLocalNodeLogs, listAuthorizedLocalNodes, mergeOfflineAuthorizedSessions, syncAuthorizedLocalNodes } from './local-node-logs';
 import { styles } from './app-styles';
 import { applyCollapsed, buildSections, countShown, holdWhileActive, SORT_BY_ACTIVITY, toggleCollapsed } from './agents-list';
 import { AGENT_ROW_AVATAR, AGENT_ROW_DOT, AGENT_ROW_GAP, AGENT_ROW_HEIGHT, AGENT_ROW_PAD_X, AGENT_ROW_PAD_Y, AGENT_ROW_SEPARATOR_INSET, AGENT_ROW_TOUCH_MIN, agentRowGeometry, agentRowModel, latestForAgentRow, latestMessageByAgent, rowActivity, rowStatus } from './agent-row-model';
@@ -534,8 +535,18 @@ export default function AgentsScreen({
       setFailed(false);
       // Persist for the next cold start's stale-while-revalidate paint.
       saveSessionsCache(next, cfg.profileId);
+      // 桌面端在线时静默同步本账号+网络的离线日志授权缓存（10 分钟节流，节点 ID 集合变化立刻同步），供冷启动断网直读。
+      if (canUseLocalNodeLogs()) {
+        void syncAuthorizedLocalNodes(cfg, { nodeIds: next.map(s => s.node_id), source: 'sessions' });
+      }
     } catch {
-      /* keep last good list; with nothing loaded yet, surface the failure */
+      /* keep last good list; on desktop cold-start offline, surface locally authorized nodes from Rust cache */
+      if (canUseLocalNodeLogs()) {
+        const authorized = await listAuthorizedLocalNodes(cfg, { refresh: false });
+        if (authorized.length) {
+          setSessions(prev => mergeOfflineAuthorizedSessions(prev, authorized));
+        }
+      }
       setFailed(true);
     } finally {
       setLoading(false);

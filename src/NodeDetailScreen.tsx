@@ -109,7 +109,14 @@ import ScopedSecretsSection from './ScopedSecretsSection';
 import NodeFilesSection from './NodeFilesSection';
 import NodeSchedulesSection from './NodeSchedulesSection';
 import NodeLogsSection from './NodeLogsSection';
-import { canUseLocalNodeLogs, peekNodeIdForAlias, rememberNodeIdForAlias } from './local-node-logs';
+import {
+  canUseLocalNodeLogs,
+  localNodeLogsScope,
+  peekNodeIdForAlias,
+  rememberNodeIdForAlias,
+  resolveAuthorizedNodeIdForAlias,
+  syncAuthorizedLocalNodes,
+} from './local-node-logs';
 import NodePermissionSection from './NodePermissionSection';
 import { canShowPermissionSection } from './node-permission-model';
 import { pointerUi } from './pointer-ui';
@@ -371,6 +378,9 @@ export default function NodeDetailScreen({
         setNode(list.find(candidate => candidate.alias === alias) ?? null);
         setKnownNames(list.flatMap(item => [item.alias, item.node_name ?? ''].map(value => value.trim()).filter(Boolean)));
         setNodeListState('loaded');
+        if (canUseLocalNodeLogs()) {
+          void syncAuthorizedLocalNodes(cfg, { nodeIds: list.map(item => item.node_id), source: 'nodes' });
+        }
       })
       .catch(() => setNodeListState('failed'));
     try {
@@ -497,11 +507,28 @@ export default function NodeDetailScreen({
     </View>
   );
 
-  const cfgScope = `${cfg.profileId ?? ''}|${cfg.serverUrl}|${cfg.networkId ?? ''}`;
+  const cfgScope = localNodeLogsScope(cfg);
+  const offlineResolveKey = `${cfgScope}|${alias}`;
   const onlineNodeId = state.kind === 'ready' ? (node?.node_id ?? state.session.node_id ?? null) : null;
   useEffect(() => {
     if (onlineNodeId) rememberNodeIdForAlias(cfgScope, alias, onlineNodeId);
   }, [cfgScope, alias, onlineNodeId]);
+
+  const [offlineResolve, setOfflineResolve] = useState<{ key: string; nodeId: string | null } | null>(null);
+  useEffect(() => {
+    if (state.kind !== 'error' || !canUseLocalNodeLogs()) return;
+    const mem = peekNodeIdForAlias(cfgScope, alias);
+    if (mem) {
+      setOfflineResolve({ key: offlineResolveKey, nodeId: mem });
+      return;
+    }
+    let live = true;
+    void resolveAuthorizedNodeIdForAlias(cfg, alias).then(found => {
+      if (!live) return;
+      setOfflineResolve({ key: offlineResolveKey, nodeId: found });
+    });
+    return () => { live = false; };
+  }, [state.kind, cfgScope, offlineResolveKey, cfg, alias]);
 
   if (state.kind === 'loading') {
     return (
@@ -515,7 +542,20 @@ export default function NodeDetailScreen({
   }
 
   if (state.kind === 'error') {
-    const offlineNodeId = canUseLocalNodeLogs() ? peekNodeIdForAlias(cfgScope, alias) : null;
+    const desktopLocal = canUseLocalNodeLogs();
+    const memNodeId = desktopLocal ? peekNodeIdForAlias(cfgScope, alias) : null;
+    const resolvedDone = offlineResolve?.key === offlineResolveKey;
+    const offlineNodeId = memNodeId ?? (desktopLocal && resolvedDone ? offlineResolve.nodeId : null);
+    if (desktopLocal && !offlineNodeId && !resolvedDone) {
+      return (
+        <View style={styles.root}>
+          {header}
+          <View style={styles.center}>
+            <ActivityIndicator color={colors.accent} />
+          </View>
+        </View>
+      );
+    }
     if (offlineNodeId) {
       const offlineSession = { alias, status: 'offline', node_id: offlineNodeId } as Session;
       return (

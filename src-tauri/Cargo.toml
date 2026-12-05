@@ -31,6 +31,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 scrypt = { version = "0.11", default-features = false }
 base64 = "0.22"
 sha2 = "0.10"
+regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+notify = "8"
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2" # 0.2.76: 新消息系统通知(飞书式)
 notify-rust = { version = "=4.18.0", default-features = false, features = ["preview-macos-un"] } # macOS 用 UNUserNotificationCenter,避开旧库主线程轮询。

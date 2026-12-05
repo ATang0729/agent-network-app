@@ -1047,8 +1047,8 @@ export default function NodeDetailScreen({
     if (section === 'logs') return (
       <View style={{ flex: 1, minHeight: 0 }}>
         <SectionTitle title="运行日志" />
-        {/* 节点自己的 agent-node 运行日志末尾(只读;节点上脱敏、hub 读后即删)。有 nodes 行按 node_id 发,否则按 alias。 */}
-        <NodeLogsSection cfg={cfg} alias={alias} node={rulesTarget} session={s} pointer={pointerUi(desktop)} />
+        {/* 节点自己的 agent-node 运行日志末尾(只读;节点上脱敏、hub 读后即删;同机桌面端优先本机直连)。 */}
+        <NodeLogsSection cfg={cfg} alias={alias} node={rulesTarget} nodeId={node?.node_id ?? s.node_id ?? null} configPath={node?.config_path ?? null} projectDir={s.project_dir ?? null} session={s} pointer={pointerUi(desktop)} />
       </View>
     );
     if (section === 'tasks') return (

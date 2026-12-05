@@ -27,6 +27,11 @@ import {
   logsStatusMessage, logsSupport, logsTarget, logsText, mergeFollow, mergeOlder, moreLinesCount, nextSinceTs, parseLogsTail,
   type LogLevelFilter, type LogLine, type LogsTail,
 } from './node-logs';
+import {
+  LOCAL_LOGS_INITIAL_LINES, LOCAL_LOGS_KEEP_MAX, canUseLocalNodeLogs, localMoreLinesCount, logSourceLabel,
+  probeLocalNodeLogs, readLocalNodeLogs, watchLocalNodeLogs,
+  type LocalNodeIdentity, type NodeLogSourceMode,
+} from './local-node-logs';
 import { isTerminal, nextPollDelayMs } from './node-rules';
 import { isFindShortcut } from './rules-find';
 import { isMacKeyboard } from './shortcuts-store';
@@ -37,23 +42,80 @@ const WEB = Platform.OS === 'web';
 const INFO = '这个节点 agent-node 进程自己写的运行日志(只读,最新的在最上面;先读最新的 150 行,往下翻到底点「加载更早的」再要)。「详细」打开显示每行原文和调试行。令牌、Bearer / Authorization、带 TOKEN / KEY / SECRET / PASSWORD 的配置值在节点上就被遮住了,不会离开节点。';
 
 export type NodeLogsSectionProps = {
-  cfg: HubConfig; alias?: string; node?: RulesTarget | null; session: Session;
+  cfg: HubConfig; alias?: string; node?: RulesTarget | null;
+  nodeId?: string | null; configPath?: string | null; projectDir?: string | null;
+  session: Session;
   /** 鼠标 + 键盘的界面(pointer-ui.ts pointerUi);false = 手指。 */
   pointer: boolean;
 };
 
-export function NodeLogsSection({ cfg, alias, node, session, pointer }: NodeLogsSectionProps) {
+export function NodeLogsSection({ cfg, alias, node, nodeId, configPath, projectDir, session, pointer }: NodeLogsSectionProps) {
   const s = { ...session, alias: session.alias || alias || '' };
   const support = logsSupport(s);
   const target = support.kind === 'capable' ? logsTarget({ node: node ?? null, session: s }) : null;
-  if (support.kind !== 'capable' || !target) {
+  const resolvedNodeId = (nodeId ?? node?.node_id ?? session.node_id ?? '').trim() || null;
+  const resolvedConfigPath = configPath ?? null;
+  const resolvedProjectDir = projectDir ?? session.project_dir ?? null;
+  const desktopLocal = canUseLocalNodeLogs();
+  const probeKey = desktopLocal && resolvedNodeId ? `${resolvedNodeId}|${resolvedConfigPath ?? ''}|${resolvedProjectDir ?? ''}|${s.alias}` : '';
+  const [probe, setProbe] = useState<{ key: string; matched: boolean }>(() => ({
+    key: probeKey ? '' : probeKey,
+    matched: false,
+  }));
+
+  useEffect(() => {
+    if (!probeKey || !resolvedNodeId) {
+      setProbe({ key: probeKey, matched: false });
+      return;
+    }
+    let alive = true;
+    void probeLocalNodeLogs({
+      nodeId: resolvedNodeId,
+      configPath: resolvedConfigPath,
+      projectDir: resolvedProjectDir,
+      alias: s.alias,
+    }).then(res => {
+      if (alive) setProbe({ key: probeKey, matched: res.matched });
+    });
+    return () => { alive = false; };
+  }, [probeKey, resolvedNodeId, resolvedConfigPath, resolvedProjectDir, s.alias]);
+
+  if (probeKey && probe.key !== probeKey) {
+    return (
+      <Card testID="node-logs-loading">
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+          <ActivityIndicator color={colors.textMuted} />
+          <Text style={{ color: colors.textMuted, fontSize: type.small }}>正在检测节点日志通道…</Text>
+        </View>
+      </Card>
+    );
+  }
+
+  const localAvailable = !!probeKey && probe.matched;
+  const remoteAvailable = support.kind === 'capable' && !!target;
+  if (!localAvailable && !remoteAvailable) {
     return (
       <Card testID="node-logs-unsupported">
         <Text style={{ color: colors.failed, fontSize: type.small, lineHeight: 18 }}>{support.kind === 'unsupported' ? support.message : '找不到可以发请求的节点'}</Text>
       </Card>
     );
   }
-  return <LogsViewer cfg={cfg} target={target} alias={s.alias} pointer={pointer} session={session} />;
+  const localIdentity: LocalNodeIdentity | null = localAvailable && resolvedNodeId
+    ? { nodeId: resolvedNodeId, configPath: resolvedConfigPath, projectDir: resolvedProjectDir, alias: s.alias }
+    : null;
+  return (
+    <LogsViewer
+      cfg={cfg}
+      target={target}
+      alias={s.alias}
+      pointer={pointer}
+      session={session}
+      localIdentity={localIdentity}
+      localAvailable={localAvailable}
+      remoteAvailable={remoteAvailable}
+      showSourceBadge={desktopLocal}
+    />
+  );
 }
 
 type Phase = 'loading' | 'ready' | 'error';
@@ -75,15 +137,46 @@ function useForeground(): boolean {
   return fg;
 }
 
-function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session }: { cfg: HubConfig; target: RulesTarget; alias: string; pointer: boolean; session: Session }) {
+function LogsViewer({
+  cfg: cfgProp,
+  target: targetProp,
+  alias,
+  pointer,
+  session,
+  localIdentity: localIdentityProp,
+  localAvailable,
+  remoteAvailable,
+  showSourceBadge,
+}: {
+  cfg: HubConfig;
+  target: RulesTarget | null;
+  alias: string;
+  pointer: boolean;
+  session: Session;
+  localIdentity: LocalNodeIdentity | null;
+  localAvailable: boolean;
+  remoteAvailable: boolean;
+  showSourceBadge: boolean;
+}) {
   // 节点页每 10 秒轮询一次,父组件每次都给出新的 target / cfg 对象。按内容固定下来 —— 否则 fetchTail 换身份,
   // 整页重读每 10 秒触发一次,跟随关掉了日志照样在刷(measure.mjs「stops when off」量出来的)。
-  const targetKey = `${targetProp.node_id ?? ''}|${targetProp.alias}`;
+  const targetKey = `${targetProp?.node_id ?? ''}|${targetProp?.alias ?? ''}`;
   const cfgKey = `${cfgProp.profileId ?? ''}|${cfgProp.serverUrl}|${cfgProp.token}|${cfgProp.networkId ?? ''}`;
+  const localKey = localIdentityProp ? `${localIdentityProp.nodeId}|${localIdentityProp.configPath ?? ''}|${localIdentityProp.projectDir ?? ''}|${localIdentityProp.alias ?? ''}` : '';
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const target = useMemo(() => targetProp, [targetKey]);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const cfg = useMemo(() => cfgProp, [cfgKey]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const localIdentity = useMemo(() => localIdentityProp, [localKey]);
+  const [source, setSource] = useState<NodeLogSourceMode>(() => (localAvailable ? 'local' : 'remote'));
+  useEffect(() => {
+    setSource(prev => {
+      if (prev === 'local' && !localAvailable && remoteAvailable) return 'remote';
+      if (prev === 'remote' && !remoteAvailable && localAvailable) return 'local';
+      return prev;
+    });
+  }, [localAvailable, remoteAvailable]);
   const [level, setLevel] = useState<LogLevelFilter>('all');
   const [search, setSearch] = useState('');
   const [applied, setApplied] = useState('');
@@ -111,8 +204,20 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
   const sessionRef = useRef(session);
   sessionRef.current = session;
 
-  // 一次请求:发 → 等终态 → 解析。节点上一条还没答完(单飞)就先等它结束再发自己的。
+  // 一次请求:同机直连走 Rust 本地直读(不经 Hub);远程走门铃 tailNodeLogs → waitForRulesFileResult。
   const fetchTail = useCallback(async (query: ReturnType<typeof logsQuery>): Promise<Fetched | null> => {
+    if (source === 'local' && localIdentity) {
+      const res = await readLocalNodeLogs({
+        ...localIdentity,
+        lines: query.lines,
+        level: query.level ?? 'all',
+        grep: query.grep ?? '',
+        sinceTs: query.since_ts ?? null,
+      });
+      if (cancelled.current) return null;
+      return res;
+    }
+    if (!target) return { ok: false, message: '找不到可以发请求的节点' };
     for (let attempt = 0; attempt < 2; attempt++) {
       let enq = await tailNodeLogs(cfg, target, query);
       if (cancelled.current) return null;
@@ -132,14 +237,18 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
       return tail ? { ok: true, tail } : { ok: false, message: '节点返回的日志无法解析' };
     }
     return { ok: false, message: '日志内容已被读取过，请点「刷新」' };
-  }, [cfg, target]);
+  }, [cfg, target, source, localIdentity]);
 
-  // 整页重读:进来时、换级别 / 搜索词、点刷新。旧请求的结果晚到就丢掉(seq)。
+  // 整页重读:进来时、换级别 / 搜索词、切换通道、点刷新。旧请求的结果晚到就丢掉(seq)。
   const reload = useCallback(async () => {
     const my = ++seq.current;
     busy.current = true;
     setPhase('loading'); setMessage('');
-    const r = await fetchTail(logsQuery({ level, search: applied }));
+    const r = await fetchTail(logsQuery({
+      level,
+      search: applied,
+      ...(source === 'local' ? { lines: LOCAL_LOGS_INITIAL_LINES } : {}),
+    }));
     if (my !== seq.current) return; // 更新的一次重读接管了 busy
     busy.current = false;
     if (!r) return;
@@ -147,7 +256,7 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
     setLines(r.tail.lines);
     setMeta({ files: r.tail.files.length, truncated: r.tail.truncated, matched: r.tail.matched, nodeNow: r.tail.now_ts });
     setPhase('ready');
-  }, [fetchTail, level, applied]);
+  }, [fetchTail, level, applied, source]);
   useEffect(() => { void reload(); }, [reload]);
 
   // 搜索框停手 400ms 再发(每个字母一个节点请求太吵)。
@@ -157,9 +266,10 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
     return () => clearTimeout(t);
   }, [search, applied]);
 
-  // 实时跟随:打开、页面在前台、首轮已读完时,每 3 秒要一次 since_ts 之后的行;关掉 / 切走 / 卸载就停。
+  // 实时跟随（远程 Hub 模式）:打开、页面在前台、首轮已读完时,每 5 秒要一次 since_ts 之后的行;关掉 / 切走 / 卸载就停。
   useEffect(() => {
     if (!follow || !foreground || phase !== 'ready') return;
+    if (source !== 'remote') return;
     let stop = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const tick = async () => {
@@ -181,12 +291,41 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
     };
     timer = setTimeout(tick, LOGS_FOLLOW_MS);
     return () => { stop = true; if (timer) clearTimeout(timer); };
-  }, [follow, foreground, phase, fetchTail, level, applied]);
+  }, [follow, foreground, phase, source, fetchTail, level, applied]);
 
-  // 加载更早的:只在用户点的时候发(不自动拉,省 hub)。节点只回「最新的 N 行」,所以把 N 调大再要一次、只接上更早的部分。
-  const more = moreLinesCount(lines.length, meta.matched);
+  // 实时跟随（本机直连模式）:使用 OS 原生文件监听（notify crate）按字节偏移增量推送，零轮询；关掉 / 切走 / 卸载立即释放 watcher。
+  useEffect(() => {
+    if (!follow || !foreground || phase !== 'ready' || source !== 'local' || !localIdentity) return;
+    const stopWatch = watchLocalNodeLogs({
+      ...localIdentity,
+      level,
+      grep: applied,
+      onLines: (incoming, files, nowTs) => {
+        if (cancelled.current) return;
+        setLines(prev => mergeFollow(prev, incoming, LOCAL_LOGS_KEEP_MAX));
+        setMeta(m => ({
+          ...m,
+          files: files.length || m.files,
+          matched: m.matched + incoming.length,
+          nodeNow: nowTs ?? m.nodeNow,
+        }));
+        setMessage('');
+      },
+      onError: err => {
+        if (!cancelled.current) setMessage(err);
+      },
+    });
+    return () => stopWatch();
+  }, [follow, foreground, phase, source, localIdentity, level, applied]);
+
+  // 加载更早的:只在用户点的时候发(不自动拉,省 hub)。本机直连支持突破 Hub 2000 行上限翻页。
+  const more = source === 'local'
+    ? localMoreLinesCount(lines.length, meta.matched)
+    : moreLinesCount(lines.length, meta.matched);
   const loadOlder = useCallback(async () => {
-    const n = moreLinesCount(linesRef.current.length, metaRef.current.matched);
+    const n = source === 'local'
+      ? localMoreLinesCount(linesRef.current.length, metaRef.current.matched)
+      : moreLinesCount(linesRef.current.length, metaRef.current.matched);
     if (!n || busy.current) return;
     busy.current = true;
     setLoadingOlder(true);
@@ -199,7 +338,7 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
     setLines(prev => mergeOlder(prev, r.tail.lines));
     setMeta(m => ({ ...m, matched: r.tail.matched, truncated: r.tail.truncated, nodeNow: r.tail.now_ts ?? m.nodeNow }));
     setMessage('');
-  }, [fetchTail, level, applied]);
+  }, [fetchTail, level, applied, source]);
   const shown = useMemo(() => displayLines(lines, detailed), [lines, detailed]);
 
   // 桌面:Ctrl/⌘+F 聚焦搜索框(只在这个分区挂着时监听)。手机没有键盘快捷键。
@@ -353,8 +492,63 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
     return null;
   })();
 
+  const canSwitchSource = localAvailable && remoteAvailable;
+  const sourceBar = showSourceBadge ? (
+    <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.sm }} testID="node-logs-source-bar">
+      <View
+        testID="node-logs-source-badge"
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 6,
+          height: 24,
+          paddingHorizontal: spacing.sm,
+          borderRadius: radius.pill,
+          borderWidth: 1,
+          borderColor: source === 'local' ? `${colors.running}55` : colors.border,
+          backgroundColor: source === 'local' ? `${colors.running}18` : colors.subtleFill,
+        }}
+      >
+        <View style={{ width: 6, height: 6, borderRadius: radius.pill, backgroundColor: source === 'local' ? colors.running : colors.textMuted }} />
+        <Text style={{ color: source === 'local' ? colors.running : colors.textSecondary, fontSize: type.caption, fontWeight: '600' }}>
+          {logSourceLabel(source)}
+        </Text>
+      </View>
+      <Text style={{ color: colors.textMuted, fontSize: type.caption, flexShrink: 1 }} numberOfLines={1} testID="node-logs-source-hint">
+        {source === 'local'
+          ? (session.status === 'offline' ? '节点当前离线 · 仍可直读本机日志排查原因' : '零轮询文件监听 · 突破 Hub 768KB / 2000 行上限')
+          : '远程节点经 Hub 中转读取'}
+      </Text>
+      {canSwitchSource ? (
+        <Pressable
+          testID="node-logs-source-switch"
+          accessibilityRole="button"
+          accessibilityLabel={source === 'local' ? '切换为经 Hub 远程' : '切回本机直连'}
+          onPress={() => setSource(s => (s === 'local' ? 'remote' : 'local'))}
+          style={(st: any) => [
+            {
+              height: 24,
+              justifyContent: 'center',
+              paddingHorizontal: spacing.sm,
+              borderRadius: radius.item,
+              borderWidth: 1,
+              borderColor: colors.border,
+            },
+            pointer && st.hovered ? { backgroundColor: colors.rowHover } : null,
+            st.pressed ? { opacity: 0.75 } : null,
+          ]}
+        >
+          <Text style={{ color: colors.accent, fontSize: type.caption, fontWeight: '500' }}>
+            {source === 'local' ? '切到经 Hub 远程' : '切回本机直连'}
+          </Text>
+        </Pressable>
+      ) : null}
+    </View>
+  ) : null;
+
   return (
     <View style={{ flex: 1, minHeight: 0, gap: spacing.sm }}>
+      {sourceBar}
       {toolbar}
       <View style={{ flex: 1, minHeight: 160, backgroundColor: colors.card, borderRadius: radius.lg, overflow: 'hidden' }} testID="node-logs-viewer">
         {status ?? (
@@ -383,7 +577,7 @@ function LogsViewer({ cfg: cfgProp, target: targetProp, alias, pointer, session 
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, minHeight: 18 }}>
         <Text style={{ color: colors.textMuted, fontSize: type.caption }} testID="node-logs-footer">
           {lines.length ? `${lines.length} 行${meta.matched > lines.length ? ` · 还有更早的 ${meta.matched - lines.length} 行` : ''}${!detailed && shown.length < lines.length ? ` · 简洁模式藏了 ${lines.length - shown.length} 行调试` : ''}` : ''}
-          {follow ? `${lines.length ? ' · ' : ''}实时跟随中，每 ${LOGS_FOLLOW_MS / 1000} 秒刷新` : ''}
+          {follow ? `${lines.length ? ' · ' : ''}${source === 'local' ? '实时跟随中 · 本机文件监听' : `实时跟随中，每 ${LOGS_FOLLOW_MS / 1000} 秒刷新`}` : ''}
         </Text>
         {phase === 'loading' && lines.length ? <ActivityIndicator size="small" color={colors.textMuted} /> : null}
         {message && phase === 'ready' ? <Text style={{ color: colors.failed, fontSize: type.caption }}>{message}</Text> : null}

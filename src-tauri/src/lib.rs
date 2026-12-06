@@ -14,6 +14,7 @@ mod local_daemon_packages;
 mod local_hub;
 mod local_logs;
 mod local_node_fs;
+mod local_ipc;
 
 #[cfg(windows)]
 use atomicwrites::{AllowOverwrite, AtomicFile};
@@ -682,6 +683,7 @@ fn switch_desktop_profile(profile_id: String) -> Result<String, String> {
     let output = output_for(&profile)?;
     index.active_profile_id = Some(profile_id);
     save_profile_index(&index)?;
+    local_ipc::disconnect_all();
     serde_json::to_string(&output).map_err(|error| error.to_string())
 }
 
@@ -731,6 +733,7 @@ fn remove_desktop_profile_unlocked(profile_id: &str) -> Result<(), String> {
     if profile_dir.exists() {
         fs::remove_dir_all(profile_dir).map_err(|error| error.to_string())?;
     }
+    local_ipc::disconnect_all();
     save_profile_index(&index)
 }
 
@@ -1108,9 +1111,11 @@ pub fn run() {
             hub_http::pooled_fetch,
             local_logs::read_node_log,
             local_node_fs::read_local_node_resource,
+            local_ipc::local_ipc_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+    local_ipc::disconnect_all();
     local_logs::stop_all_watches();
     let _ = local_hub::stop_local_hub_inner();
 }

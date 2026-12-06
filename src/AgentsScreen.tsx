@@ -11,10 +11,11 @@ import { departmentLabelsByAlias, groupPeopleByDepartment, managedDepartmentIds,
 import { ManageDepartmentDesktop, ManageDepartmentIcon } from './ManageDepartment';
 import { deptHeaderLayout, deptTreeRank } from './agent-list-dept-tree';
 import {
+  aggregateSectionUnreads,
   clampedDeptDepth,
   deptGuideOffsets,
   deptOnlineTone,
-  deptRootIcon,
+  filterCollapsedDeptDescendants,
   formatDeptPrefix,
   splitOnlineCountText,
 } from './agent-dept-tree-style';
@@ -682,19 +683,19 @@ export default function AgentsScreen({
     });
   }, [agentDirectory.rows, sessions, query]);
   const shownCount = countShown(sections);
-  const shownSections = useMemo(() => applyCollapsed(sections, collapsed, query), [sections, collapsed, query]);
   const deptTreeView = viewGroupBy === 'department' && deptByAlias.size > 0;
+  const baseShownSections = useMemo(() => applyCollapsed(sections, collapsed, query), [sections, collapsed, query]);
+  // 部门树模式下父部门折叠时级联收起子孙部门，保证箭头（› 收起 / ⌄ 展开）与可见子树严格一致。
+  const shownSections = useMemo(
+    () => (deptTreeView && !query.trim() ? filterCollapsedDeptDescendants(baseShownSections) : baseShownSections),
+    [baseShownSections, deptTreeView, query],
+  );
   const shownTitleSet = useMemo(() => new Set(shownSections.map(x => x.title)), [shownSections]);
-  // 从折叠前完整 sections 聚合每组未读总数，确保部门收起时依然能看到未读角标。
-  const unreadBySectionTitle = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const sec of sections) {
-      let sum = 0;
-      for (const item of sec.data) sum += floatInput.counts[item.alias] ?? 0;
-      if (sum > 0) map.set(sec.title, sum);
-    }
-    return map;
-  }, [sections, floatInput.counts]);
+  // 从折叠前完整 sections 聚合每组未读总数（折叠父部门时自动汇总隐藏子孙的未读数）。
+  const unreadBySectionTitle = useMemo(
+    () => aggregateSectionUnreads(sections, floatInput.counts, { deptTreeView, collapsed, searching: Boolean(query.trim()) }),
+    [sections, floatInput.counts, deptTreeView, collapsed, query],
+  );
   // 更紧凑 (two-pane): tell the nav rail where the first row is and how tall rows are, so rail item n
   // sits beside row n (list-rail-align.ts). Only when the first section has rows on screen
   // (row height/pitch is not measured: both sides compute it with denserRowPitch).
@@ -1393,11 +1394,8 @@ export default function AgentsScreen({
         const indentStep = isNarrow ? 8 : DEPT_INDENT;
         const guides = deptTreeView ? deptGuideOffsets({ depth, basePad, indentStep, chevronHalf: 6 }) : [];
         const guideColor = isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(29, 32, 38, 0.09)';
-        const rootRestBg = deptTreeView && depth === 0
-          ? (isDark ? 'rgba(255, 255, 255, 0.042)' : 'rgba(29, 32, 38, 0.032)')
-          : listChromeBg;
-        const hoverBg = isDark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(29, 32, 38, 0.06)';
-        const pressBg = isDark ? 'rgba(255, 255, 255, 0.11)' : 'rgba(29, 32, 38, 0.09)';
+        const hoverBg = isDark ? 'rgba(255, 255, 255, 0.065)' : 'rgba(29, 32, 38, 0.055)';
+        const pressBg = isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(29, 32, 38, 0.085)';
         const unread = unreadBySectionTitle.get(section.title) ?? 0;
         const unreadBadge = formatUnreadBadge(unread);
         const rootTitleColor = tone === 'offline' ? colors.textMuted : colors.text;
@@ -1429,7 +1427,7 @@ export default function AgentsScreen({
                 ? pressBg
                 : section.collapsible && hovered
                   ? hoverBg
-                  : rootRestBg,
+                  : listChromeBg,
               paddingLeft: basePad + depth * indentStep,
               paddingRight: compact ? spacing.sm + 2 : isNarrow ? ds(10) : ds(AGENT_ROW_PAD_X),
             },
@@ -1457,14 +1455,6 @@ export default function AgentsScreen({
               size={depth === 0 ? 12 : 11}
               color={section.collapsed ? colors.textMuted : colors.textSecondary}
               style={rowStyles.groupChevron}
-            />
-          ) : null}
-          {deptTreeView && depth === 0 ? (
-            <Ionicons
-              name={deptRootIcon(section.title) as any}
-              size={13}
-              color={tone === 'offline' ? colors.textMuted : colors.textSecondary}
-              style={[rowStyles.groupRootIcon, tone === 'offline' && { opacity: 0.65 }]}
             />
           ) : null}
           <Text
@@ -1513,36 +1503,25 @@ export default function AgentsScreen({
                 <Text selectable={false} style={{ color: colors.onAccent, fontSize: 11 }}>{unreadBadge.text}</Text>
               </View>
             ) : null}
-            <View style={[rowStyles.groupCountWrap, tone === 'offline' && deptTreeView && { opacity: 0.68 }]}>
-              {deptTreeView && tone !== 'offline' ? (
-                <View
-                  testID={`agent-group-dot-${section.title}`}
-                  style={[
-                    rowStyles.groupOnlineDot,
-                    { backgroundColor: colors.running, opacity: tone === 'full' ? 0.95 : 0.7 },
-                  ]}
-                />
-              ) : null}
-              <Text
-                selectable={false}
-                testID={`agent-group-count-${section.title}`}
-                style={[rowStyles.groupCount, rowStyles.groupCountTabular, { color: colors.textMuted }]}
-              >
-                {countParts ? (
-                  <>
-                    <Text
-                      style={{
-                        color: tone === 'full' ? colors.running : tone === 'partial' ? colors.text : colors.textMuted,
-                        fontWeight: tone === 'offline' ? weight.regular : weight.medium,
-                      }}
-                    >
-                      {countParts.online}
-                    </Text>
-                    <Text style={{ color: colors.textMuted, opacity: 0.78 }}>{countParts.slashTotal}</Text>
-                  </>
-                ) : countText}
-              </Text>
-            </View>
+            <Text
+              selectable={false}
+              testID={`agent-group-count-${section.title}`}
+              style={[
+                rowStyles.groupCount,
+                rowStyles.groupCountTabular,
+                { color: colors.textMuted },
+                tone === 'offline' && deptTreeView && { opacity: 0.65 },
+              ]}
+            >
+              {countParts ? (
+                <>
+                  <Text style={tone === 'full' ? { color: colors.text, fontWeight: weight.medium } : { color: colors.textMuted }}>
+                    {countParts.online}
+                  </Text>
+                  <Text style={{ color: colors.textMuted, opacity: 0.8 }}>{countParts.slashTotal}</Text>
+                </>
+              ) : countText}
+            </Text>
           </View>
         </Pressable>
         {/* 0.481:「未上报」组要说明为什么存在 —— 以前只写「未上报」,用户会以为数据丢了。 */}
@@ -1873,16 +1852,13 @@ const makeRowStyles = () => ({
   group: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: rowGeom().padX, paddingTop: rowGeom().groupPadTop, paddingBottom: rowGeom().groupPadBottom },
   groupCompact: { paddingHorizontal: spacing.md, paddingTop: spacing.sm },
   groupNarrow: { paddingHorizontal: ds(10), paddingTop: spacing.xs, paddingBottom: 2 },
-  groupTreeRoot: { borderRadius: radius.control, minHeight: ds(32), paddingTop: ds(5), paddingBottom: ds(5) },
+  groupTreeRoot: { borderRadius: radius.control, minHeight: ds(30), paddingTop: ds(5), paddingBottom: ds(5) },
   groupTreeSub: { borderRadius: radius.control, minHeight: ds(28), paddingTop: ds(4), paddingBottom: ds(4) },
   groupTreeRootGap: { marginTop: spacing.sm },
   groupChevron: { width: 13, textAlign: 'center' as const, flexShrink: 0 },
-  groupRootIcon: { marginRight: 2, flexShrink: 0 },
   groupTitle: { flexShrink: 1, ...listText('meta'), fontWeight: weight.medium, letterSpacing: 0.4 },
   groupTitleFill: { flex: 1, minWidth: 0 },
   groupRight: { flexDirection: 'row', alignItems: 'center', gap: 6, marginLeft: 'auto', flexShrink: 0, paddingLeft: spacing.sm },
-  groupCountWrap: { flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 0 },
-  groupOnlineDot: { width: 5, height: 5, borderRadius: radius.pill, flexShrink: 0 },
   groupCount: { ...listText('count'), marginLeft: 2 },
   groupCountTabular: { fontVariant: ['tabular-nums'] as Array<'tabular-nums'>, marginLeft: 0, textAlign: 'right' as const },
   row: {

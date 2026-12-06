@@ -18,6 +18,7 @@ import {
   PROCESS_FRAME_MS,
   PROCESS_MISSING_LABEL,
   reduceLocalIpcEvent,
+  resolveProcessStopRoute,
   saveProcessTurnHistory,
   selectVisibleRunningSteps,
   sliceStdoutTail,
@@ -280,6 +281,27 @@ const hasNoJargon = (s: string) => FORBIDDEN_JARGON.every(w => !s.toLowerCase().
     && panel.includes('chat-process-show-earlier')
     && panel.includes('chat-process-missing')
     && panel.includes('wasRunning && !isRunning'));
+
+  ck('远程节点过程面板在可打断时与输入栏共用同一 Hub 停止通道，本机优先走 IPC，断连时平滑回退',
+    resolveProcessStopRoute({ source: 'local_ipc', localIpcConnected: true, canHubInterrupt: true }) === 'local_ipc'
+    && resolveProcessStopRoute({ source: 'remote_stage', localIpcConnected: false, canHubInterrupt: true }) === 'remote_hub'
+    && resolveProcessStopRoute({ source: 'remote_stage', localIpcConnected: true, canHubInterrupt: true }) === 'remote_hub'
+    && resolveProcessStopRoute({ source: 'remote_stage', localIpcConnected: false, canHubInterrupt: false }) === 'none'
+    && resolveProcessStopRoute({ source: 'local_ipc', localIpcConnected: false, canHubInterrupt: true }) === 'remote_hub'
+    && resolveProcessStopRoute({ source: 'local_ipc', localIpcConnected: false, canHubInterrupt: false }) === 'none');
+
+  ck('ChatScreen 过程面板停止按钮在远程节点上复用 pressInterrupt 与 interrupt 状态（与输入栏停止同一通道）',
+    chat.includes('resolveProcessStopRoute(')
+    && chat.includes("stopRoute === 'remote_hub'")
+    && chat.includes('? pressInterrupt')
+    && chat.includes('stopState={processStopState}')
+    && chat.includes('stopEnabled={processStopEnabled}'));
+
+  ck('ChatProcessPanel 运行中停止按钮与 ComposerStopButton 保持同一视觉与状态语义（stopButtonPresentation + stop 图标 + 语义色）',
+    panel.includes('stopButtonPresentation(')
+    && panel.includes('colors.failed')
+    && panel.includes('name="stop"')
+    && panel.includes('t(stopView.labelKey)'));
 
   ck('切账号/切网/登出均同步清理 local-ipc 作用域与本地过程状态',
     chat.includes('activateLocalIpcScope(localChatScope)')

@@ -6,13 +6,16 @@
 //! 缺 anet 就 `npm install -g`,然后用本地 Hub 的凭据执行 `anet daemon init` + `anet daemon start`,
 //! 最后向 Hub 确认 host_supervisor 在线且可以创建节点。**不自己偷偷起**:每一步都由用户点按钮触发。
 //!
-//! 凭据隔离:`anet daemon init` 从 `$HOME/.anet/config.json` 读 hub/token/network_id 并往
-//! `$cwd/.anet/nodes/<name>/config.json` 写 daemon 配置。用户自己的 `~/.anet/config.json`
-//! 可能指向别的 Hub,所以 init 这一步用一个私有 HOME(`~/.anet/app/local-daemon/home`),
-//! 写好的 daemon 配置里已经带了 hub/token/network_id;Windows `daemon start` 也必须用私有 HOME,
-//! 因为配对 runtime 的 create-node 会向 HOME/.anet/config.json 写 hub。Unix 暂保留真实 HOME
-//! 以复用 claude/codex 登录;该平台的全局配置写入风险需在 runtime 层单独修复。
-//! Unix 的真实 HOME 让它派生的节点继续看到用户的 claude/codex 登录。
+//! 凭据隔离:`anet daemon init` 从 `$HOME/.anet/config.json` 临时读取 hub/token/network_id，
+//! 向 Hub 换取独立签发的节点令牌（`ntok_...`），写进 `$cwd/.anet/nodes/<name>/config.json` 的是
+//! 该独立 `ntok_`（绝非用户 token 拷贝）。用户自己的 `~/.anet/config.json` 可能指向别的 Hub，
+//! 所以 init 这一步使用私有 HOME(`~/.anet/app/local-daemon/home`)；并且通过 RAII `Drop` 守卫
+//! 在 `anet daemon init` 一结束（早于 `anet daemon start` 及任何失败/超时/提前返回路径）立即
+//! 将私有 HOME 的 `.anet/config.json` 原子重写为不含 `token` 的版本（仅留 `hub` 与 `network_id`，
+//! 重写失败则删除文件兜底），确保用户账号 `session.token` 绝不滞留磁盘。
+//! Windows `daemon start` 使用同一个私有 HOME（无需用户 token，daemon 认证读取节点配置里的 `ntok_`），
+//! 以避免配对 runtime 的 create-node 写入用户真实 HOME/.anet/config.json；Unix 暂保留真实 HOME
+//! 以复用 claude/codex 登录（该平台的全局配置写入风险需在 runtime 层单独修复）。
 use std::{
     fs,
     io::Read,
@@ -75,6 +78,10 @@ pub struct DaemonScan {
     pub profile_exists: bool,
     pub node_id: Option<String>,
     pub hub_endpoint: Option<String>,
+    /// 本机主机名（用于在一屏创建里精准识别「这台电脑（本机）」daemon）。
+    pub hostname: Option<String>,
+    /// 本机 ~/.anet/nodes 与私有 local-daemon 目录下发现的所有 node_id（含手动 `anet daemon up` 启动的本机 daemon）。
+    pub local_daemon_ids: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -670,6 +677,93 @@ fn install_private_node(log: &mut String) -> Result<ToolInfo, String> {
     Err(format!("私有 Node 下载失败:{last_error}"))
 }
 
+/// 从当前登录态（云端/团队 Hub 或本地 Hub）构造 `LocalHubSession`。
+/// `server_url` 未传或为空时返回 `Ok(None)`，由调用方回退 `local_hub::local_daemon_session()`。
+pub fn session_from_hub_args(
+    server_url: Option<String>,
+    token: Option<String>,
+    network_id: Option<String>,
+) -> Result<Option<LocalHubSession>, String> {
+    let Some(raw_url) = server_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
+        return Err("Hub 地址不合法，必须以 http:// 或 https:// 开头".into());
+    }
+    let tok = token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少当前账号登录凭据，请重新登录后再试".to_string())?;
+    let endpoint = raw_url.trim_end_matches('/').to_string();
+    let net_id = network_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    Ok(Some(LocalHubSession {
+        endpoint,
+        token: tok,
+        network_id: net_id,
+    }))
+}
+
+fn detect_local_hostname() -> Option<String> {
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(text) = fs::read_to_string("/etc/hostname") {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    Command::new("hostname")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if s.is_empty() { None } else { Some(s) }
+        })
+}
+
+fn collect_local_daemon_ids_in(anet_nodes_dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(anet_nodes_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let cfg_path = entry.path().join("config.json");
+        let Ok(bytes) = fs::read(&cfg_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        if let Some(id) = val.get("node_id").and_then(|v| v.as_str()).map(str::trim) {
+            if !id.is_empty() && !out.iter().any(|existing| existing == id) {
+                out.push(id.to_string());
+            }
+        }
+    }
+}
+
+fn collect_local_daemon_ids(daemon_dir: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    collect_local_daemon_ids_in(&daemon_dir.join(".anet").join("nodes"), &mut ids);
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            collect_local_daemon_ids_in(&PathBuf::from(trimmed).join(".anet").join("nodes"), &mut ids);
+        }
+    }
+    ids.sort();
+    ids
+}
+
 pub fn scan(session: Option<&LocalHubSession>) -> Result<DaemonScan, String> {
     let daemon_dir = daemon_root()?;
     let supported = cfg!(any(unix, windows));
@@ -716,6 +810,8 @@ pub fn scan(session: Option<&LocalHubSession>) -> Result<DaemonScan, String> {
         profile_exists,
         node_id: if profile_exists { node_id_from_profile(LOCAL_DAEMON_NAME) } else { None },
         hub_endpoint: session.map(|s| s.endpoint.clone()),
+        hostname: detect_local_hostname(),
+        local_daemon_ids: collect_local_daemon_ids(&daemon_dir),
     })
 }
 
@@ -755,6 +851,83 @@ fn supervisor_ready(body: &serde_json::Value, node_id: &str) -> Result<bool, Str
         Some(false) => Err(format!("daemon cannot create nodes: {}", daemon["create_nodes_blocked_reason"].as_str().unwrap_or("unknown"))),
         None => Err("daemon registered without reporting node-creation capability".into()),
     }
+}
+
+/// RAII 守卫：在私有 HOME `.anet/config.json` 临时写入用户 `session.token` 供 `anet daemon init`
+/// 换取独立 `ntok_` 节点令牌后立即构造；无论成功、失败、超时或提前返回/panic，都会在离开作用域前
+/// 将 `token` 字段从 `.anet/config.json` 原子擦除（仅保留 `hub` 与 `network_id`），重写失败则
+/// `fs::remove_file` 兜底删除，确保用户 `session.token` 绝不残留磁盘。
+struct PrivateHomeTokenGuard {
+    config_path: PathBuf,
+    hub: String,
+    network_id: Option<String>,
+    scrubbed: bool,
+}
+
+impl PrivateHomeTokenGuard {
+    fn write_temp_token(home: &Path, session: &LocalHubSession) -> Result<Self, String> {
+        let anet_dir = home.join(".anet");
+        ensure_private_dir(home)?;
+        ensure_private_dir(&anet_dir)?;
+        let config_path = anet_dir.join("config.json");
+        let config = serde_json::json!({
+            "hub": session.endpoint,
+            "token": session.token,
+            "network_id": session.network_id,
+        });
+        let bytes = serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?;
+        write_private_atomic(&config_path, &bytes)?;
+        Ok(Self {
+            config_path,
+            hub: session.endpoint.clone(),
+            network_id: session.network_id.clone(),
+            scrubbed: false,
+        })
+    }
+
+    fn scrub_now(&mut self) {
+        if self.scrubbed {
+            return;
+        }
+        self.scrubbed = true;
+        let scrubbed = serde_json::json!({
+            "hub": self.hub,
+            "network_id": self.network_id,
+        });
+        let rewrite_ok = serde_json::to_vec_pretty(&scrubbed)
+            .ok()
+            .and_then(|bytes| write_private_atomic(&self.config_path, &bytes).ok())
+            .is_some();
+        if !rewrite_ok {
+            let _ = fs::remove_file(&self.config_path);
+        }
+    }
+}
+
+impl Drop for PrivateHomeTokenGuard {
+    fn drop(&mut self) {
+        self.scrub_now();
+    }
+}
+
+fn run_daemon_init_with_scoped_token<F>(
+    home: &Path,
+    session: &LocalHubSession,
+    run_init: F,
+) -> Result<(PathBuf, CommandOutcome), String>
+where
+    F: FnOnce(&[(&str, String)]) -> Result<CommandOutcome, String>,
+{
+    let mut token_guard = PrivateHomeTokenGuard::write_temp_token(home, session)?;
+    let config_path = token_guard.config_path.clone();
+    // Windows 上 Node 的 os.homedir() 读的是 USERPROFILE,不是 HOME —— 两个都设,私有 HOME 才真隔离。
+    let init_env = private_home_env(home);
+    let result = run_init(&init_env);
+    // init 一结束即主动擦除用户 token（早于后续步骤及 anet daemon start）；
+    // 若 run_init 返回 Err 或 panic，Drop 同样兜底清理。
+    token_guard.scrub_now();
+    let outcome = result?;
+    Ok((config_path, outcome))
 }
 
 pub fn install(session: &LocalHubSession) -> Result<DaemonInstallReport, String> {
@@ -931,23 +1104,24 @@ pub(crate) fn install_with_cli_download(session: &LocalHubSession, download_cli:
         }
     };
 
-    // 2. 私有 HOME 里写 anet 全局配置(init + Windows daemon start)
+    // 2 & 3. 私有 HOME 临时写入用户 token 并执行 `anet daemon init`（HOME=私有），
+    //        init 一结束即由 RAII 守卫擦除 `token`（早于 `anet daemon start` 及所有失败/超时返回路径）。
     let home = isolated_home()?;
-    let anet_dir = home.join(".anet");
-    ensure_private_dir(&home)?;
-    ensure_private_dir(&anet_dir)?;
-    let config = serde_json::json!({
-        "hub": session.endpoint,
-        "token": session.token,
-        "network_id": session.network_id,
+    let (home_config_path, init) = run_daemon_init_with_scoped_token(&home, session, |init_env| {
+        run_anet(
+            &anet.path,
+            &["daemon", "init", LOCAL_DAEMON_NAME, "--force"],
+            Some(&daemon_dir),
+            init_env,
+            &path_prefix,
+            Duration::from_secs(90),
+        )
+    })?;
+    steps.push(StepReport {
+        name: "写入本地 Hub 临时凭据(私有 HOME，init 后已擦除 token)".into(),
+        ok: true,
+        output: format!("{}  hub={}", home_config_path.display(), session.endpoint),
     });
-    write_private_atomic(&anet_dir.join("config.json"), serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?.as_slice())?;
-    steps.push(StepReport { name: "写入本地 Hub 凭据(私有 HOME)".into(), ok: true, output: format!("{}  hub={}", anet_dir.join("config.json").display(), session.endpoint) });
-
-    // 3. anet daemon init(HOME=私有)
-    // Windows 上 Node 的 os.homedir() 读的是 USERPROFILE,不是 HOME —— 两个都设,私有 HOME 才真隔离。
-    let init_env = private_home_env(&home);
-    let init = run_anet(&anet.path, &["daemon", "init", LOCAL_DAEMON_NAME, "--force"], Some(&daemon_dir), &init_env, &path_prefix, Duration::from_secs(90))?;
     let init_ok = init.code == Some(0);
     steps.push(StepReport { name: format!("anet daemon init {LOCAL_DAEMON_NAME}"), ok: init_ok, output: tail(&init.output, 1500) });
     if !init_ok {
@@ -1363,5 +1537,158 @@ mod tests {
     fn shell_quote_escapes_single_quotes() {
         assert_eq!(shell_quote("/a/b c"), "'/a/b c'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn session_from_hub_args_validates_and_normalizes() {
+        assert!(session_from_hub_args(None, None, None).unwrap().is_none());
+        let s = session_from_hub_args(
+            Some("https://hub.example.com/".into()),
+            Some("utok_abc".into()),
+            Some("net_1".into()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(s.endpoint, "https://hub.example.com");
+        assert_eq!(s.token, "utok_abc");
+        assert_eq!(s.network_id.as_deref(), Some("net_1"));
+        assert!(session_from_hub_args(Some("ftp://bad".into()), Some("tok".into()), None).is_err());
+        assert!(session_from_hub_args(Some("https://hub.example.com".into()), Some("  ".into()), None).is_err());
+    }
+
+    #[test]
+    fn collect_local_daemon_ids_reads_and_dedupes() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = dir.path().join(".anet").join("nodes");
+        fs::create_dir_all(nodes.join("d1")).unwrap();
+        fs::create_dir_all(nodes.join("d2")).unwrap();
+        fs::create_dir_all(nodes.join("bad")).unwrap();
+        fs::write(nodes.join("d1").join("config.json"), r#"{"node_id":"n_local_a"}"#).unwrap();
+        fs::write(nodes.join("d2").join("config.json"), r#"{"node_id":"n_local_a"}"#).unwrap();
+        fs::write(nodes.join("bad").join("config.json"), "not json").unwrap();
+        let mut ids = Vec::new();
+        collect_local_daemon_ids_in(&nodes, &mut ids);
+        assert_eq!(ids, vec!["n_local_a".to_string()]);
+    }
+
+    fn assert_no_token_in_tree(root: &Path, forbidden_token: &str) {
+        fn walk(dir: &Path, forbidden_token: &str) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, forbidden_token);
+                } else if let Ok(bytes) = fs::read(&path) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    assert!(
+                        !text.contains(forbidden_token),
+                        "user session.token leaked on disk at {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        walk(root, forbidden_token);
+    }
+
+    #[test]
+    fn private_home_token_is_scrubbed_after_init_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let session = LocalHubSession {
+            endpoint: "https://hub.example.com".into(),
+            token: "utok_sensitive_user_token_success_999".into(),
+            network_id: Some("net_team_1".into()),
+        };
+
+        let (cfg_path, outcome) = run_daemon_init_with_scoped_token(&home, &session, |env| {
+            // init 运行期间：私有 HOME 指向 home，且临时 config.json 含 session.token 供换取 ntok_
+            assert!(env.iter().any(|(k, v)| *k == "HOME" && Path::new(v) == home.as_path()));
+            let raw = fs::read_to_string(home.join(".anet").join("config.json")).unwrap();
+            assert!(raw.contains(&session.token), "init must see temporary token to mint ntok_");
+            Ok(CommandOutcome {
+                code: Some(0),
+                output: "initialized daemon node_id=n_daemon_minted_1".into(),
+                timed_out: false,
+            })
+        })
+        .unwrap();
+
+        assert_eq!(outcome.code, Some(0));
+        assert_eq!(cfg_path, home.join(".anet").join("config.json"));
+        // 递归遍历整个 private_home：任何文件中绝不能残留用户 session.token
+        assert_no_token_in_tree(&home, &session.token);
+        // .anet/config.json 仍保留 hub 与 network_id，且无 "token" 键
+        let scrubbed: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+        assert_eq!(scrubbed["hub"].as_str(), Some("https://hub.example.com"));
+        assert_eq!(scrubbed["network_id"].as_str(), Some("net_team_1"));
+        assert!(scrubbed.get("token").is_none(), "config.json must not retain token key");
+    }
+
+    #[test]
+    fn private_home_token_is_scrubbed_on_init_failure_timeout_and_err() {
+        let session = LocalHubSession {
+            endpoint: "https://hub.example.com".into(),
+            token: "utok_sensitive_user_token_failure_888".into(),
+            network_id: Some("net_team_2".into()),
+        };
+
+        // 1) init 非零退出
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home_fail");
+            let (cfg_path, outcome) = run_daemon_init_with_scoped_token(&home, &session, |_| {
+                Ok(CommandOutcome {
+                    code: Some(1),
+                    output: "hub rejected init".into(),
+                    timed_out: false,
+                })
+            })
+            .unwrap();
+            assert_eq!(outcome.code, Some(1));
+            assert_no_token_in_tree(&home, &session.token);
+            let scrubbed: serde_json::Value =
+                serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+            assert!(scrubbed.get("token").is_none());
+            assert_eq!(scrubbed["hub"].as_str(), Some("https://hub.example.com"));
+        }
+
+        // 2) init 超时
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home_timeout");
+            let (cfg_path, outcome) = run_daemon_init_with_scoped_token(&home, &session, |_| {
+                Ok(CommandOutcome {
+                    code: None,
+                    output: "timed out".into(),
+                    timed_out: true,
+                })
+            })
+            .unwrap();
+            assert!(outcome.timed_out);
+            assert_no_token_in_tree(&home, &session.token);
+            let scrubbed: serde_json::Value =
+                serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+            assert!(scrubbed.get("token").is_none());
+        }
+
+        // 3) init 进程启动直接返回 Err（RAII Drop 兜底清理）
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home_err");
+            let res = run_daemon_init_with_scoped_token(&home, &session, |_| {
+                Err("spawn anet failed".to_string())
+            });
+            assert!(res.is_err());
+            assert_no_token_in_tree(&home, &session.token);
+            let cfg_path = home.join(".anet").join("config.json");
+            let scrubbed: serde_json::Value =
+                serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+            assert!(scrubbed.get("token").is_none());
+            assert_eq!(scrubbed["hub"].as_str(), Some("https://hub.example.com"));
+        }
     }
 }

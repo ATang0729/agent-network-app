@@ -726,10 +726,10 @@ export default function DaemonManagementScreen({
         {daemonActions}
       </View>
       <View style={[screenStyles.nodeGrid, layout === 'stack' && screenStyles.nodeGridStack]}>
-        <PendingPanelCard testID="daemon-managed-list" style={[screenStyles.nodeList, layout === 'stack' && screenStyles.nodeCardStack]}>
+        <PendingPanelCard testID="daemon-managed-list" style={layout === 'stack' ? screenStyles.nodeListStack : screenStyles.nodeList}>
           {list}
         </PendingPanelCard>
-        <PendingPanelCard testID="daemon-managed-detail" style={[screenStyles.nodeDetail, layout === 'stack' && screenStyles.nodeCardStack]}>
+        <PendingPanelCard testID="daemon-managed-detail" style={layout === 'stack' ? screenStyles.nodeDetailStack : screenStyles.nodeDetail}>
           {detail}
         </PendingPanelCard>
       </View>
@@ -1215,7 +1215,8 @@ const makeScreenStyles = () =>
     nodeGridStack: { flexDirection: 'column', alignItems: 'stretch' },
     nodeList: { flexGrow: 1, flexShrink: 1, flexBasis: 420, minWidth: 0, paddingHorizontal: 0, overflow: 'hidden' },
     nodeDetail: { flexGrow: 2, flexShrink: 1, flexBasis: 520, minWidth: 0 },
-    nodeCardStack: { flexGrow: 0, flexBasis: 'auto', width: '100%' },
+    nodeListStack: { width: '100%', paddingHorizontal: 0, overflow: 'hidden' },
+    nodeDetailStack: { width: '100%' },
   });
 
 let screenStyles = makeScreenStyles();

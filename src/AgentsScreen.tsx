@@ -10,11 +10,18 @@ import { fetchDepartmentNodes, fetchOrg } from './org-api';
 import { departmentLabelsByAlias, groupPeopleByDepartment, managedDepartmentIds, type OrgData } from './org-model';
 import { ManageDepartmentDesktop, ManageDepartmentIcon } from './ManageDepartment';
 import { deptHeaderLayout, deptTreeRank } from './agent-list-dept-tree';
+import {
+  aggregateSectionUnreads,
+  clampedDeptDepth,
+  deptGuideOffsets,
+  deptOnlineTone,
+  filterCollapsedDeptDescendants,
+  formatDeptPrefix,
+  splitOnlineCountText,
+} from './agent-dept-tree-style';
 
 /** 子部门每一级缩进多少(分组标题和组里的 agent 行同一个数)。 */
 const DEPT_INDENT = 14;
-/** 子部门那条竖线的 x:落在上一级缩进的中间,分组标题和组里的行共用。 */
-const deptGuideLeft = (depth: number) => ds(AGENT_ROW_PAD_X) + (depth - 1) * DEPT_INDENT + 7;
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ActivityIndicator, Platform, Pressable, RefreshControl, SectionList, StyleSheet, View } from 'react-native';
 import { Text, TextInput } from './ui-text';
@@ -676,9 +683,19 @@ export default function AgentsScreen({
     });
   }, [agentDirectory.rows, sessions, query]);
   const shownCount = countShown(sections);
-  const shownSections = useMemo(() => applyCollapsed(sections, collapsed, query), [sections, collapsed, query]);
   const deptTreeView = viewGroupBy === 'department' && deptByAlias.size > 0;
+  const baseShownSections = useMemo(() => applyCollapsed(sections, collapsed, query), [sections, collapsed, query]);
+  // 部门树模式下父部门折叠时级联收起子孙部门，保证箭头（› 收起 / ⌄ 展开）与可见子树严格一致。
+  const shownSections = useMemo(
+    () => (deptTreeView && !query.trim() ? filterCollapsedDeptDescendants(baseShownSections) : baseShownSections),
+    [baseShownSections, deptTreeView, query],
+  );
   const shownTitleSet = useMemo(() => new Set(shownSections.map(x => x.title)), [shownSections]);
+  // 从折叠前完整 sections 聚合每组未读总数（折叠父部门时自动汇总隐藏子孙的未读数）。
+  const unreadBySectionTitle = useMemo(
+    () => aggregateSectionUnreads(sections, floatInput.counts, { deptTreeView, collapsed, searching: Boolean(query.trim()) }),
+    [sections, floatInput.counts, deptTreeView, collapsed, query],
+  );
   // 更紧凑 (two-pane): tell the nav rail where the first row is and how tall rows are, so rail item n
   // sits beside row n (list-rail-align.ts). Only when the first section has rows on screen
   // (row height/pitch is not measured: both sides compute it with denserRowPitch).
@@ -1364,8 +1381,25 @@ export default function AgentsScreen({
       onViewableItemsChanged={onViewableItemsChanged}
       stickySectionHeadersEnabled={false}
       renderSectionHeader={({ section }) => {
-        // 部门视图:子部门缩进跟在父部门下面,只写自己的名字;父部门不在列表里时前缀灰着留下。
+        // 部门视图:子部门缩进跟在父部门下面,只写自己的名字;父部门不在列表里时前缀弱化留下。
         const layout = deptTreeView ? deptHeaderLayout(section.title, shownTitleSet) : { depth: 0, prefix: null, leaf: section.title };
+        const depth = clampedDeptDepth(layout.depth);
+        const isFirstSection = section === shownSections[0];
+        const tone = deptOnlineTone(section.online, section.total);
+        const countText = groupCountLabel(viewGroupBy, section.online, section.total).text;
+        const countParts = deptTreeView ? splitOnlineCountText(countText) : null;
+        const prefixText = formatDeptPrefix(layout.prefix);
+        const isDark = themeMode() === 'dark';
+        const basePad = compact ? spacing.sm + 2 : isNarrow ? ds(10) : ds(AGENT_ROW_PAD_X);
+        const indentStep = isNarrow ? 8 : DEPT_INDENT;
+        const guides = deptTreeView ? deptGuideOffsets({ depth, basePad, indentStep, chevronHalf: 6 }) : [];
+        const guideColor = isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(29, 32, 38, 0.09)';
+        const hoverBg = isDark ? 'rgba(255, 255, 255, 0.065)' : 'rgba(29, 32, 38, 0.055)';
+        const pressBg = isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(29, 32, 38, 0.085)';
+        const unread = unreadBySectionTitle.get(section.title) ?? 0;
+        const unreadBadge = formatUnreadBadge(unread);
+        const rootTitleColor = tone === 'offline' ? colors.textMuted : colors.text;
+        const subTitleColor = tone === 'offline' ? colors.textMuted : depth >= 2 ? colors.textSecondary : colors.text;
         return (
         // Small section label + online/total; tap folds the group (not 新消息, not while searching).
         <>
@@ -1377,45 +1411,118 @@ export default function AgentsScreen({
           accessibilityRole={section.collapsible ? 'button' : 'header'}
           accessibilityLabel={`${section.title} ${groupCountLabel(viewGroupBy, section.online, section.total).a11y}${section.collapsible ? (section.collapsed ? ',已折叠' : ',已展开') : ''}`}
           accessibilityState={section.collapsible ? { expanded: !section.collapsed } : undefined}
-          // admin 2026-10-26「军团里面能分组吗…有明显的划分区，有点小发光，就是要震撼」:
-          // 每个团之间一条发丝分隔线(第一组不画),标题前缀一条 brand 色的微光竖条。
-          style={[rowStyles.group, compact ? rowStyles.groupCompact : isNarrow ? rowStyles.groupNarrow : null, { backgroundColor: listChromeBg },
-            // 子部门不画分隔线(和父部门是一块),只缩进;顶层部门之间才分隔。
-            section !== shownSections[0] && layout.depth === 0 ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border } : null,
-            layout.depth ? { paddingLeft: (isNarrow ? ds(10) : ds(AGENT_ROW_PAD_X)) + layout.depth * (isNarrow ? 8 : DEPT_INDENT), paddingTop: 4 } : null]}
+          {...(Platform.OS === 'web' ? { title: section.title } : {})}
+          style={({ hovered, pressed }: any) => [
+            rowStyles.group,
+            compact ? rowStyles.groupCompact : isNarrow ? rowStyles.groupNarrow : null,
+            deptTreeView
+              ? (depth === 0 ? rowStyles.groupTreeRoot : rowStyles.groupTreeSub)
+              : null,
+            deptTreeView && depth === 0 && !isFirstSection ? rowStyles.groupTreeRootGap : null,
+            !deptTreeView && !isFirstSection && depth === 0
+              ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border }
+              : null,
+            {
+              backgroundColor: section.collapsible && pressed
+                ? pressBg
+                : section.collapsible && hovered
+                  ? hoverBg
+                  : listChromeBg,
+              paddingLeft: basePad + depth * indentStep,
+              paddingRight: compact ? spacing.sm + 2 : isNarrow ? ds(10) : ds(AGENT_ROW_PAD_X),
+            },
+          ]}
         >
-          {/* 整组都离线时竖条不发亮、标题转灰:一眼看出这一团现在没人(不是没数据)。 */}
-          {layout.depth ? (
-            // 子部门:一条细竖线代替发光条,一眼看出挂在上面那个部门下。
-            // 和下面 agent 行左侧那条细线同一个 x(deptGuideLeft),标题 + 组内的行连成一条竖线。
-            <View testID={`agent-group-branch-${section.title}`} pointerEvents="none" style={{ position: 'absolute', left: deptGuideLeft(layout.depth), top: 4, bottom: 0, width: StyleSheet.hairlineWidth * 2, backgroundColor: colors.border }} />
-          ) : <View testID={`agent-group-glow-${section.title}`} style={section.online === 0 ? {
-            width: 3, height: 13, borderRadius: radius.sm, marginRight: 6, backgroundColor: colors.border,
-          } : {
-            width: 3, height: 13, borderRadius: radius.sm, marginRight: 6, backgroundColor: colors.accent,
-            shadowColor: colors.accent, shadowOpacity: 0.45, shadowRadius: 6, shadowOffset: { width: 0, height: 0 },
-          }} />}
+          {/* 多级柔和树形引导线：逐级对齐父部门折叠箭头中心，与展开后的 agent 行自然连成一体。 */}
+          {guides.map((gx, gi) => (
+            <View
+              key={gi}
+              testID={gi === guides.length - 1 ? `agent-group-branch-${section.title}` : undefined}
+              pointerEvents="none"
+              style={{
+                position: 'absolute',
+                left: gx,
+                top: 0,
+                bottom: 0,
+                width: 1,
+                backgroundColor: guideColor,
+              }}
+            />
+          ))}
           {section.collapsible ? (
-            <Ionicons name={section.collapsed ? 'chevron-forward' : 'chevron-down'} size={12} color={colors.textMuted} />
+            <Ionicons
+              name={section.collapsed ? 'chevron-forward' : 'chevron-down'}
+              size={depth === 0 ? 12 : 11}
+              color={section.collapsed ? colors.textMuted : colors.textSecondary}
+              style={rowStyles.groupChevron}
+            />
           ) : null}
-          <Text selectable={false} numberOfLines={1} testID={`agent-group-title-${section.title}`}
-            style={[rowStyles.groupTitle, { color: section.online === 0 ? colors.textMuted : colors.text }, layout.depth ? { fontWeight: weight.regular } : null]}>
-            {layout.prefix ? <Text style={{ color: colors.textMuted, fontWeight: weight.regular }}>{layout.prefix}</Text> : null}
+          <Text
+            selectable={false}
+            numberOfLines={1}
+            testID={`agent-group-title-${section.title}`}
+            style={[
+              rowStyles.groupTitle,
+              rowStyles.groupTitleFill,
+              depth === 0
+                ? {
+                    color: rootTitleColor,
+                    fontSize: ds(12.5),
+                    fontWeight: weight.strong,
+                    letterSpacing: 0.1,
+                  }
+                : depth === 1
+                  ? {
+                      color: subTitleColor,
+                      fontSize: ds(12),
+                      fontWeight: weight.medium,
+                      letterSpacing: 0,
+                    }
+                  : {
+                      color: subTitleColor,
+                      fontSize: ds(11.5),
+                      fontWeight: weight.regular,
+                      letterSpacing: 0,
+                    },
+            ]}
+          >
+            {prefixText ? (
+              <Text style={{ color: colors.textMuted, fontWeight: weight.regular, fontSize: ds(11), opacity: 0.78 }}>
+                {prefixText}
+              </Text>
+            ) : null}
             {layout.leaf}
           </Text>
-          {/* 分组未读总数:一眼看出哪一团在喊你(admin 2026-10-28 之后的分组细化)。 */}
-          {(() => {
-            const unread = section.data.reduce((n, item) => n + (floatInput.counts[item.alias] ?? 0), 0);
-            // 复用 formatUnreadBadge(阈值与空值规则统一,别手写)。
-            const badge = formatUnreadBadge(unread);
-            return badge ? (
-              <View testID={`agent-group-unread-${section.title}`} accessibilityLabel={badge.a11yLabel}
-                style={{ minWidth: 18, paddingHorizontal: 5, borderRadius: radius.pill, backgroundColor: colors.accent, alignItems: 'center' }}>
-                <Text selectable={false} style={{ color: colors.onAccent, fontSize: 11 }}>{badge.text}</Text>
+          <View style={rowStyles.groupRight}>
+            {unreadBadge ? (
+              <View
+                testID={`agent-group-unread-${section.title}`}
+                accessibilityLabel={unreadBadge.a11yLabel}
+                style={{ minWidth: 18, paddingHorizontal: 5, borderRadius: radius.pill, backgroundColor: colors.accent, alignItems: 'center' }}
+              >
+                <Text selectable={false} style={{ color: colors.onAccent, fontSize: 11 }}>{unreadBadge.text}</Text>
               </View>
-            ) : null;
-          })()}
-          <Text selectable={false} style={[rowStyles.groupCount, { color: colors.textMuted }]}>{groupCountLabel(viewGroupBy, section.online, section.total).text}</Text>
+            ) : null}
+            <Text
+              selectable={false}
+              testID={`agent-group-count-${section.title}`}
+              style={[
+                rowStyles.groupCount,
+                rowStyles.groupCountTabular,
+                { color: colors.textMuted },
+                tone === 'offline' && deptTreeView && { opacity: 0.65 },
+              ]}
+            >
+              {countParts ? (
+                <>
+                  <Text style={tone === 'full' ? { color: colors.text, fontWeight: weight.medium } : { color: colors.textMuted }}>
+                    {countParts.online}
+                  </Text>
+                  <Text style={{ color: colors.textMuted, opacity: 0.8 }}>{countParts.slashTotal}</Text>
+                </>
+              ) : countText}
+            </Text>
+          </View>
         </Pressable>
         {/* 0.481:「未上报」组要说明为什么存在 —— 以前只写「未上报」,用户会以为数据丢了。 */}
         {(() => {
@@ -1502,13 +1609,17 @@ export default function AgentsScreen({
         const row = compact ? renderCompactRow(item) : renderPhoneRow(item);
         // 管理员 2026-11-15「UI/UX 再变好一点」:子部门里的 agent 跟着部门标题缩进,左侧一条细线连到标题的竖线,
         // 一眼看出这些人属于上面那个子部门(以前和顶层 agent 左边对齐,看不出归属)。
-        const depth = deptTreeView ? deptHeaderLayout(section.title, shownTitleSet).depth : 0;
+        const depth = deptTreeView ? clampedDeptDepth(deptHeaderLayout(section.title, shownTitleSet).depth) : 0;
         if (!depth) return row;
+        const basePad = compact ? spacing.sm + 2 : isNarrow ? ds(10) : ds(AGENT_ROW_PAD_X);
         const indentStep = isNarrow ? 8 : DEPT_INDENT;
-        const guideLeft = isNarrow ? ds(10) + (depth - 1) * indentStep + 4 : deptGuideLeft(depth);
+        const guides = deptGuideOffsets({ depth, basePad, indentStep, chevronHalf: 6 });
+        const guideColor = themeMode() === 'dark' ? 'rgba(255, 255, 255, 0.09)' : 'rgba(29, 32, 38, 0.09)';
         return (
           <View testID={`agent-row-indent-${item.alias}`} style={{ paddingLeft: depth * indentStep }}>
-            <View pointerEvents="none" style={{ position: 'absolute', left: guideLeft, top: 0, bottom: 0, width: StyleSheet.hairlineWidth * 2, backgroundColor: colors.border }} />
+            {guides.map((gx, gi) => (
+              <View key={gi} pointerEvents="none" style={{ position: 'absolute', left: gx, top: 0, bottom: 0, width: 1, backgroundColor: guideColor }} />
+            ))}
             {row}
           </View>
         );
@@ -1741,8 +1852,15 @@ const makeRowStyles = () => ({
   group: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: rowGeom().padX, paddingTop: rowGeom().groupPadTop, paddingBottom: rowGeom().groupPadBottom },
   groupCompact: { paddingHorizontal: spacing.md, paddingTop: spacing.sm },
   groupNarrow: { paddingHorizontal: ds(10), paddingTop: spacing.xs, paddingBottom: 2 },
+  groupTreeRoot: { borderRadius: radius.control, minHeight: ds(30), paddingTop: ds(5), paddingBottom: ds(5) },
+  groupTreeSub: { borderRadius: radius.control, minHeight: ds(28), paddingTop: ds(4), paddingBottom: ds(4) },
+  groupTreeRootGap: { marginTop: spacing.sm },
+  groupChevron: { width: 13, textAlign: 'center' as const, flexShrink: 0 },
   groupTitle: { flexShrink: 1, ...listText('meta'), fontWeight: weight.medium, letterSpacing: 0.4 },
+  groupTitleFill: { flex: 1, minWidth: 0 },
+  groupRight: { flexDirection: 'row', alignItems: 'center', gap: 6, marginLeft: 'auto', flexShrink: 0, paddingLeft: spacing.sm },
   groupCount: { ...listText('count'), marginLeft: 2 },
+  groupCountTabular: { fontVariant: ['tabular-nums'] as Array<'tabular-nums'>, marginLeft: 0, textAlign: 'right' as const },
   row: {
     flexDirection: 'row',
     alignItems: 'center',

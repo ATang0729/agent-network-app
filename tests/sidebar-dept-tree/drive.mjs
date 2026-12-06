@@ -3,7 +3,8 @@
 // 渲染态 web export + 页内 Hub fixture(不起 hub、不碰生产)。断言:
 //   ① 分组按组织树排:父部门「TMAI」在它的子部门前面(哪怕父部门全离线),「未归属」最后
 //   ② 父部门在列表里时,子部门标题只写自己的名字(不再重复「TMAI /」),并缩进(细竖线代替发光条)
-//   ③ 父部门不在列表里(没有直属 agent)时,子部门标题保留灰色前缀「B 站 / 」
+//   ③ 父部门不在列表里(没有直属 agent)时,子部门标题保留弱化前缀「B 站 › 」，且不再画旧蓝竖条（agent-group-glow 已移除）
+//   ⑤ 折叠父部门「TMAI」级联隐藏其子部门「TMAI / TMWork」，再次点开恢复（保证箭头状态与可见子树一致）
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { serveExport, initScript, findChromium } from '../test-layout-sweep/harness.mjs';
@@ -64,12 +65,23 @@ record('① tree order: TMAI (all offline) before its children, 未归属 last',
 record('② child under shown parent: leaf only + branch line, no glow',
   (await text('TMAI / TMWork')) === 'TMWork' && await has('agent-group-branch-TMAI / TMWork') && !(await has('agent-group-glow-TMAI / TMWork')),
   await text('TMAI / TMWork'));
-record('③ parent not in list: keeps 「B 站 / 」 prefix, top-level glow kept',
-  (await text('B 站 / 运营')) === 'B 站 / 运营' && await has('agent-group-glow-B 站 / 运营'), await text('B 站 / 运营'));
+record('③ parent not in list: keeps soft 「B 站 › 」 prefix, no branch line and no legacy blue glow bar',
+  (await text('B 站 / 运营')) === 'B 站 › 运营'
+  && !(await has('agent-group-branch-B 站 / 运营'))
+  && !(await has('agent-group-glow-B 站 / 运营')),
+  await text('B 站 / 运营'));
 // 2026-11-15「UI/UX 再变好一点」:子部门里的 agent 行跟着缩进;顶层部门的 agent 不缩进。
 const left = async (alias) => page.locator(`[data-testid="agent-row-${alias}"]`).first().evaluate(el => el.getBoundingClientRect().left).catch(() => null);
 const lChild = await left('TMWork前端'), lTop = await left('ANet负责人'), lParent = await left('TM总监');
 record('④ 子部门的 agent 行比顶层部门的缩进一级', lChild !== null && lTop !== null && lParent !== null && lChild - lTop >= 12 && Math.abs(lParent - lTop) <= 1, { lChild, lTop, lParent });
+// 2026-12-06: 折叠父部门级联隐藏子部门，再次点开恢复
+await page.locator('[data-testid="agent-group-TMAI"]').click();
+await page.waitForTimeout(150);
+const hiddenOnFold = !(await has('agent-group-TMAI / TMWork'));
+await page.locator('[data-testid="agent-group-TMAI"]').click();
+await page.waitForTimeout(150);
+const restoredOnExpand = await has('agent-group-TMAI / TMWork');
+record('⑤ 折叠父部门 TMAI 级联隐藏子部门，再次点开恢复', hiddenOnFold && restoredOnExpand, { hiddenOnFold, restoredOnExpand });
 record('no page errors', errors.length === 0, errors);
 
 await browser.close();

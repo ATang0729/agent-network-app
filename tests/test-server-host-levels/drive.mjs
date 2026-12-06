@@ -321,13 +321,16 @@ for (const layout of ['desktop', 'phone']) {
       const managedTab = await page.locator('[data-testid="daemon-section-nodes"]').textContent({ timeout: 3000 }).catch(() => null);
       ck(`${tag}: 左侧有托管的节点入口`, !!managedTab && managedTab.includes('托管的节点'), String(managedTab));
       const daemonInt = await page.locator('[data-testid="daemon-integrations-label"]').textContent({ timeout: 3000 }).catch(() => null);
-      ck(`${tag}: Daemon 侧栏集成分组「Daemon 域集成」`, daemonInt === 'Daemon 域集成', String(daemonInt));
+      ck(`${tag}: Daemon 侧栏集成分组标签`, layout === 'phone' ? daemonInt === '共享能力与集成' : daemonInt === 'Daemon 域集成', String(daemonInt));
       const intro = await page.locator('[data-testid="daemon-management"]').textContent({ timeout: 3000 }).catch(() => '');
       ck(`${tag}: 管理页不再写「不能对话」`, !intro.includes('不能对话'), intro.slice(0, 120));
       await page.locator('[data-testid="daemon-section-nodes"]').click({ timeout: 5000 });
       await page.locator('[data-testid="daemon-mgmt-settings-card"]').waitFor({ timeout: 8000 });
       const settingsCard = await page.locator('[data-testid="daemon-mgmt-settings-card"]').textContent();
-      ck(`${tag}: Hub 进 Daemon 后设置卡含节点与虚拟机域`, settingsCard.includes('Daemon 节点设置') && settingsCard.includes('虚拟机域') && settingsCard.includes('SKILLS'), settingsCard?.slice(0, 80));
+      ck(`${tag}: Hub 进 Daemon 后设置卡含节点与宿主机设置`, layout === 'phone'
+        ? settingsCard.includes('本节点设置') && settingsCard.includes('宿主机设置')
+        : settingsCard.includes('Daemon 节点设置') && settingsCard.includes('虚拟机域') && settingsCard.includes('SKILLS'),
+      settingsCard?.slice(0, 80));
       await page.locator('[data-testid="daemon-mgmt-settings-domain"]').click({ timeout: 5000 });
       await page.locator('[data-testid="daemon-skills-real"], [data-testid="daemon-skills-empty"]').waitFor({ timeout: 8000 });
       if (OUT) await page.screenshot({ path: `${OUT}/${tag}-hub-daemon-domain-settings.png`, fullPage: false });

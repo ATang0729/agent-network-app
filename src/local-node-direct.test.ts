@@ -230,6 +230,66 @@ console.log('local-node-direct (#5994 本机可见性 + 多账号隔离 + 零 Hu
     && rustFs.includes('file_type().is_symlink()')
     && rustFs.includes('auth_scope_fingerprint')
     && rustFs.includes('redact_multiline'));
+  ck('Rust 侧 1:1 移植 agent-node secretReasonFor / noDescendReasonFor 并消费共享 JSON fixture',
+    rustFs.includes('SECRET_DIRS')
+    && rustFs.includes('SKIPPED_DIRS')
+    && rustFs.includes('SECRET_EXACT')
+    && rustFs.includes('fn secret_reason_for(')
+    && rustFs.includes('fn no_descend_reason_for(')
+    && rustFs.includes('no_descend_reason_for(&norm_path, &root_abs)')
+    && rustFs.includes('no_descend_reason_for(&rel_real, &root_abs)')
+    && rustFs.includes('include_str!("../../src/node-files-secret-fixtures.json")'));
+}
+
+// 6. 共享 JSON fixture 校验（与 agent-node/src/runtime/node-files.ts L65-104 及 Rust local_node_fs.rs 同源）
+{
+  type FixtureCase = {
+    name: string;
+    root_abs: string;
+    rel_posix: string;
+    secret: 'secret' | null;
+    no_descend: 'secret' | 'skipped' | null;
+  };
+  const SECRET_DIRS = new Set(['.git', 'codex-home', '.codex', '.grok', '.claude', '.ssh', '.gnupg', '.aws']);
+  const SKIPPED_DIRS = new Set(['node_modules']);
+  const SECRET_EXACT = new Set(['auth.json', '.npmrc', '.netrc', '.git-credentials']);
+  const splitSegs = (p: string) => p.split(/[\\/]/).filter(s => s !== '' && s !== '.').map(s => s.toLowerCase());
+  const secretReasonFor = (relPosix: string, rootAbs = ''): 'secret' | null => {
+    const rootSegs = splitSegs(rootAbs);
+    const lower = splitSegs(relPosix);
+    for (const s of rootSegs) if (SECRET_DIRS.has(s)) return 'secret';
+    if (lower.length === 0) return null;
+    for (const s of lower) if (SECRET_DIRS.has(s)) return 'secret';
+    const base = lower[lower.length - 1]!;
+    if (base.startsWith('.env')) return 'secret';
+    if (SECRET_EXACT.has(base)) return 'secret';
+    if (base.endsWith('.npmrc') || base.endsWith('.netrc')) return 'secret';
+    if (base.startsWith('id_')) return 'secret';
+    if (base.startsWith('credentials')) return 'secret';
+    if (/\.(pem|key|p12|pfx)$/.test(base)) return 'secret';
+    if (base.startsWith('config.json') && [...rootSegs, ...lower.slice(0, -1)].includes('.anet')) return 'secret';
+    return null;
+  };
+  const noDescendReasonFor = (relPosix: string, rootAbs = ''): 'secret' | 'skipped' | null => {
+    if (secretReasonFor(relPosix, rootAbs)) return 'secret';
+    const segs = splitSegs(relPosix);
+    for (const s of segs) if (SKIPPED_DIRS.has(s)) return 'skipped';
+    return null;
+  };
+
+  const fixtures: FixtureCase[] = JSON.parse(
+    readFileSync(new URL('./node-files-secret-fixtures.json', import.meta.url), 'utf8'),
+  );
+  const mismatches: string[] = [];
+  for (const c of fixtures) {
+    const gotSecret = secretReasonFor(c.rel_posix, c.root_abs);
+    const gotNoDescend = noDescendReasonFor(c.rel_posix, c.root_abs);
+    if (gotSecret !== c.secret || gotNoDescend !== c.no_descend) {
+      mismatches.push(`${c.name}: got (${gotSecret}, ${gotNoDescend}), expected (${c.secret}, ${c.no_descend})`);
+    }
+  }
+  ck(`共享凭据/no_descend JSON fixture 全量通过（${fixtures.length} 条正反用例）`,
+    fixtures.length >= 40 && mismatches.length === 0, mismatches);
 }
 
 console.log(`${pass}/${total} passed`);

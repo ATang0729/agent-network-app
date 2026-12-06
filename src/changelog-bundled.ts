@@ -5,6 +5,11 @@
 export const BUNDLED_RELEASE_BODY: string = [
   "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.",
   "",
+  "What's new in 0.2.657:",
+  "- 新增：Hub 技能广场支持全文预览、在线审核、新建发布、一键安装到节点 / 全网同步与托管卸载；连接旧 Hub 时自动只读降级，不报错。",
+  "- 改进：侧栏「分组 · 部门」组织架构树视觉升级——多级引导线、父部门折叠时级联收起子部门、折叠后未读自动汇总，在线数 / 总数右对齐更易扫读。",
+  "- 修复：桌面端日志脱敏不再出现 `token=[REDACTED]]` 的双右括号；同时修掉 watcher 单测的偶发竞态。",
+  "",
   "What's new in 0.2.656:",
   "- 新增：桌面端可直接读取同一台电脑上节点的运行日志——在线、节点离线、Hub 连不上（含冷启动）都能看；日志在离开磁盘前完成脱敏。",
   "- 改进：节点权限页新增「允许创建与启停子节点」和「允许删除它建的子节点」两个独立开关，节点详情同时显示创建来源与操作审计。",

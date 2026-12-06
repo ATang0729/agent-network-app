@@ -1,6 +1,6 @@
 {
   "name": "agent-network-app",
-  "version": "0.2.656",
+  "version": "0.2.657",
   "main": "index.ts",
   "dependencies": {
     "@expo/vector-icons": "^15.0.2",

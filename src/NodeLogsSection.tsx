@@ -548,7 +548,7 @@ function LogsViewer({
     // 桌面:一行,左筛选、中搜索、右动作(文字按钮);窄了就换行(flexWrap),每行各自居中对齐。
     <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.sm, zIndex: 10 }} testID="node-logs-toolbar">
       {chips}{searchBox}
-      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs }}>
+      <View testID="node-logs-actions" style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs, maxWidth: '100%', flexShrink: 1 }}>
         {followBtn}{detailBtn}
         <SmallBtn label="复制" onPress={copy} disabled={!lines.length} height={chipH} pointer testID="node-logs-copy" />
         <SmallBtn label={exportLabel} onPress={exportLog} disabled={!lines.length} height={chipH} pointer testID="node-logs-export" />
@@ -560,7 +560,7 @@ function LogsViewer({
     // 手机:两行 —— 筛选 + 跟随 + ⓘ(横向可滑),搜索 + 图标按钮(36×36,够手指点;没有悬停)。
     <View style={{ gap: spacing.sm, zIndex: 10 }} testID="node-logs-toolbar">
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ alignItems: 'center', gap: spacing.sm }}>{chips}{followBtn}{detailBtn}{info}</ScrollView>
-      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs }}>
+      <View testID="node-logs-actions" style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs, maxWidth: '100%', flexShrink: 1 }}>
         {searchBox}
         <IconBtn icon="copy-outline" label="复制" onPress={copy} disabled={!lines.length} size={chipH} testID="node-logs-copy" />
         <IconBtn icon={WEB ? 'download-outline' : 'share-outline'} label={exportLabel} onPress={exportLog} disabled={!lines.length} size={chipH} testID="node-logs-export" />

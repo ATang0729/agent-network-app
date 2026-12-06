@@ -261,6 +261,20 @@ impl LocalLogFilter {
     }
 }
 
+fn is_already_redacted_value(val: &str) -> bool {
+    matches!(
+        val,
+        "[REDACTED]"
+            | "[REDACTED"
+            | "ntok_[REDACTED]"
+            | "utok_[REDACTED]"
+            | "atok_[REDACTED]"
+            | "ntok_[REDACTED"
+            | "utok_[REDACTED"
+            | "atok_[REDACTED"
+    )
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LocalLogRedactor {
     known_values: Vec<String>,
@@ -303,7 +317,7 @@ impl LocalLogRedactor {
         text = RE_AUTH_BARE
             .replace_all(&text, |caps: &Captures| {
                 let val = &caps[2];
-                if val.starts_with('"') || val.starts_with('\'') || val.starts_with("[REDACTED") {
+                if val.starts_with('"') || val.starts_with('\'') || is_already_redacted_value(val) {
                     caps[0].to_owned()
                 } else {
                     format!("{}{LOG_REDACTED}", &caps[1])
@@ -319,7 +333,7 @@ impl LocalLogRedactor {
         text = RE_KV_DQUOTE
             .replace_all(&text, |caps: &Captures| {
                 let val = &caps[2];
-                if val.is_empty() || val.starts_with("[REDACTED") {
+                if val.is_empty() || is_already_redacted_value(val) {
                     caps[0].to_owned()
                 } else {
                     format!("{}\"{LOG_REDACTED}\"", &caps[1])
@@ -329,7 +343,7 @@ impl LocalLogRedactor {
         text = RE_KV_SQUOTE
             .replace_all(&text, |caps: &Captures| {
                 let val = &caps[2];
-                if val.is_empty() || val.starts_with("[REDACTED") {
+                if val.is_empty() || is_already_redacted_value(val) {
                     caps[0].to_owned()
                 } else {
                     format!("{}'{LOG_REDACTED}'", &caps[1])
@@ -339,7 +353,7 @@ impl LocalLogRedactor {
         text = RE_KV_BARE
             .replace_all(&text, |caps: &Captures| {
                 let val = &caps[4];
-                if val.starts_with("[REDACTED") {
+                if is_already_redacted_value(val) {
                     caps[0].to_owned()
                 } else {
                     format!("{}{}{}{LOG_REDACTED}", &caps[1], &caps[2], &caps[3])
@@ -349,7 +363,7 @@ impl LocalLogRedactor {
         text = RE_KV_SPACE
             .replace_all(&text, |caps: &Captures| {
                 let val = &caps[4];
-                if val.starts_with("[REDACTED") {
+                if is_already_redacted_value(val) {
                     caps[0].to_owned()
                 } else {
                     format!("{}{}{}{LOG_REDACTED}", &caps[1], &caps[2], &caps[3])
@@ -1818,6 +1832,9 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    /// 串行化共用全局 `ACTIVE_WATCHES`（上限 8）的两个 watcher 测试，避免默认多线程 `cargo test` 互相淘汰。
+    static WATCH_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
     fn write_home_node(home: &Path, dir_name: &str, node_id: &str, token: &str) -> (PathBuf, PathBuf) {
         let node_dir = home.join(".anet").join("nodes").join(dir_name);
         let logs_dir = node_dir.join("logs");
@@ -2059,6 +2076,7 @@ mod tests {
 
     #[test]
     fn native_watcher_emits_redacted_incremental_lines_and_releases_cleanly() {
+        let _watch_guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempdir().unwrap();
         let (_cfg, logs) = write_home_node(home.path(), "live", "n_live_1", "ntok_watch_secret_777");
         let log_file = logs.join("2026-12-05.log");
@@ -2096,6 +2114,7 @@ mod tests {
 
     #[test]
     fn evicts_oldest_watcher_when_cap_of_eight_is_exceeded() {
+        let _watch_guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempdir().unwrap();
         let (_cfg, logs) = write_home_node(home.path(), "cap", "n_cap_1", "ntok_cap_secret_123");
         fs::write(logs.join("2026-12-05.log"), "[12:00:00] [INFO ] [cap] ok\n").unwrap();

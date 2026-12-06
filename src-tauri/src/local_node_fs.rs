@@ -305,6 +305,9 @@ const SECRET_DIRS: &[&str] = &[
 const SKIPPED_DIRS: &[&str] = &["node_modules"];
 /// 与 `agent-node/src/runtime/node-files.ts` 1:1 对齐的精确凭据文件名清单。
 const SECRET_EXACT: &[&str] = &["auth.json", ".npmrc", ".netrc", ".git-credentials"];
+/// 节点目录（`.anet/` 下）里与 config.json 并列的私有文件：节点 token、节点密钥、vault 授权、
+/// 本机 IPC token（#5995）。按前缀匹配，备份/临时副本同样隐藏。与 agent-node node-files.ts 一致。
+const ANET_PRIVATE_FILES: [&str; 4] = ["config.json", "secrets.env", "vault-grants.json", "local-ipc.json"];
 
 fn split_segs_lower(p: &str) -> Vec<String> {
     p.split(|c| c == '/' || c == '\\')
@@ -325,7 +328,7 @@ fn rel_posix_from_root(canonical_root: &Path, canonical_target: &Path) -> String
 }
 
 /// 1:1 对齐 `agent-node/src/runtime/node-files.ts#secretReasonFor`，并保留原 Rust 侧更严规则（绝不比 Hub 路径宽松）。
-/// - `root_abs` 仅作为祖先目录段参与判定（如工作目录位于 `.claude/`、`.ssh/` 下时内部一切均标 `secret`；位于 `.anet/` 下时 `config.json*` 标 `secret`）；
+/// - `root_abs` 仅作为祖先目录段参与判定（如工作目录位于 `.claude/`、`.ssh/` 下时内部一切均标 `secret`；位于 `.anet/` 下时 `config.json*` / `secrets.env*` / `vault-grants.json*` / `local-ipc.json*` 标 `secret`）；
 /// - `rel_posix` 任一段（含末段）命中 `SECRET_DIRS` → `Some("secret")`；
 /// - 末段按文件名规则（大小写不敏感）命中凭据模式 → `Some("secret")`。
 pub(crate) fn secret_reason_for(rel_posix: &str, root_abs: &str) -> Option<&'static str> {
@@ -365,7 +368,7 @@ pub(crate) fn secret_reason_for(rel_posix: &str, root_abs: &str) -> Option<&'sta
     {
         return Some("secret");
     }
-    if base.starts_with("config.json") {
+    if ANET_PRIVATE_FILES.iter().any(|name| base.starts_with(name)) {
         let parent_has_anet = root_segs.iter().any(|s| s == ".anet")
             || lower[..lower.len().saturating_sub(1)]
                 .iter()

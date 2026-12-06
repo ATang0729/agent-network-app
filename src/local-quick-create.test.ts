@@ -162,6 +162,12 @@ const makeDaemon = (over: Partial<HostSupervisorDaemon>): HostSupervisorDaemon =
     && daemonRs.includes('pub fn session_from_hub_args(')
     && daemonRs.includes('pub hostname: Option<String>')
     && daemonRs.includes('pub local_daemon_ids: Vec<String>'));
+  ck('Rust local_daemon.rs 使用 RAII Drop 守卫在 daemon init 后立即擦除私有 HOME 中的用户 session.token',
+    daemonRs.includes('struct PrivateHomeTokenGuard')
+    && daemonRs.includes('impl Drop for PrivateHomeTokenGuard')
+    && daemonRs.includes('fn run_daemon_init_with_scoped_token')
+    && daemonRs.includes('private_home_token_is_scrubbed_after_init_success')
+    && daemonRs.includes('private_home_token_is_scrubbed_on_init_failure_timeout_and_err'));
 
   const screen = read('src/LocalQuickCreateScreen.tsx');
   const app = read('App.tsx');

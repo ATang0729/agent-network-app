@@ -135,7 +135,8 @@ export function resolveChatWaitingState(input: {
   }
 
   const showSlowHint =
-    elapsedMs !== null
+    stage === 'starting'
+    && elapsedMs !== null
     && elapsedMs >= SLOW_START_HINT_MS
     && elapsedMs < STALE_WAITING_MS
     && !isOfflineSession(sessionStatus);
@@ -148,13 +149,14 @@ export function resolveChatWaitingState(input: {
  * 所有等待消息都已满 5 秒或已有回复时返回 null（零空闲定时器）。
  */
 export function nextSlowHintDelayMs(
-  tasks: ReadonlyArray<Pick<HubTask, 'status' | 'created_at' | 'delivered_at' | 'result' | 'reply'> & { _localId?: string }>,
+  tasks: ReadonlyArray<Pick<HubTask, 'status' | 'created_at' | 'delivered_at' | 'consumed_at' | 'result' | 'reply'> & { _localId?: string }>,
   nowMs = Date.now(),
 ): number | null {
   let minDelay: number | null = null;
   for (const task of tasks) {
     if (task._localId) continue;
     if (stamped(task.result) || stamped(task.reply) || isTerminalTaskStatus(task.status)) continue;
+    if (stamped(task.consumed_at)) continue;
     const elapsed = taskElapsedMs(task, nowMs);
     if (elapsed === null || elapsed >= SLOW_START_HINT_MS) continue;
     const remaining = SLOW_START_HINT_MS - elapsed + 40;

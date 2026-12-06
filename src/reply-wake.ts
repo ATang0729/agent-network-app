@@ -18,7 +18,55 @@ import type { HubConfig } from './api';
 import type { LogEvent } from './logs-buffer';
 import { openNetworkEventStream } from './logs-sse';
 
-export type HubTrafficEvent = { type?: unknown; from?: unknown; to?: unknown; task_id?: unknown };
+export type HubTrafficEvent = {
+  type?: unknown;
+  from?: unknown;
+  to?: unknown;
+  task_id?: unknown;
+  status?: unknown;
+  runtime_submitted_at?: unknown;
+  consumed_at?: unknown;
+};
+
+export interface TaskStageEvent {
+  type: 'task_stage';
+  task_id: string;
+  from: string;
+  to: string;
+  status: string;
+  runtime_submitted_at: string | null;
+  consumed_at: string | null;
+}
+
+/** Parse Hub PR #4066 lightweight metadata-only `task_stage` SSE payload. */
+export function parseTaskStageEvent(raw: unknown): TaskStageEvent | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const e = raw as HubTrafficEvent;
+  if (e.type !== 'task_stage') return null;
+  const taskId = typeof e.task_id === 'string' ? e.task_id.trim() : '';
+  const to = typeof e.to === 'string' ? e.to.trim() : '';
+  const status = typeof e.status === 'string' ? e.status.trim() : '';
+  if (!taskId || !to || !status) return null;
+  return {
+    type: 'task_stage',
+    task_id: taskId,
+    from: typeof e.from === 'string' ? e.from.trim() : '',
+    to,
+    status,
+    runtime_submitted_at: typeof e.runtime_submitted_at === 'string' && e.runtime_submitted_at.trim() ? e.runtime_submitted_at.trim() : null,
+    consumed_at: typeof e.consumed_at === 'string' && e.consumed_at.trim() ? e.consumed_at.trim() : null,
+  };
+}
+
+/** Does this `task_stage` observer event belong to the open conversation with `alias`? */
+export function taskStageMatchesConversation(
+  event: TaskStageEvent,
+  alias: string,
+  isShownTask?: (taskId: string) => boolean,
+): boolean {
+  if (event.to === alias) return true;
+  return !!isShownTask?.(event.task_id);
+}
 
 /** Does this observer event mean the conversation with `alias` has something new to read?
  *  A reply from that agent, or a reply to one of the tasks this conversation shows (covers a
@@ -86,4 +134,21 @@ export function onConversationReply(
     timer = null;
     unsubscribe();
   };
+}
+
+/**
+ * Subscribe to real-time `task_stage` metadata pushes for the open conversation on the
+ * same shared `/events/network/:id` stream (zero extra connections).
+ */
+export function onConversationTaskStage(
+  cfg: HubConfig,
+  alias: string,
+  onStage: (event: TaskStageEvent) => void,
+  opts: { open?: Opener; isShownTask?: (taskId: string) => boolean } = {},
+): () => void {
+  return subscribeHubTraffic(cfg, (raw) => {
+    const parsed = parseTaskStageEvent(raw);
+    if (!parsed || !taskStageMatchesConversation(parsed, alias, opts.isShownTask)) return;
+    onStage(parsed);
+  }, opts.open);
 }

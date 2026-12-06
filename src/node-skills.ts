@@ -17,8 +17,8 @@ export interface SkillSummary {
   scope: SkillScope;
   path_rel: string;
   description: string;
-  /** 只有团队技能才带。缺省表示旧节点,或本来就不是团队技能。 */
-  origin?: 'team';
+  /** 团队/网络技能库托管技能带此标记。缺省表示旧节点,或普通本地技能。 */
+  origin?: 'team' | 'hub';
 }
 
 export interface SkillDetail extends SkillSummary {
@@ -47,7 +47,7 @@ export function skillsTarget(args: {
 }
 
 const asScope = (v: unknown): SkillScope => (v === 'user' || v === 'system' ? v : 'project');
-const asOrigin = (v: unknown): 'team' | undefined => (v === 'team' ? 'team' : undefined);
+const asOrigin = (v: unknown): 'team' | 'hub' | undefined => (v === 'team' || v === 'hub' ? v : undefined);
 
 /** 显示用目录名。绝对路径和 `..` 丢掉,避免把本机路径画出来。 */
 function displayRoot(v: unknown): string | null {
@@ -123,8 +123,10 @@ export function scopeLabel(scope: SkillScope): string {
 }
 
 /** 徽章只看 origin。scope 不认识时仍走 scopeLabel(旧客户端把未知 scope 画成「项目」)。 */
-export function skillBadge(skill: { scope: SkillScope; origin?: 'team' }): string {
-  return skill.origin === 'team' ? '团队' : scopeLabel(skill.scope);
+export function skillBadge(skill: { scope: SkillScope; origin?: 'team' | 'hub' }): string {
+  if (skill.origin === 'team') return '团队';
+  if (skill.origin === 'hub') return '技能库';
+  return scopeLabel(skill.scope);
 }
 
 const SKILLS_INFO = '这个节点实际能加载的技能(只读)。SKILL.md 所在目录由节点按自己的运行时决定,这里只能查看,不能修改。';

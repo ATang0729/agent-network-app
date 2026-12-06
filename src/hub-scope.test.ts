@@ -35,10 +35,10 @@ const quiet = (value: unknown) => !JSON.stringify(value).includes(SECRET);
 
 setLanguagePreference('zh');
 ck('zh banner stays the agreed sentence', t('backendPending.banner') === '演示数据 · 后端开发中');
-ck('zh sidebar labels', t('server.hub.skills') === 'SKILLS' && t('server.hub.tokens') === '令牌' && t('server.hub.env') === '环境变量' && t('server.hub.providers') === 'Provider');
+ck('zh sidebar labels', t('server.hub.skills') === '技能' && t('server.hub.tokens') === '令牌' && t('server.hub.env') === '环境变量' && t('server.hub.providers') === 'Provider');
 ck('zh scope lines name the layer', t('hubScope.skills.scope').includes('节点页') && t('hubScope.providers.scope').includes('daemon') && t('hubScope.env.scope').includes('三层') && t('hubScope.env.scope').includes('Hub 这一层'));
 setLanguagePreference('en');
-ck('en sidebar labels', t('server.hub.skills') === 'SKILLS' && t('server.hub.tokens') === 'Tokens' && t('server.hub.providers') === 'Provider');
+ck('en sidebar labels', t('server.hub.skills') === 'Skills' && t('server.hub.tokens') === 'Tokens' && t('server.hub.providers') === 'Provider');
 ck('en env scope says this layer only', t('hubScope.env.scope').includes('Hub layer') && t('hubScope.providers.scope').includes('not the per-runtime'));
 setLanguagePreference('system');
 

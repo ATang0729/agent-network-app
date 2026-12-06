@@ -2582,7 +2582,9 @@ export type HubSkillRow = {
   name: string;
   description: string;
   version: string;
-  status: 'published' | 'pending' | 'rejected' | string;
+  status: 'published' | 'pending' | 'rejected' | 'archived' | string;
+  auto_sync_network?: boolean | number | null;
+  content_hash?: string | null;
   source_type?: string | null;
   source_alias?: string | null;
   created_at?: string | null;
@@ -2590,9 +2592,25 @@ export type HubSkillRow = {
   reviewed_at?: string | null;
   review_note?: string | null;
 };
+export type HubSkillDetail = HubSkillRow & {
+  content: string;
+};
 export type HubSkillsResult =
-  | { ok: true; reviewer: boolean; skills: HubSkillRow[] }
+  | { ok: true; reviewer: boolean; skills: HubSkillRow[]; pending_count?: number }
   | { ok: false; error: string; unsupported?: boolean; forbidden?: boolean };
+export type HubSkillDetailResult =
+  | { ok: true; skill: HubSkillDetail }
+  | { ok: false; error: string; unsupported?: boolean; forbidden?: boolean };
+export type HubSkillMutationResult =
+  | { ok: true; skill?: HubSkillRow }
+  | { ok: false; error: string; unsupported?: boolean; forbidden?: boolean; conflict?: boolean };
+export type NodeSkillEnqueueResult =
+  | { ok: true; request_id: string; status: string }
+  | { ok: false; error: string; unsupported?: boolean; forbidden?: boolean };
+export type NodeSkillRequestStatus = 'pending' | 'in_progress' | 'done' | 'failed' | 'timeout';
+export type NodeSkillRequestOutcome =
+  | { ok: true; request_id: string; status: NodeSkillRequestStatus; result?: unknown; result_content?: unknown; error?: string | null }
+  | { ok: false; error: string; unsupported?: boolean };
 
 // ── 节点密钥的排队/轮询（#1491 E2）──────────────────────────────────────
 //
@@ -3453,12 +3471,13 @@ export const fetchHubSecrets = async (
 
 export const fetchHubSkills = async (
   cfg: HubConfig,
-  opts?: { includePending?: boolean; limit?: number },
+  opts?: { includePending?: boolean; limit?: number; query?: string },
 ): Promise<HubSkillsResult> => {
   const qs = new URLSearchParams();
   if (cfg.networkId) qs.set('network_id', cfg.networkId);
   if (opts?.includePending) qs.set('include_pending', '1');
   if (opts?.limit) qs.set('limit', String(opts.limit));
+  if (opts?.query?.trim()) qs.set('query', opts.query.trim());
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   try {
     const res = await withTimeout(signal =>
@@ -3472,9 +3491,306 @@ export const fetchHubSkills = async (
     const body = await readJsonOrNull(res);
     if (!body) return { ok: false, unsupported: true, error: '当前 Hub 版本还没有技能目录接口，请先升级 Hub' };
     if (body.ok !== true || !Array.isArray(body.skills)) return { ok: false, error: 'Hub 返回空响应' };
-    return { ok: true, reviewer: body.reviewer === true, skills: body.skills as HubSkillRow[] };
+    return {
+      ok: true,
+      reviewer: body.reviewer === true,
+      skills: body.skills as HubSkillRow[],
+      ...(typeof body.pending_count === 'number' ? { pending_count: body.pending_count } : {}),
+    };
   } catch (e: any) {
     return { ok: false, error: String(e?.message ?? e) };
+  }
+};
+
+export const fetchHubSkillDetail = async (
+  cfg: HubConfig,
+  skillId: string,
+): Promise<HubSkillDetailResult> => {
+  const id = skillId.trim();
+  if (!id) return { ok: false, error: '缺少技能标识' };
+  const qs = new URLSearchParams();
+  if (cfg.networkId) qs.set('network_id', cfg.networkId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  try {
+    const res = await withTimeout(signal =>
+      appFetch(`${cfg.serverUrl}/api/skills/${encodeURIComponent(id)}${suffix}`, { headers: headers(cfg), signal }),
+    );
+    if (res.status === 404 || res.status === 501) {
+      return { ok: false, unsupported: true, error: '当前 Hub 版本暂不支持查看技能正文' };
+    }
+    if (res.status === 403) return { ok: false, forbidden: true, error: '没有权限查看该技能正文' };
+    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+    const body = await readJsonOrNull(res);
+    if (!body) return { ok: false, unsupported: true, error: '当前 Hub 版本暂不支持查看技能正文' };
+    const raw = (body.skill && typeof body.skill === 'object') ? body.skill : body;
+    if (body.ok !== true || typeof raw.content !== 'string') {
+      return { ok: false, error: String(body.error ?? '技能正文为空') };
+    }
+    return { ok: true, skill: raw as HubSkillDetail };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+};
+
+export const createHubSkill = async (
+  cfg: HubConfig,
+  input: { name: string; slug: string; version: string; description?: string; content: string; auto_sync_network?: boolean },
+): Promise<HubSkillMutationResult> => {
+  const qs = new URLSearchParams();
+  if (cfg.networkId) qs.set('network_id', cfg.networkId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const payload: Record<string, unknown> = {
+    name: input.name.trim(),
+    slug: input.slug.trim(),
+    version: input.version.trim(),
+    description: (input.description ?? '').trim(),
+    content: input.content,
+    ...(cfg.networkId ? { network_id: cfg.networkId } : {}),
+    ...(input.auto_sync_network !== undefined ? { auto_sync_network: input.auto_sync_network } : {}),
+  };
+  try {
+    const res = await withTimeout(signal =>
+      appFetch(`${cfg.serverUrl}/api/skills${suffix}`, {
+        method: 'POST',
+        headers: headers(cfg),
+        body: JSON.stringify(payload),
+        signal,
+      }),
+    );
+    if (res.status === 404 || res.status === 501 || res.status === 405) {
+      return { ok: false, unsupported: true, error: '当前 Hub 版本暂不支持新建技能' };
+    }
+    const body = await readJsonOrNull(res);
+    if (!body) return { ok: false, unsupported: true, error: '当前 Hub 版本暂不支持新建技能' };
+    if (res.status === 403) return { ok: false, forbidden: true, error: String(body.error ?? '没有权限新建技能') };
+    if (res.status === 409) return { ok: false, conflict: true, error: String(body.error ?? '该标识与版本已存在') };
+    if (!res.ok || body.ok !== true) return { ok: false, error: String(body.error ?? `HTTP ${res.status}`) };
+    const skill = (body.skill && typeof body.skill === 'object' ? body.skill : undefined) as HubSkillRow | undefined;
+    return { ok: true, skill };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+};
+
+export const reviewHubSkill = async (
+  cfg: HubConfig,
+  skillId: string,
+  input: { decision: 'published' | 'rejected'; review_note?: string },
+): Promise<HubSkillMutationResult> => {
+  const id = skillId.trim();
+  if (!id) return { ok: false, error: '缺少技能标识' };
+  const qs = new URLSearchParams();
+  if (cfg.networkId) qs.set('network_id', cfg.networkId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const payload: Record<string, unknown> = {
+    decision: input.decision,
+    ...(input.review_note?.trim() ? { review_note: input.review_note.trim() } : {}),
+    ...(cfg.networkId ? { network_id: cfg.networkId } : {}),
+  };
+  try {
+    const res = await withTimeout(signal =>
+      appFetch(`${cfg.serverUrl}/api/skills/${encodeURIComponent(id)}/review${suffix}`, {
+        method: 'POST',
+        headers: headers(cfg),
+        body: JSON.stringify(payload),
+        signal,
+      }),
+    );
+    if (res.status === 404 || res.status === 501 || res.status === 405) {
+      return { ok: false, unsupported: true, error: '当前 Hub 版本暂不支持在线审核技能' };
+    }
+    const body = await readJsonOrNull(res);
+    if (!body) return { ok: false, unsupported: true, error: '当前 Hub 版本暂不支持在线审核技能' };
+    if (res.status === 403) return { ok: false, forbidden: true, error: String(body.error ?? '仅管理员可审核技能') };
+    if (!res.ok || body.ok !== true) return { ok: false, error: String(body.error ?? `HTTP ${res.status}`) };
+    const skill = (body.skill && typeof body.skill === 'object' ? body.skill : undefined) as HubSkillRow | undefined;
+    return { ok: true, skill };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+};
+
+export const updateHubSkill = async (
+  cfg: HubConfig,
+  skillId: string,
+  patch: { auto_sync_network?: boolean; status?: 'archived' },
+): Promise<HubSkillMutationResult> => {
+  const id = skillId.trim();
+  if (!id) return { ok: false, error: '缺少技能标识' };
+  const qs = new URLSearchParams();
+  if (cfg.networkId) qs.set('network_id', cfg.networkId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const payload: Record<string, unknown> = {
+    ...(patch.auto_sync_network !== undefined ? { auto_sync_network: patch.auto_sync_network } : {}),
+    ...(patch.status !== undefined ? { status: patch.status } : {}),
+    ...(cfg.networkId ? { network_id: cfg.networkId } : {}),
+  };
+  try {
+    const res = await withTimeout(signal =>
+      appFetch(`${cfg.serverUrl}/api/skills/${encodeURIComponent(id)}${suffix}`, {
+        method: 'PATCH',
+        headers: headers(cfg),
+        body: JSON.stringify(payload),
+        signal,
+      }),
+    );
+    if (res.status === 404 || res.status === 501 || res.status === 405) {
+      return { ok: false, unsupported: true, error: '当前 Hub 版本暂不支持修改技能同步设置' };
+    }
+    const body = await readJsonOrNull(res);
+    if (!body) return { ok: false, unsupported: true, error: '当前 Hub 版本暂不支持修改技能同步设置' };
+    if (res.status === 403) return { ok: false, forbidden: true, error: String(body.error ?? '仅管理员可调整同步设置') };
+    if (!res.ok || body.ok !== true) return { ok: false, error: String(body.error ?? `HTTP ${res.status}`) };
+    const skill = (body.skill && typeof body.skill === 'object' ? body.skill : undefined) as HubSkillRow | undefined;
+    return { ok: true, skill };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+};
+
+export const installNodeSkill = async (
+  cfg: HubConfig,
+  nodeId: string,
+  skillId: string,
+): Promise<NodeSkillEnqueueResult> => {
+  const nid = nodeId.trim();
+  const sid = skillId.trim();
+  if (!nid || !sid) return { ok: false, error: '缺少节点或技能标识' };
+  const qs = new URLSearchParams();
+  if (cfg.networkId) qs.set('network_id', cfg.networkId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const payload: Record<string, unknown> = {
+    skill_id: sid,
+    ...(cfg.networkId ? { network_id: cfg.networkId } : {}),
+  };
+  try {
+    const res = await withTimeout(signal =>
+      appFetch(`${cfg.serverUrl}/api/nodes/${encodeURIComponent(nid)}/skills/install${suffix}`, {
+        method: 'POST',
+        headers: headers(cfg),
+        body: JSON.stringify(payload),
+        signal,
+      }),
+    );
+    if (res.status === 404 || res.status === 501 || res.status === 405) {
+      return { ok: false, unsupported: true, error: '当前 Hub 版本暂不支持远程安装技能' };
+    }
+    const body = await readJsonOrNull(res);
+    if (!body) return { ok: false, unsupported: true, error: '当前 Hub 版本暂不支持远程安装技能' };
+    if (res.status === 403) return { ok: false, forbidden: true, error: String(body.error ?? '没有权限向该节点安装技能') };
+    if (!res.ok || body.ok !== true || typeof body.request_id !== 'string') {
+      return { ok: false, error: String(body.error ?? `HTTP ${res.status}`) };
+    }
+    return { ok: true, request_id: body.request_id, status: typeof body.status === 'string' ? body.status : 'pending' };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+};
+
+export const uninstallNodeSkill = async (
+  cfg: HubConfig,
+  nodeId: string,
+  slug: string,
+): Promise<NodeSkillEnqueueResult> => {
+  const nid = nodeId.trim();
+  const sl = slug.trim();
+  if (!nid || !sl || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(sl)) {
+    return { ok: false, error: '技能标识格式不合法' };
+  }
+  const qs = new URLSearchParams();
+  if (cfg.networkId) qs.set('network_id', cfg.networkId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const payload: Record<string, unknown> = {
+    slug: sl,
+    ...(cfg.networkId ? { network_id: cfg.networkId } : {}),
+  };
+  try {
+    const res = await withTimeout(signal =>
+      appFetch(`${cfg.serverUrl}/api/nodes/${encodeURIComponent(nid)}/skills/uninstall${suffix}`, {
+        method: 'POST',
+        headers: headers(cfg),
+        body: JSON.stringify(payload),
+        signal,
+      }),
+    );
+    if (res.status === 404 || res.status === 501 || res.status === 405) {
+      return { ok: false, unsupported: true, error: '当前 Hub 版本暂不支持卸载技能' };
+    }
+    const body = await readJsonOrNull(res);
+    if (!body) return { ok: false, unsupported: true, error: '当前 Hub 版本暂不支持卸载技能' };
+    if (res.status === 403) return { ok: false, forbidden: true, error: String(body.error ?? '没有权限卸载该节点的技能') };
+    if (!res.ok || body.ok !== true || typeof body.request_id !== 'string') {
+      return { ok: false, error: String(body.error ?? `HTTP ${res.status}`) };
+    }
+    return { ok: true, request_id: body.request_id, status: typeof body.status === 'string' ? body.status : 'pending' };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+};
+
+export const getNodeSkillRequestStatus = async (
+  cfg: HubConfig,
+  nodeId: string,
+  requestId: string,
+): Promise<NodeSkillRequestOutcome> => {
+  const nid = nodeId.trim();
+  const rid = requestId.trim();
+  if (!nid || !rid) return { ok: false, error: '缺少请求标识' };
+  const qs = new URLSearchParams();
+  if (cfg.networkId) qs.set('network_id', cfg.networkId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  try {
+    const res = await withTimeout(signal =>
+      appFetch(
+        `${cfg.serverUrl}/api/nodes/${encodeURIComponent(nid)}/skills/requests/${encodeURIComponent(rid)}${suffix}`,
+        { headers: headers(cfg), signal },
+      ),
+    );
+    if (res.status === 404 || res.status === 501) {
+      return { ok: false, unsupported: true, error: '当前 Hub 版本暂不支持查询安装状态' };
+    }
+    const body = await readJsonOrNull(res);
+    if (!body) return { ok: false, unsupported: true, error: '当前 Hub 版本暂不支持查询安装状态' };
+    if (!res.ok || body.ok !== true) {
+      return { ok: false, error: String(body.error ?? `HTTP ${res.status}`) };
+    }
+    const st = body.status;
+    const status: NodeSkillRequestStatus =
+      st === 'pending' || st === 'in_progress' || st === 'done' || st === 'failed' || st === 'timeout'
+        ? st
+        : 'failed';
+    return {
+      ok: true,
+      request_id: rid,
+      status,
+      result: body.result ?? body.result_content,
+      result_content: body.result_content ?? body.content,
+      error: typeof body.error === 'string' ? body.error : null,
+    };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+};
+
+export const waitForNodeSkillRequest = async (
+  cfg: HubConfig,
+  nodeId: string,
+  requestId: string,
+  opts?: { isCancelled?: () => boolean; maxWaitMs?: number },
+): Promise<NodeSkillRequestOutcome> => {
+  const deadline = Date.now() + (opts?.maxWaitMs ?? 60_000);
+  let step = 0;
+  const delays = [300, 500, 800, 1200, 1500];
+  while (true) {
+    if (opts?.isCancelled?.()) return { ok: false, error: '已取消' };
+    const r = await getNodeSkillRequestStatus(cfg, nodeId, requestId);
+    if (!r.ok) return r;
+    if (r.status === 'done' || r.status === 'failed' || r.status === 'timeout') return r;
+    const remain = deadline - Date.now();
+    if (remain <= 0) return { ok: true, request_id: requestId, status: 'timeout', error: '节点响应超时' };
+    const waitMs = Math.min(remain, delays[Math.min(step, delays.length - 1)]!);
+    step++;
+    await new Promise(resolve => setTimeout(resolve, waitMs));
   }
 };
 

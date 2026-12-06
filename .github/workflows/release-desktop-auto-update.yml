@@ -642,6 +642,13 @@ jobs:
           releaseBody: |-
             macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.
 
+            What's new in 0.2.658:
+            - 新增：桌面端支持「本机」节点——同一台电脑上的节点可直接查看运行日志、规则、技能和项目文件；文件列表会隐藏 config.json、secrets.env、vault-grants.json、local-ipc.json 等凭据。
+            - 新增：桌面端「一屏创建本机节点」——点「+」→ 回车即可在本机启动并进入聊天；支持原生目录选择与一键拉起本机 daemon。
+            - 新增：聊天页「过程」面板——本机节点实时展示思考、工具和输出步骤，完成后自动收成一行；远程节点使用 Hub 阶段推送（Hub 更新到新版后实时更新，旧 Hub 靠刷新推进）。
+            - 改进：聊天等待态分阶段提示（已送达 → 启动中 → 思考中），启动超过 5 秒会给出温和说明。
+            - 修复：桌面日志与文件脱敏不再出现 `token=[REDACTED]]` 的双右括号；本机原子写入失败不再残留临时文件。
+
             What's new in 0.2.657:
             - 新增：Hub 技能广场支持全文预览、在线审核、新建发布、一键安装到节点 / 全网同步与托管卸载（Hub 更新到新版后显示；旧 Hub 上这些新入口自动隐藏，仍可查看只读技能列表，不报错）。
             - 改进：侧栏「分组 · 部门」组织架构树视觉升级——多级引导线、父部门折叠时级联收起子部门、折叠后未读自动汇总，在线数 / 总数右对齐更易扫读。

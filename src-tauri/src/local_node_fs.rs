@@ -365,7 +365,7 @@ pub(crate) fn secret_reason_for(rel_posix: &str, root_abs: &str) -> Option<&'sta
     {
         return Some("secret");
     }
-    if base.starts_with("config.json") || base.starts_with("local-ipc.json") {
+    if base.starts_with("config.json") {
         let parent_has_anet = root_segs.iter().any(|s| s == ".anet")
             || lower[..lower.len().saturating_sub(1)]
                 .iter()
@@ -1516,9 +1516,7 @@ mod tests {
         let anet_wd = anet_verified.workdir.as_ref().unwrap();
         fs::write(anet_wd.join("config.json"), "{\"token\":\"ntok_in_root\"}").unwrap();
         fs::write(anet_wd.join("config.json.bak"), "{\"token\":\"ntok_in_root_bak\"}").unwrap();
-        fs::write(anet_wd.join("local-ipc.json"), "{\"token\":\"ipc_secret_in_root\"}").unwrap();
-        fs::write(anet_wd.join("local-ipc.json.tmp"), "{\"token\":\"ipc_secret_tmp\"}").unwrap();
-        for rel in ["config.json", "config.json.bak", "local-ipc.json", "local-ipc.json.tmp"] {
+        for rel in ["config.json", "config.json.bak"] {
             match read_file_inner(&anet_verified, rel) {
                 LocalNodeResourceResponse::ReadFile { file, error, .. } => {
                     assert!(error.is_none());

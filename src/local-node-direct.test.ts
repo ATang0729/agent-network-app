@@ -267,7 +267,7 @@ console.log('local-node-direct (#5994 本机可见性 + 多账号隔离 + 零 Hu
     if (base.startsWith('id_')) return 'secret';
     if (base.startsWith('credentials')) return 'secret';
     if (/\.(pem|key|p12|pfx)$/.test(base)) return 'secret';
-    if ((base.startsWith('config.json') || base.startsWith('local-ipc.json')) && [...rootSegs, ...lower.slice(0, -1)].includes('.anet')) return 'secret';
+    if (base.startsWith('config.json') && [...rootSegs, ...lower.slice(0, -1)].includes('.anet')) return 'secret';
     return null;
   };
   const noDescendReasonFor = (relPosix: string, rootAbs = ''): 'secret' | 'skipped' | null => {

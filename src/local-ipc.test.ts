@@ -365,11 +365,10 @@ async function main(): Promise<void> {
     );
   });
 
-  await test('Rust 源码安全门禁守卫：命令注册、SO_PEERCRED/getpeereid、0700/0600、SecretToken、Windows unsupported、local-ipc.json 阻断', () => {
+  await test('Rust 源码安全门禁守卫：命令注册、SO_PEERCRED/getpeereid、0700/0600、SecretToken、Windows unsupported', () => {
     const repoRoot = path.resolve(__dirname, '..');
     const libRs = fs.readFileSync(path.join(repoRoot, 'src-tauri/src/lib.rs'), 'utf8');
     const ipcRs = fs.readFileSync(path.join(repoRoot, 'src-tauri/src/local_ipc.rs'), 'utf8');
-    const nodeFsRs = fs.readFileSync(path.join(repoRoot, 'src-tauri/src/local_node_fs.rs'), 'utf8');
 
     assert.match(libRs, /mod\s+local_ipc;/);
     assert.match(libRs, /local_ipc::local_ipc_command/);
@@ -384,8 +383,6 @@ async function main(): Promise<void> {
     assert.match(ipcRs, /ensure_hub_authorized/);
     assert.match(ipcRs, /resolve_local_node_by_id/);
     assert.match(ipcRs, /"unsupported"/);
-
-    assert.match(nodeFsRs, /local-ipc\.json/);
   });
 
   console.log(`\nlocal-ipc.test.ts: ${passed} passed`);

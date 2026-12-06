@@ -28,6 +28,8 @@ import { NodeFilesTreeButton, NodeFilesTreeDocked, NodeFilesTreeDrawer, readTree
 import { NODE_PAGE_CONTENT_MAX_WIDTH } from './node-page-model';
 import { isTerminal, nextPollDelayMs, requestIdToFollow, resultProblem } from './node-rules';
 import { colors, radius, spacing, type } from './theme';
+import { listLocalNodeFiles, readLocalNodeFile } from './local-node-direct';
+import { localNodeLogsScope, peekNodeIdForAlias } from './local-node-logs';
 
 const MONO = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
 const WEB = Platform.OS === 'web';
@@ -120,6 +122,18 @@ function FilesBrowser({ cfg, target, treeMode, session }: { cfg: HubConfig; targ
     if (cur) return cur;
     updateTree(s => markLoading(s, d));
     const p = (async (): Promise<DirResult | null> => {
+      const directNodeId = (target.node_id ?? sessionRef.current.node_id ?? peekNodeIdForAlias(localNodeLogsScope(cfg), target.alias ?? '') ?? '').trim() || null;
+      if (directNodeId) {
+        const direct = await listLocalNodeFiles(cfg, directNodeId, d);
+        if (cancelled.current) return null;
+        if (direct.matched) {
+          const out: DirResult = direct.ok
+            ? { ok: true, listing: direct.listing }
+            : { ok: false, message: direct.message };
+          updateTree(s => (out.ok ? mergeListing(s, d, out.listing) : markError(s, d, out.message)));
+          return out;
+        }
+      }
       const res = await ask(() => listNodeFiles(cfg, target, d));
       if (cancelled.current || !res) return null;
       let out: DirResult;
@@ -163,6 +177,16 @@ function FilesBrowser({ cfg, target, treeMode, session }: { cfg: HubConfig; targ
     setDir(parentPath(path)); setOpen({ path, name }); setNote('');
     if (secret) { setFile({ path, name, kind: 'secret' }); setFilePhase('ready'); setFileMsg(''); return; }
     setFile(null); setFilePhase('loading'); setFileMsg(filesStatusMessage('pending', null));
+    const directNodeId = (target.node_id ?? sessionRef.current.node_id ?? peekNodeIdForAlias(localNodeLogsScope(cfg), target.alias ?? '') ?? '').trim() || null;
+    if (directNodeId) {
+      const direct = await readLocalNodeFile(cfg, directNodeId, path);
+      if (cancelled.current || my !== seq.current) return;
+      if (direct.matched) {
+        if (!direct.ok) { setFilePhase('error'); setFileMsg(direct.message); return; }
+        setFile(direct.file); setFilePhase('ready'); setFileMsg('');
+        return;
+      }
+    }
     const res = await ask(() => readNodeFile(cfg, target, path), () => my === seq.current);
     if (cancelled.current || my !== seq.current || !res) return;
     const problem = resultProblem(res);
@@ -335,17 +359,16 @@ function Row({ onPress, icon, iconColor, name, label, tag, size, time, muted, ch
         st.hovered || st.pressed ? { backgroundColor: colors.rowHover } : null,
         st.focused ? ({ outlineStyle: 'solid', outlineWidth: 2, outlineColor: colors.accent, outlineOffset: -2 } as any) : null]}>
       <Ionicons name={icon as any} size={16} color={iconColor} />
-      <Text numberOfLines={1} style={{ flexShrink: 1, color: muted ? colors.textMuted : colors.text, fontSize: 13, fontFamily: MONO }}>{name}</Text>
-      {label ? <Text style={{ color: colors.textMuted, fontSize: 12 }}>{label}</Text> : null}
+      <Text numberOfLines={1} ellipsizeMode="tail" style={{ flex: 1, minWidth: 0, color: muted ? colors.textMuted : colors.text, fontSize: 13, fontFamily: MONO }}>{name}</Text>
+      {label ? <Text style={{ color: colors.textMuted, fontSize: 12, flexShrink: 0 }}>{label}</Text> : null}
       {tag ? (
-        <View style={{ backgroundColor: colors.subtleFill, borderRadius: radius.pill, paddingHorizontal: 7, paddingVertical: 1 }}>
+        <View style={{ backgroundColor: colors.subtleFill, borderRadius: radius.pill, paddingHorizontal: 6, paddingVertical: 1, flexShrink: 0 }}>
           <Text style={{ color: colors.textSecondary, fontSize: 11 }}>{tag}</Text>
         </View>
       ) : null}
-      <View style={{ flex: 1 }} />
-      {size ? <Text style={{ color: colors.textMuted, fontSize: 12, minWidth: 64, textAlign: 'right', fontVariant: ['tabular-nums'] }}>{size}</Text> : null}
-      {time !== undefined ? <Text style={{ color: colors.textMuted, fontSize: 12, minWidth: 76, textAlign: 'right' }}>{time}</Text> : null}
-      <View style={{ width: 14 }}>{chevron ? <Ionicons name="chevron-forward" size={13} color={colors.textMuted} /> : null}</View>
+      {size ? <Text style={{ color: colors.textMuted, fontSize: 11, textAlign: 'right', flexShrink: 0, fontVariant: ['tabular-nums'] }}>{size}</Text> : null}
+      {time ? <Text style={{ color: colors.textMuted, fontSize: 11, textAlign: 'right', flexShrink: 0 }}>{time}</Text> : null}
+      {chevron ? <Ionicons name="chevron-forward" size={13} color={colors.textMuted} /> : null}
     </Pressable>
   );
 }

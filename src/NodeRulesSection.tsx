@@ -15,6 +15,8 @@ import { Text, TextInput } from './ui-text';
 import { useModalSafePadding } from './safe-area-runtime';
 
 import { readNodeRulesFile, waitForRulesFileResult, writeNodeRulesFile, type HubConfig, type RulesTarget, type Session } from './api';
+import { readLocalNodeRules } from './local-node-direct';
+import { localNodeLogsScope, peekNodeIdForAlias } from './local-node-logs';
 import { hasUnsavedChanges, isTerminal, nextPollDelayMs, predictedRulesFileName, requestIdToFollow, rulesErrorMessage, rulesMaxWaitMessage, rulesReadOutcome, rulesStatusMessage, rulesSupport, rulesUnsupportedMessage, RULES_MAX_WAIT_MS } from './node-rules';
 import { NODE_RULES_EDITOR_MIN_HEIGHT } from './node-page-model';
 import { colors, spacing, radius } from './theme';
@@ -109,6 +111,24 @@ export default function NodeRulesSection({ cfg, node, session, onDirtyChange }: 
     const gen = ++readGen.current;
     const stale = () => !mounted.current || gen !== readGen.current;
     clearWatchdog();
+    const directNodeId = (node.node_id ?? session.node_id ?? peekNodeIdForAlias(localNodeLogsScope(cfg), node.alias ?? session.alias ?? '') ?? '').trim() || null;
+    if (directNodeId) {
+      const direct = await readLocalNodeRules(cfg, directNodeId);
+      if (stale()) return;
+      if (direct.matched) {
+        if (!direct.ok) {
+          setPhase('unavailable');
+          say(direct.message, 'error');
+          return;
+        }
+        setFileName(direct.fileName);
+        setOnNode(direct.exists ? direct.content : '');
+        setEditor(direct.content);
+        setPhase('ready');
+        say(direct.exists ? '' : '工作目录下还没有规则文件，可编辑后点击保存创建', 'muted');
+        return;
+      }
+    }
     if (support.kind === 'unsupported') { setPhase('unavailable'); say(rulesUnsupportedMessage(support), 'error'); return; }
     setPhase('loading');
     say(`正在向节点读取 ${predictedRulesFileName(session, node)}…`);

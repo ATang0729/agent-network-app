@@ -38,6 +38,8 @@ import { isTerminal, nextPollDelayMs, requestIdToFollow, resultProblem } from '.
 import { parseSkillDetail, parseSkillsPayload, skillBadge, skillsInfoText, skillsStatusMessage, skillsTarget, stripFrontmatter, type SkillDetail, type SkillSummary } from './node-skills';
 import { colors, radius, spacing, type, weight } from './theme';
 import { getCachedSkills, putCachedSkills, skillsCacheKey } from './skills-cache';
+import { listLocalNodeSkills, readLocalNodeSkill } from './local-node-direct';
+import { localNodeLogsScope, peekNodeIdForAlias } from './local-node-logs';
 
 type Phase = 'loading' | 'ready' | 'unavailable';
 const mono = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
@@ -102,6 +104,22 @@ function SkillsCard({ cfg, target, session, readOnly }: { cfg: HubConfig; target
     if (background) setRefreshing(true);
     else { setPhase('loading'); setMessage(skillsStatusMessage('pending', null)); }
     try {
+      const directNodeId = (target.node_id ?? sessionRef.current.node_id ?? peekNodeIdForAlias(localNodeLogsScope(cfg), target.alias ?? '') ?? '').trim() || null;
+      if (directNodeId) {
+        const direct = await listLocalNodeSkills(cfg, directNodeId, { bypassCache: background });
+        if (cancelled.current) return;
+        if (direct.matched) {
+          if (!direct.ok) { fail(direct.message); return; }
+          const view = direct.payload;
+          putCachedSkills(cacheKey, { skills: view.skills, roots: view.roots, warnings: view.warnings });
+          setSkills(view.skills);
+          setRoots(view.roots);
+          setWarnings(view.warnings);
+          setPhase('ready');
+          setMessage(skillsStatusMessage('done', null, view.skills.length));
+          return;
+        }
+      }
       const enq = await listNodeSkills(cfg, target);
       if (cancelled.current) return;
       const follow = requestIdToFollow(enq);
@@ -264,6 +282,17 @@ function SkillsCard({ cfg, target, session, readOnly }: { cfg: HubConfig; target
   const toggle = async (name: string) => {
     if (open === name) { setOpen(null); setDetail(null); return; }
     setOpen(name); setDetail(null); setDetailMsg('正在读取技能内容…');
+    const directNodeId = (target.node_id ?? sessionRef.current.node_id ?? peekNodeIdForAlias(localNodeLogsScope(cfg), target.alias ?? '') ?? '').trim() || null;
+    if (directNodeId) {
+      const direct = await readLocalNodeSkill(cfg, directNodeId, name);
+      if (cancelled.current) return;
+      if (direct.matched) {
+        if (!direct.ok) { setDetailMsg(direct.message); return; }
+        setDetail(direct.skill);
+        setDetailMsg('');
+        return;
+      }
+    }
     const enq = await readNodeSkill(cfg, target, name);
     if (cancelled.current) return;
     if (!enq.ok) {

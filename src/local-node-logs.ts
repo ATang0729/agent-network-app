@@ -9,6 +9,7 @@
 import type { HubConfig, Session } from './api';
 import { isTauriDesktop } from './desktop-download';
 import { logFileBase, normalizeLogKey, type LogLevel, type LogLevelFilter, type LogLine, type LogsTail } from './node-logs';
+import { clearLocalNodesStore, setLocalNodesForScope } from './local-node-direct';
 
 /** 首次尾部读取行数（单次只读尾部 256 KiB 分块，不读全文件）。 */
 export const LOCAL_LOGS_INITIAL_LINES = 500;
@@ -165,6 +166,7 @@ export function clearCachedLogTails(): void {
   nodeIdCache.clear();
   lastAuthSyncByScope.clear();
   lastAuthNodeSetBySource.clear();
+  clearLocalNodesStore();
 }
 
 export function rememberNodeIdForAlias(cfgScope: string, alias: string, nodeId: string | null | undefined): void {
@@ -341,6 +343,7 @@ export async function listAuthorizedLocalNodes(
     } else {
       for (const n of nodes) rememberNodeIdForAlias(scope, n.alias, n.nodeId);
     }
+    setLocalNodesForScope(scope, nodes);
     return nodes;
   } catch {
     return [];

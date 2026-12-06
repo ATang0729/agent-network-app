@@ -8,23 +8,32 @@
 // 形态:贴右侧边缘的竖直图标条(常驻);点开面板停靠在条左侧。0.2.563 起聊天页按
 // chatToolRailReserve() 给自己留右边距,侧栏占自己的列宽,不再压住气泡(0.2.368 隐藏它的原因)。
 // 展开状态、当前工具、面板宽度都按设备记忆(localStorage)。
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { Platform, Pressable, ScrollView, View } from 'react-native';
 import { Text } from './ui-text';
 import { Ionicons } from './icons';
 import NodeFilesSection from './NodeFilesSection';
 import NodeLogsSection from './NodeLogsSection';
+import NodeRulesSection from './NodeRulesSection';
 import NodeSkillsSection from './NodeSkillsSection';
-import type { HubConfig, Session } from './api';
+import type { HubConfig, RulesTarget, Session } from './api';
 import { colors, radius, spacing, type as typeScale } from './theme';
 import { useGlassChrome } from './glass-chrome';
 import NodeSchedulesSection from './NodeSchedulesSection';
 import RailTasksPanel from './RailTasksPanel';
 import { CHAT_TOOL_RAIL_WIDTH, chatToolRailTopInset } from './chat-tool-rail-layout';
 import { popoutChatChrome } from './window-shell';
+import {
+  canUseLocalDirectRead,
+  getLocalNodesSnapshot,
+  isLocalNodeForScope,
+  logSourceBadgeLabel,
+  subscribeLocalNodes,
+} from './local-node-direct';
+import { localNodeLogsScope, peekNodeIdForAlias, type NodeLogSourceMode } from './local-node-logs';
 
 const KEY = 'anet_chat_toolrail_v1';
-type Tool = 'tasks' | 'schedules' | 'skills' | 'files' | 'logs';
+type Tool = 'tasks' | 'schedules' | 'rules' | 'skills' | 'files' | 'logs';
 export type ChatToolRailState = { open: boolean; tool: Tool; width: number };
 
 /** needSession 的工具要拿到该会话的 Session(聊天页的 controlSession)才能发请求,没有就置灰。 */
@@ -32,6 +41,7 @@ const TOOLS: { key: Tool; label: string; icon: string; needSession?: boolean }[]
   { key: 'tasks', label: '任务', icon: 'checkbox-outline' },
   // admin 2026-11-19「这里来一个定时任务的入口？」：这个 agent 要执行的定时任务，就地新建 / 编辑（同节点页的分区）。
   { key: 'schedules', label: '定时任务', icon: 'time-outline' },
+  { key: 'rules', label: '规则', icon: 'book-outline' },
   { key: 'skills', label: '技能', icon: 'sparkles-outline' },
   { key: 'files', label: '文件', icon: 'folder-outline', needSession: true },
   { key: 'logs', label: '日志', icon: 'document-text-outline', needSession: true },
@@ -81,9 +91,20 @@ export default function ChatToolRail({ cfg, alias, session, state, setState, doc
   // 只读区块要一个 session 形状;聊天页没有完整的 node 上下文,退到按 alias 发。
   const stubSession = { alias, status: 'online' } as unknown as Session;
   const realSession = session ?? null;
+  const localScope = localNodeLogsScope(cfg);
+  const localNodesSnap = useSyncExternalStore(subscribeLocalNodes, getLocalNodesSnapshot, getLocalNodesSnapshot);
+  const resolvedLocalNodeId = (realSession?.node_id ?? peekNodeIdForAlias(localScope, alias) ?? '').trim() || null;
+  const isLocalDirect = canUseLocalDirectRead() && !!resolvedLocalNodeId && isLocalNodeForScope(localScope, { nodeId: resolvedLocalNodeId, alias }, localNodesSnap);
+  const effectiveSession = realSession
+    ? (isLocalDirect ? ({ ...realSession, node_id: realSession.node_id ?? resolvedLocalNodeId, skills_capable: true, files_capable: true, rules_file_capable: true } as Session) : realSession)
+    : (isLocalDirect ? ({ alias, node_id: resolvedLocalNodeId, status: 'offline', skills_capable: true, files_capable: true, rules_file_capable: true } as unknown as Session) : null);
+  const directTarget: RulesTarget | null = resolvedLocalNodeId ? { node_id: resolvedLocalNodeId, alias, runtime: realSession?.runtime ?? null } : { alias };
   // 定时任务按执行节点的 node_id 认；会话没上报 node_id 时 NodeSchedulesSection 会说明原因、不画「新建」。
   const scheduleNodeId = (realSession as { node_id?: string | null } | null)?.node_id ?? null;
   const [scheduleCreateSeq, setScheduleCreateSeq] = useState(0);
+  const [logSource, setLogSource] = useState<NodeLogSourceMode | null>(null);
+  useEffect(() => { setLogSource(null); }, [alias, active]);
+  const logSourceLabel = active === 'logs' ? logSourceBadgeLabel(logSource) : null;
   return (
     <>
       {state.open ? (
@@ -92,9 +113,16 @@ export default function ChatToolRail({ cfg, alias, session, state, setState, doc
           // 浮层(窗口太窄)时盖在聊天上面,必须实底,否则文字叠在一起。
           backgroundColor: glass && dockedWidth !== null ? 'transparent' : colors.bg, borderLeftWidth: 1, borderLeftColor: colors.border }}>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, paddingHorizontal: spacing.md, height: 44, borderBottomWidth: 1, borderBottomColor: colors.border }}>
-            <Text style={{ flex: 1, color: colors.text, fontSize: typeScale.body, fontWeight: '600' }} testID="chat-tool-title">
-              {TOOLS.find(t => t.key === active)?.label ?? ''}
-            </Text>
+            <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+              <Text style={{ color: colors.text, fontSize: typeScale.body, fontWeight: '600', flexShrink: 1 }} numberOfLines={1} testID="chat-tool-title">
+                {TOOLS.find(t => t.key === active)?.label ?? ''}
+              </Text>
+              {logSourceLabel ? (
+                <View testID="node-logs-source-badge" style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: radius.sm, backgroundColor: colors.subtleFill }}>
+                  <Text style={{ color: colors.textMuted, fontSize: typeScale.caption, lineHeight: 15 }}>{logSourceLabel}</Text>
+                </View>
+              ) : null}
+            </View>
             {active === 'schedules' && scheduleNodeId ? (
               <Pressable accessibilityRole="button" accessibilityLabel="新建定时任务" testID="chat-tool-schedule-create" hitSlop={6}
                 onPress={() => setScheduleCreateSeq(n => n + 1)}
@@ -116,10 +144,11 @@ export default function ChatToolRail({ cfg, alias, session, state, setState, doc
                     这个会话还没上报节点 id（或节点离线），暂时不能给它建定时任务；可以到左侧「定时任务」页新建。
                   </Text>
             ) : null}
-            {active === 'skills' ? <NodeSkillsSection cfg={cfg} alias={alias} session={realSession ?? stubSession} /> : null}
-            {active === 'files' && realSession ? <NodeFilesSection cfg={cfg} alias={alias} session={realSession} /> : null}
-            {active === 'logs' && realSession ? <NodeLogsSection cfg={cfg} alias={alias} nodeId={realSession.node_id ?? null} session={realSession} pointer /> : null}
-            {(active === 'files' || active === 'logs') && !realSession ? (
+            {active === 'rules' && directTarget ? <NodeRulesSection cfg={cfg} node={directTarget} session={effectiveSession ?? stubSession} /> : null}
+            {active === 'skills' ? <NodeSkillsSection cfg={cfg} alias={alias} node={isLocalDirect ? directTarget : null} session={effectiveSession ?? stubSession} /> : null}
+            {active === 'files' && effectiveSession ? <NodeFilesSection cfg={cfg} alias={alias} node={isLocalDirect ? directTarget : null} session={effectiveSession} /> : null}
+            {active === 'logs' && effectiveSession ? <NodeLogsSection cfg={cfg} alias={alias} node={isLocalDirect ? directTarget : null} nodeId={effectiveSession.node_id ?? resolvedLocalNodeId} session={effectiveSession} pointer onSourceChange={setLogSource} /> : null}
+            {(active === 'files' || active === 'logs') && !effectiveSession ? (
               <Text style={{ color: colors.textMuted, fontSize: typeScale.small, lineHeight: 18 }} testID="chat-tool-need-session">
                 这个会话还没有节点状态（或节点已离线），拿不到{active === 'files' ? '文件' : '日志'}。
               </Text>
@@ -153,7 +182,7 @@ export default function ChatToolRail({ cfg, alias, session, state, setState, doc
         ) : null}
         {TOOLS.map(t => {
           const on = active === t.key;
-          const disabled = !!t.needSession && !realSession;
+          const disabled = !!t.needSession && !effectiveSession;
           return (
             <Pressable key={t.key} accessibilityRole="button" accessibilityState={{ selected: on }} accessibilityLabel={t.label}
               testID={`chat-tool-${t.key}`} disabled={disabled} onPress={() => pick(t.key)}

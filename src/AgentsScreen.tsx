@@ -85,7 +85,14 @@ import {
   replyUnreadCounts,
   subscribeUnread,
 } from './unread-store';
-import { canUseLocalNodeLogs, listAuthorizedLocalNodes, mergeOfflineAuthorizedSessions, syncAuthorizedLocalNodes } from './local-node-logs';
+import { canUseLocalNodeLogs, listAuthorizedLocalNodes, localNodeLogsScope, mergeOfflineAuthorizedSessions, syncAuthorizedLocalNodes } from './local-node-logs';
+import {
+  activateLocalNodesScope,
+  getLocalNodesSnapshot,
+  isLocalNodeForScope,
+  localNodeCountForScope,
+  subscribeLocalNodes,
+} from './local-node-direct';
 import { styles } from './app-styles';
 import { applyCollapsed, buildSections, countShown, holdWhileActive, SORT_BY_ACTIVITY, toggleCollapsed } from './agents-list';
 import { AGENT_ROW_AVATAR, AGENT_ROW_DOT, AGENT_ROW_GAP, AGENT_ROW_HEIGHT, AGENT_ROW_PAD_X, AGENT_ROW_PAD_Y, AGENT_ROW_SEPARATOR_INSET, AGENT_ROW_TOUCH_MIN, agentRowGeometry, agentRowModel, latestForAgentRow, latestMessageByAgent, rowActivity, rowStatus } from './agent-row-model';
@@ -472,7 +479,18 @@ export default function AgentsScreen({
     setTabState(next);
     void saveConversationTab(next);
   }, []);
-  const effectiveTab: ConversationTab = showTabs ? tab : 'all';
+  const localScope = useMemo(() => localNodeLogsScope(cfg), [cfg.profileId, cfg.username, cfg.serverUrl, cfg.token, cfg.networkId]);
+  const localNodesSnap = useSyncExternalStore(subscribeLocalNodes, getLocalNodesSnapshot, getLocalNodesSnapshot);
+  useEffect(() => {
+    activateLocalNodesScope(localScope);
+  }, [localScope]);
+  const hasLocalNodes = canUseLocalNodeLogs() && localNodeCountForScope(localScope, localNodesSnap) > 0;
+  const isLocalSession = useCallback(
+    (item: Pick<Session, 'alias' | 'node_id'>) =>
+      canUseLocalNodeLogs() && isLocalNodeForScope(localScope, { nodeId: item.node_id, alias: item.alias }, localNodesSnap),
+    [localScope, localNodesSnap],
+  );
+  const effectiveTab: ConversationTab = showTabs ? (tab === 'local' && !hasLocalNodes ? 'all' : tab) : 'all';
   const toggleGroup = useCallback((title: string) => {
     setCollapsed(prev => {
       const next = toggleCollapsed(prev, title);
@@ -618,8 +636,11 @@ export default function AgentsScreen({
   // 未读视图:只留有未读的会话 + 正打开着的那一个(读完也不在用户眼前抽走,离开它之后才消失)。
   // 判据用 floatInput —— 与「新消息」组同一份(指针在列表上移动时按住),行不会在光标底下消失。
   const tabbedSessions = useMemo(
-    () => applyConversationTab(visibleSessions, effectiveTab, { counts: floatInput.counts, manualUnread: convFlags.manualUnread }, selectedAlias),
-    [visibleSessions, effectiveTab, floatInput, convFlags, selectedAlias],
+    () => {
+      const base = applyConversationTab(visibleSessions, effectiveTab, { counts: floatInput.counts, manualUnread: convFlags.manualUnread }, selectedAlias);
+      return effectiveTab === 'local' ? base.filter(isLocalSession) : base;
+    },
+    [visibleSessions, effectiveTab, floatInput, convFlags, selectedAlias, isLocalSession],
   );
   // 「未读 N」:实时数(不按住),只数列表里会出现的会话(可见的 agent + 人员)。
   const unreadTabCount = unreadConversationCount(
@@ -946,6 +967,11 @@ export default function AgentsScreen({
             {item.alias}
             {mutedAliases.includes(item.alias) ? ' 🔕' : ''}
           </Text>
+          {isLocalSession(item) ? (
+            <Text dense selectable={false} numberOfLines={1} style={{ fontSize: 10.5, color: colors.textMuted, fontWeight: weight.regular, flexShrink: 0 }} testID={`agent-local-tag-${item.alias}`}>
+              本机
+            </Text>
+          ) : null}
           {machineLineFor(item) ? (
             <Text dense selectable={false} numberOfLines={1} style={[styles.machineChip, compact && { fontSize: 10 }]} testID={`agent-machine-${item.alias}`}>
               {machineLineFor(item)}
@@ -1282,7 +1308,7 @@ export default function AgentsScreen({
         <View testID="conversation-tabs-bar" style={[rowStyles.tabsBar, compact ? rowStyles.tabsBarCompact : null, { backgroundColor: listChromeBg }]}>
           <View testID="conversation-tabs" accessibilityRole="tablist" accessibilityLabel={t('chat.tabsLabel')} style={[rowStyles.tabsTrack, { backgroundColor: colors.subtleFill }]}>
             {CONVERSATION_TABS.map(k => {
-              const on = tab === k;
+              const on = effectiveTab === k;
               const n = k === 'unread' ? formatTabCount(unreadTabCount) : '';
               const label = k === 'all' ? t('chat.tabAll') : k === 'working' ? t('chat.tabWorking') : t('chat.tabUnread');
               return (
@@ -1296,6 +1322,7 @@ export default function AgentsScreen({
                   onPress={() => setTab(k)}
                   style={({ hovered }: any) => [
                     rowStyles.tabSeg,
+                    hasLocalNodes && rowStyles.tabSegFour,
                     on ? [rowStyles.tabSegOn, { backgroundColor: themeMode() === 'dark' ? colors.rowActive : colors.card }] : hovered && { backgroundColor: colors.rowHover },
                   ]}
                 >
@@ -1306,9 +1333,33 @@ export default function AgentsScreen({
                 </Pressable>
               );
             })}
+            {hasLocalNodes ? (() => {
+              const on = effectiveTab === 'local';
+              const label = t('chat.tabLocal');
+              return (
+                <Pressable
+                  key="local"
+                  testID="conversation-tab-local"
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: on }}
+                  {...({ 'aria-selected': on } as any)}
+                  accessibilityLabel={label}
+                  onPress={() => setTab('local')}
+                  style={({ hovered }: any) => [
+                    rowStyles.tabSeg,
+                    rowStyles.tabSegFour,
+                    on ? [rowStyles.tabSegOn, { backgroundColor: themeMode() === 'dark' ? colors.rowActive : colors.card }] : hovered && { backgroundColor: colors.rowHover },
+                  ]}
+                >
+                  <View style={rowStyles.tabLabel}>
+                    <Text dense selectable={false} numberOfLines={1} style={[rowStyles.tabText, { color: on ? colors.accent : colors.textSecondary }, on && rowStyles.tabTextOn]}>{label}</Text>
+                  </View>
+                </Pressable>
+              );
+            })() : null}
           </View>
         </View>
-      ) : showTabs && isNarrow && tab !== 'all' ? (
+      ) : showTabs && isNarrow && effectiveTab !== 'all' ? (
         <View testID="conversation-tabs-narrow-bar" style={[rowStyles.narrowTabBar, { backgroundColor: listChromeBg }]}>
           <Pressable
             testID="conversation-tabs-narrow-reset"
@@ -1318,7 +1369,7 @@ export default function AgentsScreen({
             style={[rowStyles.narrowTabChip, { backgroundColor: colors.railActiveBg }]}
           >
             <Text dense selectable={false} numberOfLines={1} style={[rowStyles.tabText, { color: colors.accent }]}>
-              {tab === 'working' ? t('chat.tabWorking') : t('chat.tabUnread')} ×
+              {effectiveTab === 'working' ? t('chat.tabWorking') : effectiveTab === 'local' ? t('chat.tabLocal') : t('chat.tabUnread')} ×
             </Text>
           </Pressable>
         </View>
@@ -1567,6 +1618,14 @@ export default function AgentsScreen({
           <Text style={styles.errorTitle}>{q ? t('chat.workingSearchEmpty') : t('chat.workingEmpty')}</Text>
           <Text style={styles.errorHint}>{t('chat.workingEmptyHint')}</Text>
           <Pressable testID="agents-empty-working-show-all" style={styles.retryBtn} onPress={() => setTab('all')}>
+            <Text style={styles.retryBtnText}>{t('chat.showAll')}</Text>
+          </Pressable>
+        </View>
+      ) : effectiveTab === 'local' ? (
+        <View style={styles.center} testID="agents-empty-local">
+          <Text style={styles.errorTitle}>{t('chat.localEmpty')}</Text>
+          <Text style={styles.errorHint}>{t('chat.localEmptyHint')}</Text>
+          <Pressable testID="agents-empty-local-show-all" style={styles.retryBtn} onPress={() => setTab('all')}>
             <Text style={styles.retryBtnText}>{t('chat.showAll')}</Text>
           </Pressable>
         </View>
@@ -1845,6 +1904,7 @@ const makeRowStyles = () => ({
   tabsBarCompact: { paddingHorizontal: spacing.sm + spacing.md },
   tabsTrack: { flexDirection: 'row', alignItems: 'center', borderRadius: radius.pill, padding: 3, gap: 2 },
   tabSeg: { minHeight: ds(28), minWidth: ds(56), paddingHorizontal: ds(14), borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center' },
+  tabSegFour: { minWidth: ds(44), paddingHorizontal: ds(9) },
   tabSegOn: themeMode() === 'dark' ? {} : { ...shadowOnly('raised') },
   tabLabel: { flexDirection: 'row', alignItems: 'center', gap: ds(4) },
   tabText: { fontSize: type.small, fontWeight: weight.medium },

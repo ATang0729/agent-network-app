@@ -8,6 +8,8 @@ import { taskExecutionState } from './task-execution';
 import ModalKeyboardAvoider from './ModalKeyboardAvoider';
 import { PanResponder, ActivityIndicator, Alert, BackHandler, FlatList, Image, Keyboard, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StatusBar, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { isHarmonyShell, registerHarmonyBackHandler } from './harmony-bridge';
+import { canUseLocalDirectRead, getLocalNodesSnapshot, isLocalNodeForScope, subscribeLocalNodes } from './local-node-direct';
+import { localNodeLogsScope, peekNodeIdForAlias } from './local-node-logs';
 import { useEdgeSwipeBackBlock } from './edge-swipe-back-store';
 import { Text, TextInput } from './ui-text';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -67,7 +69,7 @@ import { attachmentsFromFiles, filesFromTransfer, plusPressAction, transferHasFi
 import { addToDraft, draftCountLabel, draftImageCount, isDraftImage, MAX_DRAFT_IMAGES, oversizeMessage, remainingImageSlots, removeFromDraft, sendBlocker, willCompressBeforeUpload } from './image-draft';
 import { createUploadMemo, removeAttachmentAt, UPLOAD_CONCURRENCY, withUploadState, type UploadState } from './upload-queue';
 import type { UploadedFile } from './attach';
-import { colors, onThemeChange, radius, spacing, themeMode } from './theme';
+import { colors, onThemeChange, radius, spacing, themeMode, type as typeScale, weight } from './theme';
 import { bubbleInk, MineBubble } from './bubble-ink';
 import { popoutHeaderCenterBalanceRight, popoutHeaderCentersIdentity, popoutHeaderChrome, type PopoutChrome } from './window-shell';
 import NodeSessionControl from './NodeSessionControl';
@@ -2534,6 +2536,13 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
   // A-B-A gets a fresh scope as well; no credentials enter a serialized key.
   const composerModelScope = useMemo(() => ({}), [cfg, alias]);
   const controlSession = controlState?.scope === composerModelScope ? controlState.session : null;
+  const localChatScope = useMemo(() => localNodeLogsScope(cfg), [cfg.profileId, cfg.username, cfg.serverUrl, cfg.token, cfg.networkId]);
+  const localNodesSnap = useSyncExternalStore(subscribeLocalNodes, getLocalNodesSnapshot, getLocalNodesSnapshot);
+  const isLocalChatNode = canUseLocalDirectRead() && isLocalNodeForScope(
+    localChatScope,
+    { nodeId: controlSession?.node_id ?? peekNodeIdForAlias(localChatScope, alias), alias },
+    localNodesSnap,
+  );
   const controlLoad = controlState?.scope === composerModelScope && controlState.attempt === controlAttempt
     ? controlState.kind
     : 'loading';
@@ -3180,6 +3189,11 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
                   <Text style={[styles.title, { flexShrink: 1, minWidth: 0 }]} numberOfLines={1} ellipsizeMode="tail" ref={fullTextTitleRef(alias) as any}>
                     {alias}
                   </Text>
+                  {isLocalChatNode ? (
+                    <Text selectable={false} testID="chat-header-local-tag" style={{ fontSize: typeScale.caption, color: colors.textMuted, fontWeight: weight.regular, flexShrink: 0 }}>
+                      {t('chat.tabLocal')}
+                    </Text>
+                  ) : null}
                   {/* admin 2026-11-21「没看到在这个节点里面怎么去切换部门」：头像+名字本来就能点
                       （打开同一个「聊天信息」面板），但之前完全没有可点的视觉信号，和普通静态文字
                       没区别——加一个小箭头，别让人靠「下意识点一下试试」才发现。 */}

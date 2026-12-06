@@ -505,9 +505,17 @@ fn write_private_atomic(path: &Path, value: &[u8]) -> Result<(), String> {
             .mode(0o600)
             .open(&tmp)
             .map_err(|error| error.to_string())?;
-        file.write_all(value).map_err(|error| error.to_string())?;
-        file.sync_all().map_err(|error| error.to_string())?;
-        fs::rename(&tmp, path).map_err(|error| error.to_string())?;
+        // The temp file holds the same secret as the target (profile and daemon tokens): never
+        // leave it behind when a later step fails.
+        let finish = file
+            .write_all(value)
+            .and_then(|_| file.sync_all())
+            .and_then(|_| fs::rename(&tmp, path));
+        drop(file);
+        if let Err(error) = finish {
+            let _ = fs::remove_file(&tmp);
+            return Err(error.to_string());
+        }
     }
     #[cfg(windows)]
     {

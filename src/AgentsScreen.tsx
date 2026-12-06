@@ -93,6 +93,8 @@ import {
   localNodeCountForScope,
   subscribeLocalNodes,
 } from './local-node-direct';
+import { activateLocalIpcScope } from './local-ipc';
+import { activateChatProcessScope } from './chat-process';
 import { styles } from './app-styles';
 import { applyCollapsed, buildSections, countShown, holdWhileActive, SORT_BY_ACTIVITY, toggleCollapsed } from './agents-list';
 import { AGENT_ROW_AVATAR, AGENT_ROW_DOT, AGENT_ROW_GAP, AGENT_ROW_HEIGHT, AGENT_ROW_PAD_X, AGENT_ROW_PAD_Y, AGENT_ROW_SEPARATOR_INSET, AGENT_ROW_TOUCH_MIN, agentRowGeometry, agentRowModel, latestForAgentRow, latestMessageByAgent, rowActivity, rowStatus } from './agent-row-model';
@@ -483,6 +485,8 @@ export default function AgentsScreen({
   const localNodesSnap = useSyncExternalStore(subscribeLocalNodes, getLocalNodesSnapshot, getLocalNodesSnapshot);
   useEffect(() => {
     activateLocalNodesScope(localScope);
+    activateChatProcessScope(localScope);
+    void activateLocalIpcScope(localScope);
   }, [localScope]);
   const hasLocalNodes = canUseLocalNodeLogs() && localNodeCountForScope(localScope, localNodesSnap) > 0;
   const isLocalSession = useCallback(

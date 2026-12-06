@@ -10,6 +10,29 @@ import { PanResponder, ActivityIndicator, Alert, BackHandler, FlatList, Image, K
 import { isHarmonyShell, registerHarmonyBackHandler } from './harmony-bridge';
 import { canUseLocalDirectRead, getLocalNodesSnapshot, isLocalNodeForScope, subscribeLocalNodes } from './local-node-direct';
 import { localNodeLogsScope, peekNodeIdForAlias } from './local-node-logs';
+import ChatProcessPanel from './ChatProcessPanel';
+import {
+  activateChatProcessScope,
+  buildRemoteProcessTurn,
+  createEmptyProcessTurn,
+  createProcessEventBatcher,
+  describeProcessControlDegrade,
+  finalizeProcessTurn,
+  getProcessTurnHistory,
+  reduceLocalIpcEvent,
+  saveProcessTurnHistory,
+  type ChatProcessTurn,
+} from './chat-process';
+import {
+  activateLocalIpcScope,
+  canUseLocalIpc,
+  connectLocalIpc,
+  disconnectLocalIpc,
+  interruptLocalIpc,
+  stopLocalIpc,
+  subscribeLocalIpcEvents,
+  type LocalIpcCapabilities,
+} from './local-ipc';
 import { useEdgeSwipeBackBlock } from './edge-swipe-back-store';
 import { Text, TextInput } from './ui-text';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -125,6 +148,7 @@ import {
   applyStageOverlaysToMessages,
   applyTaskStageToMessages,
   nextSlowHintDelayMs,
+  parseHubTimestampMs,
   recordStageOverlay,
   resolveChatWaitingState,
   type TaskStagePatch,
@@ -2578,6 +2602,152 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
     { nodeId: controlSession?.node_id ?? peekNodeIdForAlias(localChatScope, alias), alias },
     localNodesSnap,
   );
+  // #5996 PR-B — 聊天页统一「过程」状态（本机私有 IPC + 远程 task_stage 双数据源，按账号/会话严格隔离）
+  const localProcessNodeId = controlSession?.node_id ?? peekNodeIdForAlias(localChatScope, alias) ?? null;
+  const [localIpcConnected, setLocalIpcConnected] = useState(false);
+  const [localIpcCaps, setLocalIpcCaps] = useState<LocalIpcCapabilities>({ interrupt: false, stop: false, steer: false });
+  const [liveLocalProcess, setLiveLocalProcess] = useState<ChatProcessTurn | null>(null);
+  const liveLocalProcessRef = useRef<ChatProcessTurn | null>(null);
+  const remoteProcessRef = useRef<ChatProcessTurn | null>(null);
+  const [processHistoryVer, setProcessHistoryVer] = useState(0);
+  const [processControlHint, setProcessControlHint] = useState<string | null>(null);
+  const [processInterrupting, setProcessInterrupting] = useState(false);
+  const [processNowMs, setProcessNowMs] = useState(() => Date.now());
+  const latestWaitingTaskIdRef = useRef<string | null>(null);
+  const targetRuntimeRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    activateChatProcessScope(localChatScope);
+    void activateLocalIpcScope(localChatScope);
+    liveLocalProcessRef.current = null;
+    remoteProcessRef.current = null;
+    setLiveLocalProcess(null);
+    setLocalIpcConnected(false);
+    setLocalIpcCaps({ interrupt: false, stop: false, steer: false });
+    setProcessControlHint(null);
+    setProcessHistoryVer(v => v + 1);
+  }, [localChatScope]);
+
+  useEffect(() => {
+    liveLocalProcessRef.current = null;
+    remoteProcessRef.current = null;
+    setLiveLocalProcess(null);
+    setProcessControlHint(null);
+    setLocalIpcConnected(false);
+    setLocalIpcCaps({ interrupt: false, stop: false, steer: false });
+    if (!foreground || !isLocalChatNode || !localProcessNodeId || !canUseLocalIpc()) return;
+
+    let cancelled = false;
+    let connectedNode: string | null = null;
+    let unsub: (() => void) | null = null;
+    const batcher = createProcessEventBatcher(batch => {
+      if (cancelled || !mountedRef.current) return;
+      let cur = liveLocalProcessRef.current;
+      for (const ev of batch) {
+        const boundTaskId = ev.taskId ?? cur?.taskId ?? latestWaitingTaskIdRef.current ?? '';
+        if (!cur || (ev.taskId && cur.taskId && ev.taskId !== cur.taskId)) {
+          if (cur && cur.taskId && cur.status === 'running') {
+            saveProcessTurnHistory(localChatScope, alias, finalizeProcessTurn(cur, 'completed', Date.now()));
+          }
+          cur = createEmptyProcessTurn({
+            taskId: boundTaskId || `local-${ev.seq}`,
+            source: 'local_ipc',
+            runtime: targetRuntimeRef.current,
+            startedAtMs: parseHubTimestampMs(ev.ts) ?? Date.now(),
+          });
+        }
+        cur = reduceLocalIpcEvent(cur, ev, { runtime: targetRuntimeRef.current });
+      }
+      if (!cur) return;
+      if (cur.status !== 'running') {
+        if (cur.taskId) {
+          saveProcessTurnHistory(localChatScope, alias, cur);
+          setProcessHistoryVer(v => v + 1);
+        }
+        // 保持已完成态直至 Hub 回复气泡到达，实现「运行中 → 自动收起灰字」零闪烁无缝衔接
+        liveLocalProcessRef.current = cur;
+        setLiveLocalProcess(cur);
+      } else {
+        liveLocalProcessRef.current = cur;
+        setLiveLocalProcess(cur);
+      }
+    });
+
+    void (async () => {
+      const conn = await connectLocalIpc(cfg, localProcessNodeId, { afterSeq: 0 });
+      if (cancelled || !mountedRef.current) {
+        if (conn.ok) void disconnectLocalIpc(localProcessNodeId);
+        return;
+      }
+      if (!conn.ok) {
+        // 静默无感回退 Hub task_stage，绝不弹报错吓人
+        setLocalIpcConnected(false);
+        return;
+      }
+      connectedNode = conn.nodeId;
+      setLocalIpcConnected(true);
+      setLocalIpcCaps(conn.capabilities);
+      if (conn.runtime && !targetRuntimeRef.current) {
+        targetRuntimeRef.current = conn.runtime;
+      }
+      unsub = await subscribeLocalIpcEvents({
+        nodeId: conn.nodeId,
+        scope: conn.scope,
+        connId: conn.connId,
+        onEvent: ev => batcher.push(ev),
+        onState: st => {
+          if (cancelled || !mountedRef.current) return;
+          if (st.state === 'disconnected') {
+            setLocalIpcConnected(false);
+          }
+        },
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+      batcher.dispose();
+      try { unsub?.(); } catch { /* ignore */ }
+      if (connectedNode) {
+        void disconnectLocalIpc(connectedNode);
+      }
+      liveLocalProcessRef.current = null;
+    };
+  }, [cfg, alias, localChatScope, isLocalChatNode, localProcessNodeId, foreground]);
+
+  const handleLocalProcessInterrupt = useCallback(() => {
+    if (processInterrupting) return;
+    if (!localIpcConnected || !localProcessNodeId) {
+      setProcessControlHint(describeProcessControlDegrade('disconnected'));
+      return;
+    }
+    const targetTaskId = liveLocalProcessRef.current?.taskId || latestWaitingTaskIdRef.current || null;
+    setProcessInterrupting(true);
+    setProcessControlHint(null);
+    const call = localIpcCaps.interrupt || !localIpcCaps.stop
+      ? interruptLocalIpc(cfg, localProcessNodeId, targetTaskId)
+      : stopLocalIpc(cfg, localProcessNodeId, targetTaskId);
+    void call.then(res => {
+      if (!mountedRef.current) return;
+      if (res.ok && res.interrupted) {
+        if (liveLocalProcessRef.current) {
+          const stopped = finalizeProcessTurn(liveLocalProcessRef.current, 'interrupted', Date.now());
+          if (stopped.taskId) {
+            saveProcessTurnHistory(localChatScope, alias, stopped);
+            setProcessHistoryVer(v => v + 1);
+          }
+          liveLocalProcessRef.current = null;
+          setLiveLocalProcess(null);
+        }
+        setProcessControlHint(null);
+        return;
+      }
+      const code = res.ok ? (res.reason ?? 'not_supported') : (res.reason ?? res.code);
+      setProcessControlHint(describeProcessControlDegrade(code));
+    }).finally(() => {
+      if (mountedRef.current) setProcessInterrupting(false);
+    });
+  }, [processInterrupting, localIpcConnected, localProcessNodeId, localIpcCaps, cfg, localChatScope, alias]);
   const controlLoad = controlState?.scope === composerModelScope && controlState.attempt === controlAttempt
     ? controlState.kind
     : 'loading';
@@ -2753,25 +2923,49 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
     interruptTaskIdRef.current = activeInterruptTaskId(messages, alias);
     setInterrupt({ phase: 'sending', detail: null });
     if (interruptTimerRef.current) clearTimeout(interruptTimerRef.current);
-    void interruptTurn(cfg, alias).then(res => {
-      if (!res.ok) {
-        const next = interruptAfterSend({ sent: res.unsupported ? 'unsupported' : 'failed', confirmed: false, timedOut: false, detail: res.error });
-        setInterrupt(next);
-        setComposerNotice(next.phase === 'unsupported' ? t('chat.interrupt.unsupported') : t('chat.interrupt.failed', { message: next.detail ?? '' }));
-        return;
-      }
-      // Hub 只给 accepted；只有 interrupted===true 才算截断凭据。
-      const confirmed = ackProvesInterrupted(res.payload);
-      setInterrupt(interruptAfterSend({ sent: 'ok', confirmed, timedOut: false }));
-      if (confirmed) return;
-      interruptTimerRef.current = setTimeout(() => {
-        setInterrupt(prev => {
-          if (prev.phase !== 'waiting') return prev;
-          setComposerNotice(t('chat.interrupt.unconfirmed'));
-          return interruptAfterSend({ sent: 'ok', confirmed: false, timedOut: true });
-        });
-      }, INTERRUPT_CONFIRM_MS);
-    });
+
+    const runHubInterrupt = () => {
+      void interruptTurn(cfg, alias).then(res => {
+        if (!res.ok) {
+          const next = interruptAfterSend({ sent: res.unsupported ? 'unsupported' : 'failed', confirmed: false, timedOut: false, detail: res.error });
+          setInterrupt(next);
+          setComposerNotice(next.phase === 'unsupported' ? t('chat.interrupt.unsupported') : t('chat.interrupt.failed', { message: next.detail ?? '' }));
+          return;
+        }
+        // Hub 只给 accepted；只有 interrupted===true 才算截断凭据。
+        const confirmed = ackProvesInterrupted(res.payload);
+        setInterrupt(interruptAfterSend({ sent: 'ok', confirmed, timedOut: false }));
+        if (confirmed) return;
+        interruptTimerRef.current = setTimeout(() => {
+          setInterrupt(prev => {
+            if (prev.phase !== 'waiting') return prev;
+            setComposerNotice(t('chat.interrupt.unconfirmed'));
+            return interruptAfterSend({ sent: 'ok', confirmed: false, timedOut: true });
+          });
+        }, INTERRUPT_CONFIRM_MS);
+      });
+    };
+
+    if (localIpcConnected && localProcessNodeId) {
+      const targetTaskId = interruptTaskIdRef.current || liveLocalProcessRef.current?.taskId || null;
+      const call = localIpcCaps.interrupt || !localIpcCaps.stop
+        ? interruptLocalIpc(cfg, localProcessNodeId, targetTaskId)
+        : stopLocalIpc(cfg, localProcessNodeId, targetTaskId);
+      void call.then(res => {
+        if (!mountedRef.current) return;
+        if (res.ok && res.interrupted) {
+          setInterrupt(interruptAfterSend({ sent: 'ok', confirmed: true, timedOut: false }));
+          setProcessControlHint(null);
+          return;
+        }
+        const code = res.ok ? (res.reason ?? 'not_supported') : (res.reason ?? res.code);
+        setProcessControlHint(describeProcessControlDegrade(code));
+        runHubInterrupt();
+      });
+      return;
+    }
+
+    runHubInterrupt();
   };
   useEffect(() => () => { if (interruptTimerRef.current) clearTimeout(interruptTimerRef.current); }, []);
   // 点完停止后不等 30s 常规状态轮询：以 INTERRUPT_POLL_MS 快查节点状态与原活跃任务终态，1–2s 内就能确认停止。
@@ -3042,6 +3236,57 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
       nowMs: waitingNowMs,
     })
     : null;
+  latestWaitingTaskIdRef.current = latestWaitingMsg?.task_id ?? null;
+  targetRuntimeRef.current = targetRuntime;
+
+  // 同步记录远程等待态过程，并在收到回复时自动收口存档（触发「运行中 → 已思考 N 秒」自动收起）
+  const activeRemoteProcess = useMemo(() => {
+    if (!latestWaitingMsg || !latestWaitingState) return null;
+    if (latestWaitingState.stage !== 'starting' && latestWaitingState.stage !== 'thinking') return null;
+    return buildRemoteProcessTurn({
+      taskId: latestWaitingMsg.task_id || msgKey(latestWaitingMsg),
+      waiting: latestWaitingState,
+      task: latestWaitingMsg,
+      nowMs: processNowMs,
+    });
+  }, [latestWaitingMsg, latestWaitingState, processNowMs]);
+
+  useEffect(() => {
+    if (activeRemoteProcess) {
+      remoteProcessRef.current = activeRemoteProcess;
+    }
+  }, [activeRemoteProcess]);
+
+  useEffect(() => {
+    const checkFinish = (turn: ChatProcessTurn | null, clear: () => void) => {
+      if (!turn || !turn.taskId) return;
+      const replied = messages.find(m => m.task_id === turn.taskId && Boolean(m.result ?? m.reply));
+      if (!replied) return;
+      const doneTurn = finalizeProcessTurn(turn, 'completed', Date.now());
+      saveProcessTurnHistory(localChatScope, alias, doneTurn);
+      clear();
+      setProcessHistoryVer(v => v + 1);
+    };
+    checkFinish(liveLocalProcessRef.current, () => {
+      liveLocalProcessRef.current = null;
+      setLiveLocalProcess(null);
+    });
+    checkFinish(remoteProcessRef.current, () => {
+      remoteProcessRef.current = null;
+    });
+  }, [messages, localChatScope, alias]);
+
+  // 仅当有活跃过程运行中时每秒刷新耗时秒数（空闲态零定时器）
+  const hasRunningProcess = Boolean(
+    (liveLocalProcess && liveLocalProcess.status === 'running')
+    || activeRemoteProcess,
+  );
+  useEffect(() => {
+    if (!foreground || !hasRunningProcess) return;
+    setProcessNowMs(Date.now());
+    const id = setInterval(() => setProcessNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [foreground, hasRunningProcess]);
   const processing = messages.some(
     m =>
       !m._localId &&
@@ -3658,6 +3903,14 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
                     <View style={[styles.messageContent, replyCap, item.late ? { borderLeftWidth: 3, borderLeftColor: colors.textMuted, paddingLeft: spacing.sm } : null]}>
                       {/* 2026-09-16 Vincent:「每条消息都展示下时间吧」—— 回复用完成时刻,没有就用创建时刻 */}
                       <ChatMetaLine name={`${replyOutgoing ? outgoingReplyAuthor(item, alias) : alias}${item._proactive ? t('chat.proactive') : ''}${item.late ? t('chat.lateReply') : ''}`} time={(item.completed_at ?? item.created_at) ? formatChatHeader(item.completed_at ?? item.created_at) : ''} textStyle={styles.messageAuthor} style={styles.authorRow} testID="chat-author-reply" />
+                      {/* #5996 PR-B: 完成后自动收起的一行灰字「已思考 N 秒 · M 个步骤 ›」（重启缺失时显示「过程记录未保留」） */}
+                      {(() => {
+                        void processHistoryVer;
+                        const doneProcess = !replyOutgoing && item.task_id
+                          ? getProcessTurnHistory(localChatScope, alias, item.task_id)
+                          : null;
+                        return doneProcess ? <ChatProcessPanel turn={doneProcess} /> : null;
+                      })()}
                       <Pressable
                         {...(pointer ? ({ dataSet: { messageKey: msgKey(item), messagePart: 'reply' }, onMouseEnter: () => setHoverKey(`${msgKey(item)}:reply`), onMouseLeave: () => setHoverKey(null) } as any) : {})}
                         onLongPress={pointer ? undefined : () => openSelect(`${msgKey(item)}:reply`, { item, text: item.result ?? item.reply ?? '', author: alias }, 'reply')}
@@ -3723,10 +3976,43 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
                     </View>
                   )
                 ) : sender.isCurrentUser && !(item.result ?? item.reply) && !isRecalledTask(item) ? (
-                  // PR3 要求2:「送达了但对方没回」≠「未送达」——前者灰字不可点(不用重试),
-                  // 后者红字带重试。服务器行(无 _localId 标志)= hub 已收 = 已送达。
-                  // #5998: 统一展示分阶段等待提示（已送达 → 节点已收到，正在启动 <AI>… → 正在思考… + 超 5 秒温和说明）。
-                  <TaskExecutionNotice task={item} chatMode runtime={targetRuntime} sessionStatus={sessionStatus} isLatestWaiting={msgKey(item) === latestWaitingKey} nowMs={waitingNowMs} />
+                  (() => {
+                    const isLatestRow = msgKey(item) === latestWaitingKey;
+                    const activeLocalTurn = isLatestRow
+                      && liveLocalProcess
+                      && (!liveLocalProcess.taskId || !item.task_id || liveLocalProcess.taskId === item.task_id)
+                      ? liveLocalProcess
+                      : null;
+                    const activeProcessTurn = activeLocalTurn ?? (isLatestRow ? activeRemoteProcess : null);
+                    if (activeProcessTurn) {
+                      return (
+                        <View style={[styles.messageRow, styles.replyRow]} testID="chat-process-running-row">
+                          <AliasAvatar alias={alias} size={36} />
+                          <View style={[styles.messageContent, replyCap]}>
+                            <Text style={styles.messageAuthor} numberOfLines={1}>{alias}</Text>
+                            <ChatProcessPanel
+                              turn={activeProcessTurn}
+                              nowMs={processNowMs}
+                              onInterrupt={localIpcConnected && activeProcessTurn.source === 'local_ipc' ? handleLocalProcessInterrupt : undefined}
+                              interrupting={processInterrupting}
+                              controlHint={processControlHint}
+                            />
+                            {activeProcessTurn.streamedText ? (
+                              <View style={[styles.bubble, styles.replyBubble, desktop && styles.replyBubbleDesktop]} testID="chat-process-stream-preview">
+                                <MarkdownMessage>{activeProcessTurn.streamedText}</MarkdownMessage>
+                              </View>
+                            ) : null}
+                          </View>
+                        </View>
+                      );
+                    }
+                    // PR3 要求2:「送达了但对方没回」≠「未送达」——前者灰字不可点(不用重试),
+                    // 后者红字带重试。服务器行(无 _localId 标志)= hub 已收 = 已送达。
+                    // #5998: 统一展示分阶段等待提示（已送达 → 节点已收到，正在启动 <AI>… → 正在思考… + 超 5 秒温和说明）。
+                    return (
+                      <TaskExecutionNotice task={item} chatMode runtime={targetRuntime} sessionStatus={sessionStatus} isLatestWaiting={isLatestRow} nowMs={waitingNowMs} />
+                    );
+                  })()
                 ) : null}
               </View>
             );

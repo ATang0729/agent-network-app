@@ -11,6 +11,8 @@ import { copyLastFatal, useLastFatalReport } from './use-last-fatal';
 import { useTranslation } from './i18n-react';
 import { settingsText } from './i18n-settings';
 import { openExternal } from './open-external';
+import { activateLocalIpcScope } from './local-ipc';
+import { clearAllChatProcessHistory } from './chat-process';
 
 /** 关于页版本行右边的平台短名:用户截图报问题时,一眼能看出装的是哪个端
  *  (微信里只发「v0.2.391」看不出是 iOS 还是安卓)。未知平台原样返回,不猜。 */
@@ -1483,7 +1485,11 @@ export default function SettingsScreen({
                 const target = removeTarget;
                 setRemoveTarget(null);
                 if (!target) return;
-                if (target.profileId === currentId) void Promise.resolve(onLogout()).catch(error => setProfileError(String(error)));
+                if (target.profileId === currentId) {
+                  clearAllChatProcessHistory();
+                  void activateLocalIpcScope(null);
+                  void Promise.resolve(onLogout()).catch(error => setProfileError(String(error)));
+                }
                 else void removeHubProfile(target.profileId).then(() => setProfiles(current => current.filter(item => item.profileId !== target.profileId))).catch(error => setProfileError(String(error)));
               }}><Text style={styles.dangerText}>{tr('settings.copy.81')}</Text></Pressable>
             </View>
@@ -1529,6 +1535,8 @@ export default function SettingsScreen({
               <Pressable style={styles.modalButton} onPress={() => setLogoutConfirm(false)}><Text style={styles.rowValue}>{tr('settings.copy.7')}</Text></Pressable>
               <Pressable testID="settings-logout-confirm" style={[styles.modalButton, styles.modalDanger]} onPress={() => {
                 setLogoutConfirm(false);
+                clearAllChatProcessHistory();
+                void activateLocalIpcScope(null);
                 void Promise.resolve(onLogout()).catch(error => setProfileError(String(error)));
               }}><Text style={styles.dangerText}>{tr('settings.copy.6')}</Text></Pressable>
             </View>

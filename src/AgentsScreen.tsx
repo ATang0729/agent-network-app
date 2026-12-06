@@ -1430,25 +1430,21 @@ export default function AgentsScreen({
           const isBottomCap = isLastSection && !hasVisibleRows;
           const indent = deptCardIndent(depth);
           const hint = groupHeaderHint(viewGroupBy, section.title);
+          const padX = rowGeom().padX;
           return (
             <View
               style={[
                 rowStyles.deptListShell,
                 {
-                  marginHorizontal: spacing.lg,
                   marginTop: isFirstSection ? spacing.xs : 0,
                   backgroundColor: colors.card,
                   borderColor: colors.border,
                 },
                 isFirstSection && {
                   borderTopWidth: StyleSheet.hairlineWidth,
-                  borderTopLeftRadius: radius.surface,
-                  borderTopRightRadius: radius.surface,
                 },
                 isBottomCap && {
                   borderBottomWidth: StyleSheet.hairlineWidth,
-                  borderBottomLeftRadius: radius.surface,
-                  borderBottomRightRadius: radius.surface,
                 },
               ]}
             >
@@ -1457,7 +1453,7 @@ export default function AgentsScreen({
                   style={[
                     rowStyles.deptRowDivider,
                     {
-                      marginLeft: spacing.md + 2 + indent,
+                      marginLeft: padX + indent,
                       backgroundColor: colors.border,
                     },
                   ]}
@@ -1475,7 +1471,8 @@ export default function AgentsScreen({
                   rowStyles.deptListRow,
                   depth > 0 ? rowStyles.deptSubListRow : null,
                   {
-                    paddingLeft: spacing.md + 2 + indent,
+                    paddingLeft: padX + indent,
+                    paddingRight: padX,
                     backgroundColor: pressed ? colors.groupedRowPressed : colors.card,
                   },
                 ]}
@@ -1765,20 +1762,18 @@ export default function AgentsScreen({
           const isLastSection = section === shownSections[shownSections.length - 1];
           const isBottomCap = isLastSection && isLastInSection;
           const indent = deptCardIndent(depth);
+          const padX = rowGeom().padX;
           return (
             <View
               testID={depth ? `agent-row-indent-${item.alias}` : `agent-dept-card-row-${item.alias}`}
               style={[
                 rowStyles.deptListShell,
                 {
-                  marginHorizontal: spacing.lg,
                   backgroundColor: colors.card,
                   borderColor: colors.border,
                 },
                 isBottomCap && {
                   borderBottomWidth: StyleSheet.hairlineWidth,
-                  borderBottomLeftRadius: radius.surface,
-                  borderBottomRightRadius: radius.surface,
                 },
               ]}
             >
@@ -1787,8 +1782,8 @@ export default function AgentsScreen({
                   rowStyles.deptRowDivider,
                   {
                     marginLeft: isFirst
-                      ? spacing.md + 2 + indent
-                      : rowGeom().padX + indent + rowGeom().avatar + rowGeom().gap,
+                      ? padX + indent
+                      : padX + indent + rowGeom().avatar + rowGeom().gap,
                     backgroundColor: colors.border,
                   },
                 ]}
@@ -2040,9 +2035,7 @@ const makeRowStyles = () => ({
   searchBox: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: ds(6), minHeight: ds(36), borderRadius: radius.pill, paddingHorizontal: ds(12) },
   phoneAddBtn: { width: ds(34), height: ds(34), borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center', padding: 0 },
   deptListShell: {
-    borderLeftWidth: StyleSheet.hairlineWidth,
-    borderRightWidth: StyleSheet.hairlineWidth,
-    overflow: 'hidden',
+    overflow: 'visible' as const,
   },
   deptRowDivider: {
     height: StyleSheet.hairlineWidth,

@@ -19,6 +19,11 @@ import {
   formatDeptPrefix,
   splitOnlineCountText,
 } from './agent-dept-tree-style';
+import {
+  PHONE_LIST_BOTTOM_BREATHING,
+  deptCardIndent,
+  isPhoneGroupedListMode,
+} from './agent-dept-card-model';
 
 /** 子部门每一级缩进多少(分组标题和组里的 agent 行同一个数)。 */
 const DEPT_INDENT = 14;
@@ -690,6 +695,8 @@ export default function AgentsScreen({
     () => (deptTreeView && !query.trim() ? filterCollapsedDeptDescendants(baseShownSections) : baseShownSections),
     [baseShownSections, deptTreeView, query],
   );
+  // 手机单栏下（部门 / 名称前缀 / 在线态 / 运行时）统一采用连续圆角卡片容器，桌面侧栏与折叠屏窄栏保持原树形样式。
+  const phoneDeptCards = isPhoneGroupedListMode({ compact, isNarrow, hasSections: shownSections.length > 0 });
   const shownTitleSet = useMemo(() => new Set(shownSections.map(x => x.title)), [shownSections]);
   // 从折叠前完整 sections 聚合每组未读总数（折叠父部门时自动汇总隐藏子孙的未读数）。
   const unreadBySectionTitle = useMemo(
@@ -1164,7 +1171,7 @@ export default function AgentsScreen({
           </View>
           <View
             testID={`agent-dot-${item.alias}`}
-            style={[rowStyles.dot, { backgroundColor: colors[model.status.dot], borderColor: rowBg }]}
+            style={[rowStyles.dot, { backgroundColor: colors[model.status.dot], borderColor: selected ? colors.rowActive : phoneDeptCards ? colors.card : rowBg }]}
           />
         </View>
         <View style={rowStyles.body}>
@@ -1239,7 +1246,15 @@ export default function AgentsScreen({
             {isNarrow && !query ? (
               <Text style={[styles.listHeader, { flex: 1 }]} numberOfLines={1}>{`${sessions.length} 个`}</Text>
             ) : sessions.length > 10 || query ? (
-              <View style={[rowStyles.searchBox, { backgroundColor: colors.subtleFill }]}>
+              <View style={[
+                rowStyles.searchBox,
+                {
+                  backgroundColor: themeMode() === 'light' ? colors.card : colors.subtleFill,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: colors.border,
+                },
+                themeMode() === 'light' && shadowOnly('raised'),
+              ]}>
                 <Ionicons name="search" size={16} color={colors.textMuted} />
                 <TextInput
                   style={[rowStyles.searchInput, { color: colors.text }]}
@@ -1261,9 +1276,24 @@ export default function AgentsScreen({
               <Text style={[styles.listHeader, { flex: 1 }]}>{`${sessions.length} 个 agent${headerViewSuffix(viewGroupBy)}`}</Text>
             )}
             {/* 分组视图切换(0.477):窄态自动隐藏以给头像与名称留空间。 */}
-            {!isNarrow ? <ToggleGroupBy groupBy={viewGroupBy} open={groupMenuOpen} onToggle={() => setGroupMenuOpen(v => !v)} prefixFallback={viewGroupBy === 'department' && !deptTreeView} /> : null}
-            <Pressable onPress={onOpenPicker} hitSlop={10} accessibilityLabel="新建节点" style={({ pressed }) => [styles.addBtn, pressed && { opacity: 0.6 }]}>
-              <Ionicons name="add" size={isNarrow ? 22 : 24} color={colors.accent} />
+            {!isNarrow ? <ToggleGroupBy groupBy={viewGroupBy} open={groupMenuOpen} onToggle={() => setGroupMenuOpen(v => !v)} prefixFallback={viewGroupBy === 'department' && !deptTreeView} phoneStyle /> : null}
+            <Pressable
+              onPress={onOpenPicker}
+              hitSlop={10}
+              accessibilityLabel="新建节点"
+              style={({ pressed }) => [
+                styles.addBtn,
+                !isNarrow && rowStyles.phoneAddBtn,
+                !isNarrow && {
+                  backgroundColor: themeMode() === 'light' ? colors.card : colors.subtleFill,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: colors.border,
+                },
+                !isNarrow && themeMode() === 'light' && shadowOnly('raised'),
+                pressed && { opacity: 0.6 },
+              ]}
+            >
+              <Ionicons name="add" size={isNarrow ? 22 : 20} color={colors.accent} />
             </Pressable>
           </View>
           {!isNarrow && groupMenuOpen ? <GroupByOptions groupBy={viewGroupBy} onPress={selectGroupBy} onClose={() => setGroupMenuOpen(false)} /> : null}
@@ -1380,6 +1410,7 @@ export default function AgentsScreen({
       viewabilityConfig={viewabilityConfig}
       onViewableItemsChanged={onViewableItemsChanged}
       stickySectionHeadersEnabled={false}
+      showsVerticalScrollIndicator={compact}
       renderSectionHeader={({ section }) => {
         // 部门视图:子部门缩进跟在父部门下面,只写自己的名字;父部门不在列表里时前缀弱化留下。
         const layout = deptTreeView ? deptHeaderLayout(section.title, shownTitleSet) : { depth: 0, prefix: null, leaf: section.title };
@@ -1387,17 +1418,135 @@ export default function AgentsScreen({
         const isFirstSection = section === shownSections[0];
         const tone = deptOnlineTone(section.online, section.total);
         const countText = groupCountLabel(viewGroupBy, section.online, section.total).text;
-        const countParts = deptTreeView ? splitOnlineCountText(countText) : null;
+        const countA11y = groupCountLabel(viewGroupBy, section.online, section.total).a11y;
+        const countParts = splitOnlineCountText(countText);
         const prefixText = formatDeptPrefix(layout.prefix);
         const isDark = themeMode() === 'dark';
+        const unread = unreadBySectionTitle.get(section.title) ?? 0;
+        const unreadBadge = formatUnreadBadge(unread);
+        if (phoneDeptCards) {
+          const isLastSection = section === shownSections[shownSections.length - 1];
+          const hasVisibleRows = !section.collapsed && section.data.length > 0;
+          const isBottomCap = isLastSection && !hasVisibleRows;
+          const indent = deptCardIndent(depth);
+          const hint = groupHeaderHint(viewGroupBy, section.title);
+          return (
+            <View
+              style={[
+                rowStyles.deptListShell,
+                {
+                  marginHorizontal: spacing.lg,
+                  marginTop: isFirstSection ? spacing.xs : 0,
+                  backgroundColor: colors.card,
+                  borderColor: colors.border,
+                },
+                isFirstSection && {
+                  borderTopWidth: StyleSheet.hairlineWidth,
+                  borderTopLeftRadius: radius.surface,
+                  borderTopRightRadius: radius.surface,
+                },
+                isBottomCap && {
+                  borderBottomWidth: StyleSheet.hairlineWidth,
+                  borderBottomLeftRadius: radius.surface,
+                  borderBottomRightRadius: radius.surface,
+                },
+              ]}
+            >
+              {!isFirstSection ? (
+                <View
+                  style={[
+                    rowStyles.deptRowDivider,
+                    {
+                      marginLeft: spacing.md + 2 + indent,
+                      backgroundColor: colors.border,
+                    },
+                  ]}
+                />
+              ) : null}
+              <Pressable
+                onLayout={alignFirstRow && isFirstSection ? e => { firstHeaderHRef.current = e.nativeEvent.layout.height; publishFirstRowTop(); } : undefined}
+                testID={`agent-group-${section.title}`}
+                disabled={!section.collapsible}
+                onPress={() => toggleGroup(section.title)}
+                accessibilityRole={section.collapsible ? 'button' : 'header'}
+                accessibilityLabel={`${section.title} ${countA11y}${section.collapsible ? (section.collapsed ? ',已折叠' : ',已展开') : ''}`}
+                accessibilityState={section.collapsible ? { expanded: !section.collapsed } : undefined}
+                style={({ pressed }) => [
+                  rowStyles.deptListRow,
+                  depth > 0 ? rowStyles.deptSubListRow : null,
+                  {
+                    paddingLeft: spacing.md + 2 + indent,
+                    backgroundColor: pressed ? colors.groupedRowPressed : colors.card,
+                  },
+                ]}
+              >
+                <View style={rowStyles.deptTitleWrap}>
+                  <Text
+                    selectable={false}
+                    numberOfLines={1}
+                    testID={`agent-group-title-${section.title}`}
+                    style={[
+                      depth > 0 ? rowStyles.deptSubCardTitle : rowStyles.deptCardTitle,
+                      { color: tone === 'offline' ? colors.textSecondary : colors.text },
+                    ]}
+                  >
+                    {prefixText ? <Text style={{ color: colors.textMuted, fontWeight: weight.regular }}>{prefixText}</Text> : null}
+                    {layout.leaf}
+                  </Text>
+                </View>
+                {unreadBadge ? (
+                  <View
+                    testID={`agent-group-unread-${section.title}`}
+                    accessibilityLabel={unreadBadge.a11yLabel}
+                    style={[rowStyles.deptUnreadPill, { backgroundColor: colors.accent }]}
+                  >
+                    <Text selectable={false} style={[rowStyles.deptUnreadText, { color: colors.onAccent }]}>{unreadBadge.text}</Text>
+                  </View>
+                ) : null}
+                <Text
+                  selectable={false}
+                  testID={`agent-group-count-${section.title}`}
+                  style={[
+                    rowStyles.deptCountText,
+                    { color: colors.textMuted },
+                    tone === 'offline' && { opacity: 0.72 },
+                  ]}
+                >
+                  {countParts ? (
+                    <>
+                      <Text style={tone === 'offline' ? { color: colors.textMuted } : { color: colors.text, fontWeight: weight.medium }}>
+                        {countParts.online}
+                      </Text>
+                      <Text style={{ color: colors.textMuted, opacity: 0.85 }}>{countParts.slashTotal}</Text>
+                    </>
+                  ) : countText}
+                </Text>
+                {section.collapsible ? (
+                  <Ionicons
+                    name={section.collapsed ? 'chevron-forward' : 'chevron-down'}
+                    size={15}
+                    color={section.collapsed ? colors.textMuted : colors.textSecondary}
+                  />
+                ) : null}
+              </Pressable>
+              {hint && !section.collapsed ? (
+                <Text
+                  testID={`agent-group-hint-${section.title}`}
+                  selectable={false}
+                  style={{ color: colors.textMuted, fontSize: 11, lineHeight: 16, paddingLeft: spacing.md + 2 + indent, paddingRight: spacing.md, paddingBottom: spacing.xs }}
+                >
+                  {hint}
+                </Text>
+              ) : null}
+            </View>
+          );
+        }
         const basePad = compact ? spacing.sm + 2 : isNarrow ? ds(10) : ds(AGENT_ROW_PAD_X);
         const indentStep = isNarrow ? 8 : DEPT_INDENT;
         const guides = deptTreeView ? deptGuideOffsets({ depth, basePad, indentStep, chevronHalf: 6 }) : [];
         const guideColor = isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(29, 32, 38, 0.09)';
         const hoverBg = isDark ? 'rgba(255, 255, 255, 0.065)' : 'rgba(29, 32, 38, 0.055)';
         const pressBg = isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(29, 32, 38, 0.085)';
-        const unread = unreadBySectionTitle.get(section.title) ?? 0;
-        const unreadBadge = formatUnreadBadge(unread);
         const rootTitleColor = tone === 'offline' ? colors.textMuted : colors.text;
         const subTitleColor = tone === 'offline' ? colors.textMuted : depth >= 2 ? colors.textSecondary : colors.text;
         return (
@@ -1539,7 +1688,7 @@ export default function AgentsScreen({
         );
       }}
       ItemSeparatorComponent={compact ? undefined : () => (
-        <View style={[rowStyles.separator, isNarrow && { marginLeft: ds(10) + narrowAvatarSize + ds(8) }, { backgroundColor: colors.border }]} />
+        phoneDeptCards ? null : <View style={[rowStyles.separator, isNarrow && { marginLeft: ds(10) + narrowAvatarSize + ds(8) }, { backgroundColor: colors.border }]} />
       )}
       // Perf (render time): the real fleet is 150+ agents. Without these the
       // default virtualization renders/retains far more rows than fit on
@@ -1610,6 +1759,46 @@ export default function AgentsScreen({
         // 管理员 2026-11-15「UI/UX 再变好一点」:子部门里的 agent 跟着部门标题缩进,左侧一条细线连到标题的竖线,
         // 一眼看出这些人属于上面那个子部门(以前和顶层 agent 左边对齐,看不出归属)。
         const depth = deptTreeView ? clampedDeptDepth(deptHeaderLayout(section.title, shownTitleSet).depth) : 0;
+        if (phoneDeptCards) {
+          const isFirst = section.data[0]?.alias === item.alias;
+          const isLastInSection = section.data[section.data.length - 1]?.alias === item.alias;
+          const isLastSection = section === shownSections[shownSections.length - 1];
+          const isBottomCap = isLastSection && isLastInSection;
+          const indent = deptCardIndent(depth);
+          return (
+            <View
+              testID={depth ? `agent-row-indent-${item.alias}` : `agent-dept-card-row-${item.alias}`}
+              style={[
+                rowStyles.deptListShell,
+                {
+                  marginHorizontal: spacing.lg,
+                  backgroundColor: colors.card,
+                  borderColor: colors.border,
+                },
+                isBottomCap && {
+                  borderBottomWidth: StyleSheet.hairlineWidth,
+                  borderBottomLeftRadius: radius.surface,
+                  borderBottomRightRadius: radius.surface,
+                },
+              ]}
+            >
+              <View
+                style={[
+                  rowStyles.deptRowDivider,
+                  {
+                    marginLeft: isFirst
+                      ? spacing.md + 2 + indent
+                      : rowGeom().padX + indent + rowGeom().avatar + rowGeom().gap,
+                    backgroundColor: colors.border,
+                  },
+                ]}
+              />
+              <View style={indent ? { paddingLeft: indent } : undefined}>
+                {row}
+              </View>
+            </View>
+          );
+        }
         if (!depth) return row;
         const basePad = compact ? spacing.sm + 2 : isNarrow ? ds(10) : ds(AGENT_ROW_PAD_X);
         const indentStep = isNarrow ? 8 : DEPT_INDENT;
@@ -1745,7 +1934,9 @@ export default function AgentsScreen({
             <View key={item.alias}>{compact ? renderCompactRow(item) : renderPhoneRow(item)}</View>
           )) : null}
         </View>
-      ) : null}</>}
+      ) : null}
+        {!compact ? <View testID="agents-list-bottom-spacer" style={{ height: PHONE_LIST_BOTTOM_BREATHING }} /> : null}
+      </>}
       />
       {rowMenu ? (
         <AgentRowMenu target={menuFor} items={menuItems} touch={!pointer} onSelect={onRowMenu} onClose={() => setMenuFor(null)} />
@@ -1763,7 +1954,7 @@ export default function AgentsScreen({
 const rowGeom = () => agentRowGeometry(uiScale().listDense, uiScale().densityFactor);
 /** 分组视图切换(0.477 起;0.479 改成「点开三档直接选」)。实现见 agent-list-grouping。
  *  单独抽出来是因为紧凑布局与宽布局各有一份列表头,两处必须完全一致(测试按 testID 找)。 */
-function ToggleGroupBy({ groupBy, open, onToggle, prefixFallback = false }: { groupBy: GroupBy; open: boolean; onToggle: () => void; prefixFallback?: boolean }) {
+function ToggleGroupBy({ groupBy, open, onToggle, prefixFallback = false, phoneStyle = false }: { groupBy: GroupBy; open: boolean; onToggle: () => void; prefixFallback?: boolean; phoneStyle?: boolean }) {
   // 0.479:三档循环点起来容易「点过头」(想回部门要再绕两下),所以点开就给出三档让用户直接选。
   // admin 2026-11-16「手机端的组织架构没出来」:部门数据没读到时列表其实是按名字前缀分的,
   // 以前标签照样写「部门」,看起来像组织架构坏了。读到之前如实写「名称前缀」。
@@ -1771,7 +1962,7 @@ function ToggleGroupBy({ groupBy, open, onToggle, prefixFallback = false }: { gr
   // 折叠屏上搜索框被挤得只剩半个字。选项改成搜索行下面独立的一整行(GroupByOptions)。
   const label = prefixFallback ? '分组 · 名称前缀' : groupByLabel(groupBy);
   return (
-    <View style={{ marginRight: 6 }}>
+    <View style={{ marginRight: phoneStyle ? 0 : 6 }}>
       <Pressable
         testID="agents-group-by-toggle"
         accessibilityRole="button"
@@ -1780,11 +1971,25 @@ function ToggleGroupBy({ groupBy, open, onToggle, prefixFallback = false }: { gr
         onPress={onToggle}
         hitSlop={GROUP_TOGGLE_HIT_SLOP}
         style={({ pressed }) => [
-          { height: GROUP_CHIP_VISUAL_HEIGHT, justifyContent: 'center', paddingHorizontal: 8, borderRadius: radius.pill, backgroundColor: colors.subtleFill },
+          phoneStyle
+            ? {
+                height: ds(34),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                paddingHorizontal: 11,
+                borderRadius: radius.pill,
+                backgroundColor: open ? colors.tonalBg : themeMode() === 'light' ? colors.card : colors.subtleFill,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: open ? colors.accent : colors.border,
+                ...(themeMode() === 'light' ? shadowOnly('raised') : null),
+              }
+            : { height: GROUP_CHIP_VISUAL_HEIGHT, justifyContent: 'center', paddingHorizontal: 8, borderRadius: radius.pill, backgroundColor: colors.subtleFill },
           pressed && { opacity: 0.6 },
         ]}
       >
-        <Text style={{ color: colors.textSecondary, fontSize: 11 }} numberOfLines={1}>{label}</Text>
+        <Text style={{ color: open ? colors.accent : colors.textSecondary, fontSize: phoneStyle ? 12 : 11, fontWeight: phoneStyle ? weight.medium : weight.regular }} numberOfLines={1}>{label}</Text>
+        {phoneStyle ? <Ionicons name={open ? 'chevron-up' : 'chevron-down'} size={12} color={open ? colors.accent : colors.textMuted} /> : null}
       </Pressable>
     </View>
   );
@@ -1832,7 +2037,41 @@ const makeRowStyles = () => ({
   headRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, minHeight: ds(36) },
   narrowTabBar: { flexDirection: 'row', paddingHorizontal: ds(10), paddingBottom: spacing.xs },
   narrowTabChip: { minHeight: ds(24), borderRadius: radius.pill, paddingHorizontal: ds(10), alignItems: 'center', justifyContent: 'center' },
-  searchBox: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: ds(6), minHeight: ds(36), borderRadius: radius.control, paddingHorizontal: ds(10) },
+  searchBox: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: ds(6), minHeight: ds(36), borderRadius: radius.pill, paddingHorizontal: ds(12) },
+  phoneAddBtn: { width: ds(34), height: ds(34), borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center', padding: 0 },
+  deptListShell: {
+    borderLeftWidth: StyleSheet.hairlineWidth,
+    borderRightWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  deptRowDivider: {
+    height: StyleSheet.hairlineWidth,
+  },
+  deptListRow: {
+    minHeight: ds(48),
+    paddingRight: spacing.md + 2,
+    paddingVertical: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  deptSubListRow: {
+    minHeight: ds(44),
+    paddingVertical: 10,
+  },
+  deptTitleWrap: { flex: 1, minWidth: 0 },
+  deptCardTitle: { fontSize: type.body, fontWeight: weight.medium },
+  deptSubCardTitle: { fontSize: type.small + 1, fontWeight: weight.regular },
+  deptUnreadPill: {
+    minWidth: 18,
+    height: 18,
+    paddingHorizontal: 6,
+    borderRadius: radius.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  deptUnreadText: { fontSize: 11, fontWeight: weight.strong },
+  deptCountText: { fontSize: type.small, fontWeight: weight.regular, fontVariant: ['tabular-nums'] as Array<'tabular-nums'> },
   searchInput: { flex: 1, minWidth: 0, fontSize: type.body, paddingVertical: 0, height: Math.max(ds(36), fs(type.body) + 14) },
   searchCount: { marginTop: spacing.xs },
   // 服务器页带来的筛选:一行小胶囊,只在有筛选时出现(平时列表不变)。

@@ -66,7 +66,7 @@ export const aliasInitial = (alias?: string): string => {
   }
 };
 
-const AliasAvatar = memo(function AliasAvatar({ alias, size: baseSize = 32, fixedSize = false }: { alias: string; size?: number; fixedSize?: boolean }) {
+const AliasAvatar = memo(function AliasAvatar({ alias, size: baseSize = 32, fixedSize = false, borderless = false }: { alias: string; size?: number; fixedSize?: boolean; borderless?: boolean }) {
   // 界面密度 (src/ui-scale.ts): every avatar scales here, so callers keep passing the design size.
   // A container sized to the avatar must use ds() on the same number — or pass an already resolved
   // size with `fixedSize` (the agent list rows: agentRowGeometry has its own 更紧凑 table).
@@ -94,8 +94,8 @@ const AliasAvatar = memo(function AliasAvatar({ alias, size: baseSize = 32, fixe
         height: size,
         borderRadius: avatarRadius(size),
         backgroundColor: c.bg,
-        borderColor: c.ring,
-        borderWidth: 1,
+        borderColor: borderless ? 'transparent' : c.ring,
+        borderWidth: borderless ? 0 : 1,
         alignItems: 'center',
         justifyContent: 'center',
         overflow: 'hidden',

@@ -58,6 +58,8 @@ export interface ChatInfoInput {
   permissionsAllowed?: boolean;
   /** #4863 —— 「所属部门」行。**未归属时必须给 `{ label: '未归属' }`**（这一行不能消失）。 */
   department?: { label: string; editable?: boolean } | null;
+  /** #5993 —— 「模型与运行时」右侧摘要（如当前模型或运行时名称）。 */
+  modelSummary?: string | null;
 }
 
 /**
@@ -87,9 +89,16 @@ export function chatInfoGroups(input: ChatInfoInput): ChatInfoRow[][] {
 
   if (input.canOpenNode) {
     const visible = visibleNodeSections({ readOnly: true, hasRulesTarget: input.hasRulesTarget, skillsCapable: input.skillsCapable, secretsCapable: input.secretsCapable, permissionsAllowed: input.permissionsAllowed === true });
+    const modelDetail = input.modelSummary?.trim() || undefined;
     const sections = NODE_SECTIONS
       .filter(s => s.key !== 'overview' && s.key !== 'danger' && visible.includes(s.key))
-      .map((s): ChatInfoRow => ({ key: `section:${s.key}` as ChatInfoRowKey, kind: 'link', label: s.label, section: s.key }));
+      .map((s): ChatInfoRow => ({
+        key: `section:${s.key}` as ChatInfoRowKey,
+        kind: 'link',
+        label: s.label,
+        section: s.key,
+        ...(s.key === 'model' && modelDetail ? { detail: modelDetail } : {}),
+      }));
     if (sections.length) groups.push(sections);
   }
   return groups;
@@ -124,6 +133,70 @@ export function chatInfoPresentation(input: { desktop: boolean; hideBack: boolea
 export function chatInfoDrawerWidth(paneWidth: number): number {
   if (!Number.isFinite(paneWidth) || paneWidth <= 0) return 360;
   return Math.max(260, Math.min(360, paneWidth - 48));
+}
+
+export type ChatInfoGroupTitleKey =
+  | 'chat.info.group.actions'
+  | 'chat.info.group.preferences'
+  | 'chat.info.group.node';
+
+/** 根据分组内容决定克制小号分组标题的 i18n key（头像名片卡不加标题）。 */
+export function chatInfoGroupTitleKey(rows: readonly ChatInfoRow[]): ChatInfoGroupTitleKey | null {
+  const first = rows[0];
+  if (!first || first.kind === 'profile') return null;
+  if (first.kind === 'toggle') return 'chat.info.group.preferences';
+  if (first.key.startsWith('section:')) return 'chat.info.group.node';
+  return 'chat.info.group.actions';
+}
+
+export interface ChatInfoRowVisual {
+  icon: string;
+  tone: 'accent' | 'neutral';
+}
+
+/** 聊天信息每一行的统一线性图标与淡彩徽章语义（纯映射，供 ChatInfoPanel 渲染与单测校验）。 */
+export function chatInfoRowVisual(key: ChatInfoRowKey): ChatInfoRowVisual {
+  switch (key) {
+    case 'department': return { icon: 'business-outline', tone: 'accent' };
+    case 'search': return { icon: 'search-outline', tone: 'accent' };
+    case 'btw': return { icon: 'chatbubbles-outline', tone: 'accent' };
+    case 'fork': return { icon: 'git-branch-outline', tone: 'accent' };
+    case 'pin': return { icon: 'pin-outline', tone: 'neutral' };
+    case 'mute': return { icon: 'notifications-off-outline', tone: 'neutral' };
+    case 'windowPin': return { icon: 'browsers-outline', tone: 'neutral' };
+    case 'section:model': return { icon: 'hardware-chip-outline', tone: 'accent' };
+    case 'section:rules': return { icon: 'document-text-outline', tone: 'neutral' };
+    case 'section:skills': return { icon: 'sparkles-outline', tone: 'accent' };
+    case 'section:files': return { icon: 'folder-outline', tone: 'neutral' };
+    case 'section:tasks': return { icon: 'checkbox-outline', tone: 'neutral' };
+    case 'section:schedules': return { icon: 'time-outline', tone: 'neutral' };
+    case 'section:logs': return { icon: 'terminal-outline', tone: 'neutral' };
+    case 'section:secrets': return { icon: 'key-outline', tone: 'neutral' };
+    case 'section:permissions': return { icon: 'shield-checkmark-outline', tone: 'neutral' };
+    default: return { icon: 'ellipse-outline', tone: 'neutral' };
+  }
+}
+
+export type ChatInfoStatusTone = 'online' | 'working' | 'offline';
+
+/** 从节点状态字段或副标题推导在线状态点语义（供头像角标与状态胶囊使用）。 */
+export function resolveChatInfoStatusTone(
+  status?: string | null,
+  processing?: boolean,
+  subtitle?: string | null,
+): ChatInfoStatusTone | null {
+  if (processing) return 'working';
+  if (status) {
+    const s = status.trim().toLowerCase();
+    if (s === 'offline') return 'offline';
+    if (s === 'working' || s === 'running') return 'working';
+    return 'online';
+  }
+  const sub = (subtitle ?? '').trim();
+  if (!sub) return null;
+  if (/离线|offline/i.test(sub)) return 'offline';
+  if (/工作中|处理中|working|processing/i.test(sub)) return 'working';
+  return 'online';
 }
 
 // ── Ctrl/⌘+F:桌面直接打开「查找聊天内容」 ─────────────────────────────────────

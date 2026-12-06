@@ -80,6 +80,8 @@ const DARK = {
   // 浮起的面(见 ELEVATION):深色下没有阴影可用,靠「亮一档的面 + 细边」把它从地面上分出来。
   floatingBg: '#1c1c20',
   floatingBorder: '#2e2e33',
+  /** 关闭态开关轨道：相对 card 底面对比度 ≥ 3:1，一眼可辨为开关且不显脏。 */
+  switchTrackOff: '#666672',
   // 强调色一族(accent / onAccent / tonalBg / railActiveBg / bubbleMine …)由文件顶部的 ACCENT 统一给出。
   ...ACCENT.dark,
 };
@@ -122,6 +124,7 @@ const LIGHT: typeof DARK = {
   floatingBg: '#ffffff',
   // 浅色下浮起的面靠阴影,不画边:透明边只为了与深色同尺寸(不让内容在切主题时挪 1px)。
   floatingBorder: 'transparent',
+  switchTrackOff: '#888f9c',
   ...ACCENT.light,
 };
 

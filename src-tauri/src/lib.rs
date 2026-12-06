@@ -13,6 +13,7 @@ mod local_daemon;
 mod local_daemon_packages;
 mod local_hub;
 mod local_logs;
+mod local_node_fs;
 
 #[cfg(windows)]
 use atomicwrites::{AllowOverwrite, AtomicFile};
@@ -1106,6 +1107,7 @@ pub fn run() {
             chat_notify::show_chat_notification,
             hub_http::pooled_fetch,
             local_logs::read_node_log,
+            local_node_fs::read_local_node_resource,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

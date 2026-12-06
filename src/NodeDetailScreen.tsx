@@ -116,7 +116,9 @@ import {
   rememberNodeIdForAlias,
   resolveAuthorizedNodeIdForAlias,
   syncAuthorizedLocalNodes,
+  type NodeLogSourceMode,
 } from './local-node-logs';
+import { logSourceBadgeLabel } from './local-node-direct';
 import NodePermissionSection from './NodePermissionSection';
 import { canShowPermissionSection } from './node-permission-model';
 import { pointerUi } from './pointer-ui';
@@ -218,11 +220,18 @@ function FactCell({ fact, columns }: { fact: NodeInfoFact; columns: number }) {
 
 /** 分区标题 + 一句说明;分区之间不画框,靠留白和标题分层(0.2.85 极简语言)。
  *  action:标题行右端的一个按钮(定时任务的「＋ 新建」);标题本身的位置不因它而变。 */
-function SectionTitle({ title, hint, action }: { title: string; hint?: string; action?: ReactNode }) {
+function SectionTitle({ title, hint, action, badge }: { title: string; hint?: string; action?: ReactNode; badge?: string | null }) {
   return (
     <View style={{ marginBottom: spacing.md, gap: 4 }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.md }}>
-        <Text style={{ color: colors.text, fontSize: typeScale.title, fontWeight: weight.strong }} testID="node-section-title">{title}</Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexShrink: 1, minWidth: 0 }}>
+          <Text style={{ color: colors.text, fontSize: typeScale.title, fontWeight: weight.strong }} testID="node-section-title">{title}</Text>
+          {badge ? (
+            <View testID="node-logs-source-badge" style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: radius.sm, backgroundColor: colors.subtleFill }}>
+              <Text style={{ color: colors.textMuted, fontSize: typeScale.caption, lineHeight: 15 }}>{badge}</Text>
+            </View>
+          ) : null}
+        </View>
         {action}
       </View>
       {hint ? <Text style={{ color: colors.textMuted, fontSize: typeScale.small, lineHeight: 18 }}>{hint}</Text> : null}
@@ -314,6 +323,9 @@ export default function NodeDetailScreen({
   const [machineAliasTick, setMachineAliasTick] = useState(0);
   useEffect(() => subscribeMachineAliases(() => setMachineAliasTick(v => v + 1)), []);
   const hubStorage = useSyncExternalStore(subscribeHubStorage, getHubStorageSnapshot, getHubStorageSnapshot);
+
+  const [logSource, setLogSource] = useState<NodeLogSourceMode | null>(null);
+  useEffect(() => { setLogSource(null); }, [alias]);
 
   // 规则文件草稿没保存时,切分区 / 返回之前先问(草稿只活在 NodeRulesSection 里,一卸载就没了)。
   const [rulesDirty, setRulesDirty] = useState(false);
@@ -574,7 +586,8 @@ export default function NodeDetailScreen({
                 <Text style={styles.retryBtnText}>重试连接</Text>
               </Pressable>
             </View>
-            <NodeLogsSection cfg={cfg} alias={alias} nodeId={offlineNodeId} session={offlineSession} pointer={pointerUi(desktop)} />
+            <SectionTitle title="运行日志" badge={logSourceBadgeLabel(logSource)} />
+            <NodeLogsSection cfg={cfg} alias={alias} nodeId={offlineNodeId} session={offlineSession} pointer={pointerUi(desktop)} onSourceChange={setLogSource} />
           </View>
         </View>
       );
@@ -1117,9 +1130,9 @@ export default function NodeDetailScreen({
     }
     if (section === 'logs') return (
       <View style={{ flex: 1, minHeight: 0 }}>
-        <SectionTitle title="运行日志" />
+        <SectionTitle title="运行日志" badge={logSourceBadgeLabel(logSource)} />
         {/* 节点自己的 agent-node 运行日志末尾(只读;桌面端自动同机直连,非同机静默回退远程)。 */}
-        <NodeLogsSection cfg={cfg} alias={alias} node={rulesTarget} nodeId={node?.node_id ?? s.node_id ?? null} session={s} pointer={pointerUi(desktop)} />
+        <NodeLogsSection cfg={cfg} alias={alias} node={rulesTarget} nodeId={node?.node_id ?? s.node_id ?? null} session={s} pointer={pointerUi(desktop)} onSourceChange={setLogSource} />
       </View>
     );
     if (section === 'tasks') return (

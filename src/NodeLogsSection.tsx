@@ -45,14 +45,22 @@ export type NodeLogsSectionProps = {
   session: Session;
   /** 鼠标 + 键盘的界面(pointer-ui.ts pointerUi);false = 手指。 */
   pointer: boolean;
+  /** 通知外层标题栏当前走的是「本机直连」还是「经 Hub」（#5994）。 */
+  onSourceChange?: (source: NodeLogSourceMode | null) => void;
 };
 
-export function NodeLogsSection({ cfg, alias, node, nodeId, session, pointer }: NodeLogsSectionProps) {
+export function NodeLogsSection({ cfg, alias, node, nodeId, session, pointer, onSourceChange }: NodeLogsSectionProps) {
   const s = { ...session, alias: session.alias || alias || '' };
   const support = logsSupport(s);
   const target = support.kind === 'capable' ? logsTarget({ node: node ?? null, session: s }) : null;
   const resolvedNodeId = (nodeId ?? node?.node_id ?? session.node_id ?? '').trim() || null;
   const desktopDirectCapable = canUseLocalNodeLogs() && !!resolvedNodeId;
+
+  useEffect(() => {
+    if (!desktopDirectCapable && (support.kind !== 'capable' || !target)) {
+      onSourceChange?.(null);
+    }
+  }, [desktopDirectCapable, support.kind, target, onSourceChange]);
 
   if (!desktopDirectCapable && (support.kind !== 'capable' || !target)) {
     return (
@@ -70,6 +78,7 @@ export function NodeLogsSection({ cfg, alias, node, nodeId, session, pointer }: 
       session={session}
       resolvedNodeId={resolvedNodeId}
       unsupportedMessage={support.kind === 'unsupported' ? support.message : '找不到可以发请求的节点'}
+      onSourceChange={onSourceChange}
     />
   );
 }
@@ -101,6 +110,7 @@ function LogsViewer({
   session,
   resolvedNodeId,
   unsupportedMessage,
+  onSourceChange,
 }: {
   cfg: HubConfig;
   target: RulesTarget | null;
@@ -109,6 +119,7 @@ function LogsViewer({
   session: Session;
   resolvedNodeId: string | null;
   unsupportedMessage: string;
+  onSourceChange?: (source: NodeLogSourceMode | null) => void;
 }) {
   // 节点页每 10 秒轮询一次,父组件每次都给出新的 target / cfg 对象。按内容固定下来 —— 否则 fetchTail 换身份,
   // 整页重读每 10 秒触发一次,跟随关掉了日志照样在刷(measure.mjs「stops when off」量出来的)。
@@ -155,6 +166,14 @@ function LogsViewer({
   metaRef.current = meta;
   const sourceRef = useRef<NodeLogSourceMode>(source);
   sourceRef.current = source;
+  const onSourceChangeRef = useRef(onSourceChange);
+  onSourceChangeRef.current = onSourceChange;
+  useEffect(() => {
+    if (phase === 'ready' || phase === 'error' || initialCached) {
+      onSourceChangeRef.current?.(source);
+    }
+  }, [phase, source, initialCached]);
+  useEffect(() => () => { onSourceChangeRef.current?.(null); }, []);
   const searchRef = useRef<any>(null);
   const scrollRef = useRef<any>(null);
   useEffect(() => () => { cancelled.current = true; }, []);
@@ -529,7 +548,7 @@ function LogsViewer({
     // 桌面:一行,左筛选、中搜索、右动作(文字按钮);窄了就换行(flexWrap),每行各自居中对齐。
     <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.sm, zIndex: 10 }} testID="node-logs-toolbar">
       {chips}{searchBox}
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+      <View testID="node-logs-actions" style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs, maxWidth: '100%', flexShrink: 1 }}>
         {followBtn}{detailBtn}
         <SmallBtn label="复制" onPress={copy} disabled={!lines.length} height={chipH} pointer testID="node-logs-copy" />
         <SmallBtn label={exportLabel} onPress={exportLog} disabled={!lines.length} height={chipH} pointer testID="node-logs-export" />
@@ -541,7 +560,7 @@ function LogsViewer({
     // 手机:两行 —— 筛选 + 跟随 + ⓘ(横向可滑),搜索 + 图标按钮(36×36,够手指点;没有悬停)。
     <View style={{ gap: spacing.sm, zIndex: 10 }} testID="node-logs-toolbar">
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ alignItems: 'center', gap: spacing.sm }}>{chips}{followBtn}{detailBtn}{info}</ScrollView>
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+      <View testID="node-logs-actions" style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs, maxWidth: '100%', flexShrink: 1 }}>
         {searchBox}
         <IconBtn icon="copy-outline" label="复制" onPress={copy} disabled={!lines.length} size={chipH} testID="node-logs-copy" />
         <IconBtn icon={WEB ? 'download-outline' : 'share-outline'} label={exportLabel} onPress={exportLog} disabled={!lines.length} size={chipH} testID="node-logs-export" />

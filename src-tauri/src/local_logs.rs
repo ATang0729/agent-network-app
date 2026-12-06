@@ -197,12 +197,14 @@ enum LocalLogsEventPayload {
 }
 
 #[derive(Clone, Debug)]
-struct VerifiedNode {
-    root_dir: PathBuf,
-    node_dir: PathBuf,
-    log_dir: PathBuf,
-    config_alias: Option<String>,
-    redactor: LocalLogRedactor,
+pub(crate) struct VerifiedNode {
+    pub(crate) root_dir: PathBuf,
+    pub(crate) node_dir: PathBuf,
+    pub(crate) log_dir: PathBuf,
+    pub(crate) workdir: Option<PathBuf>,
+    pub(crate) runtime: Option<String>,
+    pub(crate) config_alias: Option<String>,
+    pub(crate) redactor: LocalLogRedactor,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -391,14 +393,14 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn now_epoch_secs() -> u64 {
+pub(crate) fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn validate_node_id(raw: &str) -> Result<&str, String> {
+pub(crate) fn validate_node_id(raw: &str) -> Result<&str, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 128
@@ -413,7 +415,7 @@ fn validate_node_id(raw: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
-fn eq_path_name(name: &str, expected: &str) -> bool {
+pub(crate) fn eq_path_name(name: &str, expected: &str) -> bool {
     #[cfg(windows)]
     {
         name.eq_ignore_ascii_case(expected)
@@ -432,7 +434,7 @@ fn is_config_json_name(path: &Path) -> bool {
 }
 
 /// 校验整条路径上的所有组件均非符号链接（macOS 仅放行系统根别名 `/var`、`/tmp`、`/etc`）。
-fn has_no_symlink_along_path(path: &Path) -> bool {
+pub(crate) fn has_no_symlink_along_path(path: &Path) -> bool {
     let mut cur = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -506,7 +508,7 @@ fn resolve_hub_config_path(raw_cfg: &str, expected_node_id: &str) -> Option<Veri
     verify_confined_config(&cand, &confinement_root, expected_node_id)
 }
 
-fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+pub(crate) fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
         return None;
@@ -617,6 +619,18 @@ fn verify_confined_config(candidate_cfg: &Path, canonical_root: &Path, expected_
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
+    let runtime = ["runtime", "agent", "adapter"]
+        .iter()
+        .find_map(|k| {
+            obj.get(*k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+
+    let workdir = extract_verified_workdir(obj, &canonical_dir);
+
     let mut secrets = Vec::new();
     collect_config_secrets(obj, &mut secrets);
     collect_secrets_env(&canonical_dir, canonical_root, &mut secrets);
@@ -625,9 +639,59 @@ fn verify_confined_config(candidate_cfg: &Path, canonical_root: &Path, expected_
         root_dir: canonical_root.to_path_buf(),
         node_dir: canonical_dir,
         log_dir,
+        workdir,
+        runtime,
         config_alias,
         redactor: LocalLogRedactor::new(secrets),
     })
+}
+
+/// 从已核验的 `config.json` 或其所处的 `<project>/.anet/...` 目录安全推导节点工作目录：
+/// - 必须为绝对路径、存在目录且整条路径无符号链接（防软链逃逸）；
+/// - 绝不信任前端传入路径。
+fn extract_verified_workdir(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    canonical_node_dir: &Path,
+) -> Option<PathBuf> {
+    for key in ["workdir", "project_dir", "cwd", "workspace"] {
+        if let Some(raw) = obj.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            let cand = PathBuf::from(raw);
+            if cand.is_absolute() && has_no_symlink_along_path(&cand) {
+                if let Ok(meta) = fs::symlink_metadata(&cand) {
+                    if !meta.file_type().is_symlink() && meta.is_dir() {
+                        if let Ok(canon) = fs::canonicalize(&cand) {
+                            return Some(canon);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 兜底：若节点配置位于 `<project>/.anet/nodes/<alias>` 或 `<project>/.anet`，且 `<project>` 不是家目录本身，则取 `<project>`。
+    let parent_name = canonical_node_dir.file_name().and_then(|n| n.to_str())?;
+    let project_dir = if eq_path_name(parent_name, ".anet") {
+        canonical_node_dir.parent().map(Path::to_path_buf)
+    } else {
+        let maybe_nodes = canonical_node_dir.parent()?;
+        let maybe_anet = maybe_nodes.parent()?;
+        if maybe_nodes.file_name().and_then(|n| n.to_str()).is_some_and(|n| eq_path_name(n, "nodes"))
+            && maybe_anet.file_name().and_then(|n| n.to_str()).is_some_and(|n| eq_path_name(n, ".anet"))
+        {
+            maybe_anet.parent().map(Path::to_path_buf)
+        } else {
+            None
+        }
+    }?;
+    if let Some(home) = home_dir().and_then(|h| fs::canonicalize(h).ok()) {
+        if project_dir == home {
+            return None;
+        }
+    }
+    if project_dir.is_absolute() && has_no_symlink_along_path(&project_dir) && project_dir.is_dir() {
+        fs::canonicalize(&project_dir).ok()
+    } else {
+        None
+    }
 }
 
 fn scan_confined_nodes_root(nodes_root: &Path, expected_node_id: &str) -> Option<VerifiedNode> {
@@ -658,7 +722,7 @@ fn scan_confined_nodes_root(nodes_root: &Path, expected_node_id: &str) -> Option
     None
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -667,7 +731,7 @@ fn home_dir() -> Option<PathBuf> {
 
 /// 仅从 Hub `/api/nodes` 亲口返回的 `config_path`（严格形态 + 整条路径无软链 + 约束在对应 `.anet/nodes` 或 `.anet` 根内），
 /// 或受控的本机 `~/.anet` 节点根目录兜底按 `node_id` 推导节点目录（前端绝不传路径）。
-fn resolve_local_node_by_id(
+pub(crate) fn resolve_local_node_by_id(
     node_id: &str,
     hub_config_path: Option<&str>,
     home: Option<&Path>,
@@ -743,7 +807,7 @@ pub enum HubNodesListOutcome {
     NetworkError,
 }
 
-fn auth_scope_fingerprint(server_url: &str, token: &str, network_id: Option<&str>) -> String {
+pub(crate) fn auth_scope_fingerprint(server_url: &str, token: &str, network_id: Option<&str>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(server_url.trim().trim_end_matches('/').as_bytes());
     hasher.update(b"|");
@@ -1070,7 +1134,7 @@ fn list_authorized_local_nodes_in_grants(
     out
 }
 
-async fn ensure_hub_authorized(
+pub(crate) async fn ensure_hub_authorized(
     server_url: &str,
     token: &str,
     network_id: Option<&str>,
@@ -1688,6 +1752,48 @@ where
 
 // ── 单一专用 Tauri 命令 ──
 
+const DISCOVERY_CACHE_TTL_SECS: u64 = 15;
+const DISCOVERY_CACHE_MAX_SCOPES: usize = 16;
+
+#[derive(Clone, Debug)]
+struct CachedDiscovery {
+    cached_at: u64,
+    nodes: Vec<AuthorizedLocalNode>,
+}
+
+static DISCOVERY_CACHE: LazyLock<Mutex<HashMap<String, CachedDiscovery>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn peek_discovery_cache(scope: &str, now: u64) -> Option<Vec<AuthorizedLocalNode>> {
+    let guard = DISCOVERY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.get(scope)?;
+    if now.saturating_sub(entry.cached_at) <= DISCOVERY_CACHE_TTL_SECS {
+        Some(entry.nodes.clone())
+    } else {
+        None
+    }
+}
+
+fn put_discovery_cache(scope: &str, now: u64, nodes: &[AuthorizedLocalNode]) {
+    let mut guard = DISCOVERY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= DISCOVERY_CACHE_MAX_SCOPES && !guard.contains_key(scope) {
+        if let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, v)| v.cached_at)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(
+        scope.to_owned(),
+        CachedDiscovery {
+            cached_at: now,
+            nodes: nodes.to_vec(),
+        },
+    );
+}
+
 #[tauri::command]
 pub async fn read_node_log(
     app: tauri::AppHandle,
@@ -1714,9 +1820,15 @@ pub async fn read_node_log(
                 let nodes = with_grant_cache(home.as_deref(), |grants, _| {
                     let now = now_epoch_secs();
                     sync_grants_with_hub_list(grants, &scope, now, outcome);
-                    list_authorized_local_nodes_in_grants(grants, &scope, now, home.as_deref())
+                    let found = list_authorized_local_nodes_in_grants(grants, &scope, now, home.as_deref());
+                    put_discovery_cache(&scope, now, &found);
+                    found
                 });
                 return Ok(ReadNodeLogResponse::AuthorizedNodes { nodes });
+            }
+            let now = now_epoch_secs();
+            if let Some(cached) = peek_discovery_cache(&scope, now) {
+                return Ok(ReadNodeLogResponse::AuthorizedNodes { nodes: cached });
             }
             let nodes = {
                 let mut guard = GRANT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1726,7 +1838,9 @@ pub async fn read_node_log(
                         .map(load_grants_from_disk)
                         .unwrap_or_default()
                 });
-                list_authorized_local_nodes_in_grants(grants, &scope, now_epoch_secs(), home.as_deref())
+                let found = list_authorized_local_nodes_in_grants(grants, &scope, now, home.as_deref());
+                put_discovery_cache(&scope, now, &found);
+                found
             };
             Ok(ReadNodeLogResponse::AuthorizedNodes { nodes })
         }

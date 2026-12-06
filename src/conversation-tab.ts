@@ -13,13 +13,18 @@
 
 import { isWorking } from './agents-list';
 
-export type ConversationTab = 'all' | 'unread' | 'working';
+export type ConversationTab = 'all' | 'unread' | 'working' | 'local';
 
 export const CONVERSATION_TABS: readonly ConversationTab[] = ['all', 'unread', 'working'];
 
+/** 存在本机节点时在现有「全部 / 未读 / 进行中」后追加第 4 个选项「本机」，否则保持 3 项。 */
+export function visibleConversationTabs(hasLocalNodes: boolean): readonly ConversationTab[] {
+  return hasLocalNodes ? [...CONVERSATION_TABS, 'local'] : CONVERSATION_TABS;
+}
+
 /** 存储值 → tab。认不出的一律当「全部」(别因为一个坏值让用户以为会话都没了)。 */
 export function parseConversationTab(raw: unknown): ConversationTab {
-  return raw === 'unread' || raw === 'working' ? raw : 'all';
+  return raw === 'unread' || raw === 'working' || raw === 'local' ? raw : 'all';
 }
 
 export type UnreadSource = {
@@ -60,15 +65,17 @@ export function formatTabCount(n: number): string {
  * 按 tab 过滤 agent 会话。「全部」原样返回(同一个数组,不复制 —— 下游 useMemo 依赖不该因此变)。
  * 「未读」只留有未读的 + keep(正打开着的那一个,读完也不抽走)。
  */
-export function applyConversationTab<T extends { alias: string; status?: string }>(
+export function applyConversationTab<T extends { alias: string; status?: string; node_id?: string | null }>(
   rows: T[],
   tab: ConversationTab,
   src: UnreadSource,
   keep?: string | null,
+  isLocal?: (row: T) => boolean,
 ): T[] {
   // Execution state comes from the live Hub status, never unread/queue/task text.
   // Unlike unread, an open idle conversation must not remain in this view.
   if (tab === 'working') return rows.filter(r => isWorking({ status: r.status ?? '' }));
+  if (tab === 'local') return isLocal ? rows.filter(isLocal) : rows;
   if (tab !== 'unread') return rows;
   return rows.filter(r => r.alias === keep || isUnreadConversation(r.alias, src));
 }
@@ -79,7 +86,7 @@ export function applyConversationTabToPeople<T extends { username: string; unrea
   tab: ConversationTab,
   keep?: string | null,
 ): T[] {
-  if (tab === 'working') return [];
+  if (tab === 'working' || tab === 'local') return [];
   if (tab !== 'unread') return rows;
   return rows.filter(p => p.unread > 0 || p.username === keep);
 }

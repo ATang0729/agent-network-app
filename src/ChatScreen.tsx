@@ -118,7 +118,15 @@ import { chatForeground, useChatForeground } from './chat-foreground';
 import { createChatRounds } from './chat-poll-round';
 import { withHardDeadline } from './hard-deadline';
 import { createChatLoadDiag } from './chat-load-diag';
-import { onConversationReply } from './reply-wake';
+import { onConversationReply, onConversationTaskStage } from './reply-wake';
+import {
+  applyStageOverlaysToMessages,
+  applyTaskStageToMessages,
+  nextSlowHintDelayMs,
+  recordStageOverlay,
+  resolveChatWaitingState,
+  type TaskStagePatch,
+} from './chat-waiting-stage';
 import { fetchAuthMe } from './user-admin-api';
 import { recallConversation, rememberConversation } from './swr-cache';
 import { chatSearchState, isHighlighted, isStaleSearch, matchCountLabel, searchItems, shouldLoadOlderForSearch, stepHit, type SearchHit } from './chat-search';
@@ -800,6 +808,9 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
   if (!requestGateRef.current) requestGateRef.current = createConversationRequestGate();
   const requestGate = requestGateRef.current;
   const mountedRef = useRef(true);
+  // #5998 — 会话内单调 `task_stage` SSE 叠加表（按会话切换清空，防陈旧轮询回退阶段）与超 5 秒单次唤醒时钟。
+  const stageOverlayRef = useRef<Map<string, TaskStagePatch>>(new Map());
+  const [waitingNowMs, setWaitingNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     mountedRef.current = true;
@@ -831,7 +842,10 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
         setMessages(prev => {
           if (!isCurrent()) return prev;
           const kept = prev.filter(t => !t._localId || (!confirmed.has(t._localId) && !echoSupersededByFetched(t, fetched)));
-          const merged = settleEchoes<ChatItem>(mergeChatSource(kept, rows, source), outboxEntry);
+          const merged = applyStageOverlaysToMessages(
+            settleEchoes<ChatItem>(mergeChatSource(kept, rows, source), outboxEntry),
+            stageOverlayRef.current,
+          );
           conversations.put(token.key, merged);
           // Only server rows enter the bounded disk cache; never echoes or local attachments.
           rememberConversation(cfg.profileId, token.key, merged.filter(t => !t._localId) as unknown as Record<string, unknown>[]);
@@ -901,6 +915,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
   useEffect(() => {
     limitRef.current = PAGE;
     hubRowsRef.current = [];
+    stageOverlayRef.current.clear();
     // #518: a 'pending' entry nobody in this process is sending (the app was killed mid-send, or the
     // instance that started it let go) would otherwise paint 「发送中…」 forever. It becomes 「未送达」;
     // the load below still retires it if the hub has its client_request_id.
@@ -984,6 +999,26 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
     }, { isShownTask: id => shownTaskIds.current.has(id) });
     return () => { live = false; off(); };
   }, [cfg, alias, rounds, readRound, foreground]);
+
+  // #5998 — 同条共享网络事件流上的 `task_stage` 推送：就地单调推进已送达 → 启动中 → 思考中，零额外轮询往返。
+  useEffect(() => {
+    if (!foreground) return;
+    const off = onConversationTaskStage(cfg, alias, stage => {
+      if (!mountedRef.current) return;
+      recordStageOverlay(stageOverlayRef.current, stage);
+      setMessages(prev => applyTaskStageToMessages(prev, stage));
+    }, { isShownTask: id => shownTaskIds.current.has(id) });
+    return off;
+  }, [cfg, alias, foreground]);
+
+  // #5998 — 仅在有 < 5 秒等待消息时预约单次唤醒，跨过 5 秒阈值后自动停表（零空闲轮询）。
+  useEffect(() => {
+    if (!foreground) return;
+    const delay = nextSlowHintDelayMs(messages, waitingNowMs);
+    if (delay === null) return;
+    const timer = setTimeout(() => setWaitingNowMs(Date.now()), delay);
+    return () => clearTimeout(timer);
+  }, [messages, waitingNowMs, foreground]);
 
   useEffect(() => {
     // 2026-09-17 Vincent:身份只查一次,走 RELAY 隧道那一次失败,整场会话都不知道
@@ -2976,6 +3011,28 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
   // forever — after the window we fall back to the plain online/offline
   // status instead. `created_at` is the hub's space-separated UTC string,
   // so swap space→T and append Z before parsing (cf. time.ts).
+  const targetRuntime = nodeRuntimeMeta.runtime ?? reportedValue?.runtime ?? controlSession?.runtime ?? controlSession?.agent ?? null;
+  const latestWaitingMsg = useMemo(() => {
+    return messages.find(
+      m =>
+        !m._pending
+        && !m._failed
+        && !m._proactive
+        && !(m.result ?? m.reply)
+        && !isRecalledTask(m)
+        && resolveSender(m, currentUsername).isCurrentUser,
+    ) ?? null;
+  }, [messages, currentUsername]);
+  const latestWaitingKey = latestWaitingMsg ? msgKey(latestWaitingMsg) : null;
+  const latestWaitingState = latestWaitingMsg
+    ? resolveChatWaitingState({
+      task: latestWaitingMsg,
+      runtime: targetRuntime,
+      sessionStatus,
+      isLatestWaiting: true,
+      nowMs: waitingNowMs,
+    })
+    : null;
   const processing = messages.some(
     m =>
       !m._localId &&
@@ -2984,7 +3041,17 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
       m.created_at &&
       Date.now() - new Date(`${m.created_at.replace(' ', 'T')}Z`).getTime() < 10 * 60 * 1000,
   );
-  const subtitle = processing ? t('chat.processing') : sessionStatus ? t(sessionStatus === 'working' || sessionStatus === 'running' ? 'chat.statusWorking' : sessionStatus === 'offline' ? 'chat.statusOffline' : 'chat.statusOnline') : '';
+  const subtitle = latestWaitingState?.stage === 'thinking'
+    ? t('chat.waiting.thinking')
+    : latestWaitingState?.stage === 'starting'
+      ? (latestWaitingState.runtimeName
+        ? t('chat.waiting.subtitleStarting', { runtime: latestWaitingState.runtimeName })
+        : t('chat.waiting.subtitleStartingGeneric'))
+      : processing
+        ? t('chat.processing')
+        : sessionStatus
+          ? t(sessionStatus === 'working' || sessionStatus === 'running' ? 'chat.statusWorking' : sessionStatus === 'offline' ? 'chat.statusOffline' : 'chat.statusOnline')
+          : '';
   const backgroundTarget = sessionControlTarget(cfg, controlSession, alias);
 
   // One tap = one action (no intermediate 「发送附件」 Alert any more). Picked items go
@@ -3642,14 +3709,10 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
                     </View>
                   )
                 ) : sender.isCurrentUser && !(item.result ?? item.reply) && !isRecalledTask(item) ? (
-                  // PR3 要求2:「送达了但对方没回」≠「未送达」——前者灰勾不可点(不用重试),
+                  // PR3 要求2:「送达了但对方没回」≠「未送达」——前者灰字不可点(不用重试),
                   // 后者红字带重试。服务器行(无 _localId 标志)= hub 已收 = 已送达。
-                  // 只对自己发出的消息成立:别人派来的任务标「已送达」等于说这条是你发的。
-                  <View>
-                    <Text style={styles.deliveredMark}>{t('chat.delivered')}</Text>
-                    {/* #573：对方一开始跑，就不再挂「等待对方开始」这一行。 */}
-                    {['running', 'in_progress', 'started'].includes((item.status ?? '').toLowerCase()) ? null : <TaskExecutionNotice task={item} />}
-                  </View>
+                  // #5998: 统一展示分阶段等待提示（已送达 → 节点已收到，正在启动 <AI>… → 正在思考… + 超 5 秒温和说明）。
+                  <TaskExecutionNotice task={item} chatMode runtime={targetRuntime} sessionStatus={sessionStatus} isLatestWaiting={msgKey(item) === latestWaitingKey} nowMs={waitingNowMs} />
                 ) : null}
               </View>
             );

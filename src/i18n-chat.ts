@@ -377,5 +377,13 @@ export const chatTranslations = {
   'chat.longMsg.collapse': ['收起长消息（共 {total} 字）', 'Collapse long message ({total} chars)'],
   'chat.longMsg.approxK': ['约 {k}k 字', '~{k}k chars'],
   'chat.longMsg.exactChars': ['{n} 字', '{n} chars'],
+  // #5998 —— 聊天等待态分阶段提示（已送达 → 启动中 → 思考中 + 超 5 秒耗时说明）
+  'chat.waiting.delivered': ['已送达', 'Delivered'],
+  'chat.waiting.starting': ['节点已收到，正在启动 {runtime}…', 'Received by node, starting {runtime}…'],
+  'chat.waiting.startingGeneric': ['节点已收到，正在启动 AI…', 'Received by node, starting AI…'],
+  'chat.waiting.thinking': ['正在思考…', 'Thinking…'],
+  'chat.waiting.slowHint': ['这类 AI 启动较慢，通常 10–30 秒', 'This AI can take 10–30 seconds to start'],
+  'chat.waiting.subtitleStarting': ['正在启动 {runtime}…', 'Starting {runtime}…'],
+  'chat.waiting.subtitleStartingGeneric': ['正在启动 AI…', 'Starting AI…'],
 } satisfies Record<string, readonly [string, string]>;
 registerTranslations(chatTranslations);

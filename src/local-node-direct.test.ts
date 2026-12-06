@@ -253,6 +253,7 @@ console.log('local-node-direct (#5994 本机可见性 + 多账号隔离 + 零 Hu
   const SECRET_DIRS = new Set(['.git', 'codex-home', '.codex', '.grok', '.claude', '.ssh', '.gnupg', '.aws']);
   const SKIPPED_DIRS = new Set(['node_modules']);
   const SECRET_EXACT = new Set(['auth.json', '.npmrc', '.netrc', '.git-credentials']);
+  const ANET_PRIVATE_FILES = ['config.json', 'secrets.env', 'vault-grants.json', 'local-ipc.json'];
   const splitSegs = (p: string) => p.split(/[\\/]/).filter(s => s !== '' && s !== '.').map(s => s.toLowerCase());
   const secretReasonFor = (relPosix: string, rootAbs = ''): 'secret' | null => {
     const rootSegs = splitSegs(rootAbs);
@@ -267,7 +268,7 @@ console.log('local-node-direct (#5994 本机可见性 + 多账号隔离 + 零 Hu
     if (base.startsWith('id_')) return 'secret';
     if (base.startsWith('credentials')) return 'secret';
     if (/\.(pem|key|p12|pfx)$/.test(base)) return 'secret';
-    if (base.startsWith('config.json') && [...rootSegs, ...lower.slice(0, -1)].includes('.anet')) return 'secret';
+    if (ANET_PRIVATE_FILES.some(n => base.startsWith(n)) && [...rootSegs, ...lower.slice(0, -1)].includes('.anet')) return 'secret';
     return null;
   };
   const noDescendReasonFor = (relPosix: string, rootAbs = ''): 'secret' | 'skipped' | null => {

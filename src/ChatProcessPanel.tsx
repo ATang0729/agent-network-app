@@ -10,6 +10,7 @@ import { memo, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Animated, Pressable, StyleSheet, View } from 'react-native';
 import { Text } from './ui-text';
 import { Ionicons } from './icons';
+import { t } from './i18n';
 import {
   formatCompletedSummary,
   formatRunningSummary,
@@ -19,15 +20,20 @@ import {
   type ChatProcessStep,
   type ChatProcessTurn,
 } from './chat-process';
-import { colors, onThemeChange, radius, spacing } from './theme';
+import { colors, onThemeChange, radius, spacing, themeMode, weight } from './theme';
+import { stopButtonPresentation, type InterruptState } from './turn-interrupt';
+import { ds } from './ui-scale';
 
 export interface ChatProcessPanelProps {
   turn: ChatProcessTurn;
   /** 外部时钟（仅运行中每秒推进，用于实时秒数展示）。 */
   nowMs?: number;
-  /** 可选：本机 IPC 支持打断/停止时提供 inline 停止入口。 */
+  /** 可选：提供行内停止入口（本机走 local IPC，远程与输入栏共用同一 Hub interrupt）。 */
   onInterrupt?: () => void;
   interrupting?: boolean;
+  /** 远程节点与输入栏 ComposerStopButton 共享的停止状态（统一图标/语义色/禁用态）。 */
+  stopState?: InterruptState;
+  stopEnabled?: boolean;
   /** 控制降级人话提示（如 `not_supported` / `no_active_turn` / `rate_limited`）。 */
   controlHint?: string | null;
 }
@@ -37,6 +43,8 @@ function ChatProcessPanelInner({
   nowMs = Date.now(),
   onInterrupt,
   interrupting = false,
+  stopState,
+  stopEnabled = true,
   controlHint = null,
 }: ChatProcessPanelProps) {
   const isRunning = turn.status === 'running';
@@ -247,21 +255,59 @@ function ChatProcessPanelInner({
           />
         </Pressable>
 
-        {isRunning && onInterrupt ? (
-          <Pressable
-            testID="chat-process-interrupt"
-            accessibilityRole="button"
-            disabled={interrupting}
-            onPress={onInterrupt}
-            style={({ pressed }) => [
-              styles.stopChip,
-              interrupting && { opacity: 0.5 },
-              pressed && !interrupting && { opacity: 0.75 },
-            ]}
-          >
-            <Text style={styles.stopChipText}>{interrupting ? '正在停止…' : '停止'}</Text>
-          </Pressable>
-        ) : null}
+        {isRunning && onInterrupt ? (() => {
+          const effectiveStopState: InterruptState = stopState ?? {
+            phase: interrupting ? 'sending' : 'idle',
+            detail: null,
+          };
+          const stopBusy = effectiveStopState.phase === 'sending' || effectiveStopState.phase === 'waiting';
+          const stopView = stopButtonPresentation(effectiveStopState.phase);
+          const stopLabel = t(stopView.labelKey);
+          const stopActionable = stopEnabled && !stopBusy && effectiveStopState.phase !== 'interrupted';
+          const isDark = themeMode() === 'dark';
+          const stopAccent = stopView.tone === 'success'
+            ? colors.running
+            : stopView.tone === 'muted'
+              ? colors.textMuted
+              : colors.failed;
+          const stopBg = stopView.tone === 'muted'
+            ? colors.subtleFill
+            : `${stopAccent}${isDark ? '22' : '14'}`;
+          const stopBorder = stopView.tone === 'muted'
+            ? colors.border
+            : `${stopAccent}${isDark ? '52' : '38'}`;
+
+          return (
+            <Pressable
+              testID="chat-process-interrupt"
+              accessibilityRole="button"
+              accessibilityLabel={stopLabel}
+              accessibilityHint={stopEnabled ? t('chat.interrupt.a11y') : t('chat.interrupt.idleHint')}
+              disabled={!stopActionable}
+              onPress={onInterrupt}
+              hitSlop={{ top: 6, bottom: 6 }}
+              style={({ pressed }) => [
+                styles.stopChip,
+                { backgroundColor: stopBg, borderColor: stopBorder },
+                !stopActionable && !stopBusy && stopView.tone !== 'success' && { opacity: 0.5 },
+                pressed && stopActionable && { opacity: 0.72 },
+              ]}
+            >
+              {stopView.kind === 'spinner' ? (
+                <ActivityIndicator size="small" color={stopAccent} style={{ transform: [{ scale: 0.68 }] }} />
+              ) : stopView.kind === 'check' ? (
+                <Ionicons name="checkmark" size={12} color={stopAccent} />
+              ) : stopView.kind === 'retry' ? (
+                <Ionicons name="refresh" size={11} color={stopAccent} />
+              ) : (
+                <Ionicons name="stop" size={10} color={stopAccent} />
+              )}
+              <Text style={[styles.stopChipText, { color: stopAccent }]} numberOfLines={1}>
+                {stopLabel}
+              </Text>
+            </Pressable>
+          );
+        })() : null}
       </View>
 
       {isRunning && turn.slowStartHint ? (
@@ -339,17 +385,21 @@ const makeStyles = () => StyleSheet.create({
     fontWeight: '400',
   },
   stopChip: {
-    paddingHorizontal: 8,
-    paddingVertical: 2,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: ds(4),
+    height: ds(24),
+    paddingHorizontal: spacing.sm,
     borderRadius: radius.pill,
     borderWidth: 1,
     borderColor: colors.border,
-    backgroundColor: colors.card,
+    backgroundColor: colors.subtleFill,
   },
   stopChipText: {
-    color: colors.textSecondary,
+    color: colors.failed,
     fontSize: 11,
-    fontWeight: '500',
+    fontWeight: weight.strong,
   },
   slowHint: {
     color: colors.textMuted,

@@ -20,6 +20,7 @@ import {
   finalizeProcessTurn,
   getProcessTurnHistory,
   reduceLocalIpcEvent,
+  resolveProcessStopRoute,
   saveProcessTurnHistory,
   type ChatProcessTurn,
 } from './chat-process';
@@ -3985,6 +3986,23 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
                       : null;
                     const activeProcessTurn = activeLocalTurn ?? (isLatestRow ? activeRemoteProcess : null);
                     if (activeProcessTurn) {
+                      const canHubInterrupt = turnCaps.interrupt && (interruptable(turnStatus) || interrupt.phase !== 'idle');
+                      const stopRoute = resolveProcessStopRoute({
+                        source: activeProcessTurn.source,
+                        localIpcConnected,
+                        canHubInterrupt,
+                      });
+                      const processStopHandler = stopRoute === 'local_ipc'
+                        ? handleLocalProcessInterrupt
+                        : stopRoute === 'remote_hub'
+                          ? pressInterrupt
+                          : undefined;
+                      const processStopState: InterruptState | undefined = stopRoute === 'remote_hub'
+                        ? interrupt
+                        : undefined;
+                      const processStopEnabled = stopRoute === 'remote_hub'
+                        ? interruptable(turnStatus)
+                        : true;
                       return (
                         <View style={[styles.messageRow, styles.replyRow]} testID="chat-process-running-row">
                           <AliasAvatar alias={alias} size={36} />
@@ -3993,8 +4011,10 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
                             <ChatProcessPanel
                               turn={activeProcessTurn}
                               nowMs={processNowMs}
-                              onInterrupt={localIpcConnected && activeProcessTurn.source === 'local_ipc' ? handleLocalProcessInterrupt : undefined}
-                              interrupting={processInterrupting}
+                              onInterrupt={processStopHandler}
+                              interrupting={stopRoute === 'remote_hub' ? interruptBusy : processInterrupting}
+                              stopState={processStopState}
+                              stopEnabled={processStopEnabled}
                               controlHint={processControlHint}
                             />
                             {activeProcessTurn.streamedText ? (

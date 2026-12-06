@@ -908,3 +908,21 @@ export function getConversationProcessMap(scope: string, alias: string): Readonl
   const a = alias.trim();
   return memoryByScope.get(s)?.get(a) ?? new Map();
 }
+
+export type ProcessStopRoute = 'local_ipc' | 'remote_hub' | 'none';
+
+/**
+ * 决定过程面板运行中行内「停止」按钮走哪条打断通道：
+ * - 本机节点且 local_ipc 已连接：走本机私有 IPC（支持精确降级人话提示）；
+ * - 远程节点（或本机 IPC 暂不可用）且输入栏支持打断：与 ComposerStopButton 共用同一 Hub interrupt 通道；
+ * - 均不可用时返回 'none' 隐藏停止按钮。
+ */
+export function resolveProcessStopRoute(params: {
+  source: ChatProcessTurn['source'];
+  localIpcConnected: boolean;
+  canHubInterrupt: boolean;
+}): ProcessStopRoute {
+  if (params.source === 'local_ipc' && params.localIpcConnected) return 'local_ipc';
+  if (params.canHubInterrupt) return 'remote_hub';
+  return 'none';
+}

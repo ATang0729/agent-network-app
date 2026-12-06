@@ -24,6 +24,8 @@ export interface LocalDaemonScan {
   profileExists: boolean;
   nodeId?: string | null;
   hubEndpoint?: string | null;
+  hostname?: string | null;
+  localDaemonIds?: string[];
 }
 
 export interface DaemonStepReport { name: string; ok: boolean; output: string }
@@ -43,6 +45,30 @@ export const scanLocalDaemon = async (): Promise<LocalDaemonScan> => {
 export const installLocalDaemon = async (): Promise<LocalDaemonInstallReport> => {
   const { invoke } = await import('@tauri-apps/api/core');
   return JSON.parse(await invoke<string>('local_daemon_install')) as LocalDaemonInstallReport;
+};
+
+export interface LocalDaemonHubTarget {
+  serverUrl: string;
+  token: string;
+  networkId?: string | null;
+}
+
+export const scanLocalDaemonForHub = async (target?: LocalDaemonHubTarget | null): Promise<LocalDaemonScan> => {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return JSON.parse(await invoke<string>('local_daemon_scan_for_hub', {
+    serverUrl: target?.serverUrl ?? null,
+    token: target?.token ?? null,
+    networkId: target?.networkId ?? null,
+  })) as LocalDaemonScan;
+};
+
+export const installLocalDaemonForHub = async (target?: LocalDaemonHubTarget | null): Promise<LocalDaemonInstallReport> => {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return JSON.parse(await invoke<string>('local_daemon_install_for_hub', {
+    serverUrl: target?.serverUrl ?? null,
+    token: target?.token ?? null,
+    networkId: target?.networkId ?? null,
+  })) as LocalDaemonInstallReport;
 };
 
 export type ChecklistState = 'ok' | 'missing' | 'bad';

@@ -75,6 +75,10 @@ pub struct DaemonScan {
     pub profile_exists: bool,
     pub node_id: Option<String>,
     pub hub_endpoint: Option<String>,
+    /// 本机主机名（用于在一屏创建里精准识别「这台电脑（本机）」daemon）。
+    pub hostname: Option<String>,
+    /// 本机 ~/.anet/nodes 与私有 local-daemon 目录下发现的所有 node_id（含手动 `anet daemon up` 启动的本机 daemon）。
+    pub local_daemon_ids: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -670,6 +674,93 @@ fn install_private_node(log: &mut String) -> Result<ToolInfo, String> {
     Err(format!("私有 Node 下载失败:{last_error}"))
 }
 
+/// 从当前登录态（云端/团队 Hub 或本地 Hub）构造 `LocalHubSession`。
+/// `server_url` 未传或为空时返回 `Ok(None)`，由调用方回退 `local_hub::local_daemon_session()`。
+pub fn session_from_hub_args(
+    server_url: Option<String>,
+    token: Option<String>,
+    network_id: Option<String>,
+) -> Result<Option<LocalHubSession>, String> {
+    let Some(raw_url) = server_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
+        return Err("Hub 地址不合法，必须以 http:// 或 https:// 开头".into());
+    }
+    let tok = token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少当前账号登录凭据，请重新登录后再试".to_string())?;
+    let endpoint = raw_url.trim_end_matches('/').to_string();
+    let net_id = network_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    Ok(Some(LocalHubSession {
+        endpoint,
+        token: tok,
+        network_id: net_id,
+    }))
+}
+
+fn detect_local_hostname() -> Option<String> {
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(text) = fs::read_to_string("/etc/hostname") {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    Command::new("hostname")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if s.is_empty() { None } else { Some(s) }
+        })
+}
+
+fn collect_local_daemon_ids_in(anet_nodes_dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(anet_nodes_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let cfg_path = entry.path().join("config.json");
+        let Ok(bytes) = fs::read(&cfg_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        if let Some(id) = val.get("node_id").and_then(|v| v.as_str()).map(str::trim) {
+            if !id.is_empty() && !out.iter().any(|existing| existing == id) {
+                out.push(id.to_string());
+            }
+        }
+    }
+}
+
+fn collect_local_daemon_ids(daemon_dir: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    collect_local_daemon_ids_in(&daemon_dir.join(".anet").join("nodes"), &mut ids);
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            collect_local_daemon_ids_in(&PathBuf::from(trimmed).join(".anet").join("nodes"), &mut ids);
+        }
+    }
+    ids.sort();
+    ids
+}
+
 pub fn scan(session: Option<&LocalHubSession>) -> Result<DaemonScan, String> {
     let daemon_dir = daemon_root()?;
     let supported = cfg!(any(unix, windows));
@@ -716,6 +807,8 @@ pub fn scan(session: Option<&LocalHubSession>) -> Result<DaemonScan, String> {
         profile_exists,
         node_id: if profile_exists { node_id_from_profile(LOCAL_DAEMON_NAME) } else { None },
         hub_endpoint: session.map(|s| s.endpoint.clone()),
+        hostname: detect_local_hostname(),
+        local_daemon_ids: collect_local_daemon_ids(&daemon_dir),
     })
 }
 
@@ -1363,5 +1456,37 @@ mod tests {
     fn shell_quote_escapes_single_quotes() {
         assert_eq!(shell_quote("/a/b c"), "'/a/b c'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn session_from_hub_args_validates_and_normalizes() {
+        assert!(session_from_hub_args(None, None, None).unwrap().is_none());
+        let s = session_from_hub_args(
+            Some("https://hub.example.com/".into()),
+            Some("utok_abc".into()),
+            Some("net_1".into()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(s.endpoint, "https://hub.example.com");
+        assert_eq!(s.token, "utok_abc");
+        assert_eq!(s.network_id.as_deref(), Some("net_1"));
+        assert!(session_from_hub_args(Some("ftp://bad".into()), Some("tok".into()), None).is_err());
+        assert!(session_from_hub_args(Some("https://hub.example.com".into()), Some("  ".into()), None).is_err());
+    }
+
+    #[test]
+    fn collect_local_daemon_ids_reads_and_dedupes() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = dir.path().join(".anet").join("nodes");
+        fs::create_dir_all(nodes.join("d1")).unwrap();
+        fs::create_dir_all(nodes.join("d2")).unwrap();
+        fs::create_dir_all(nodes.join("bad")).unwrap();
+        fs::write(nodes.join("d1").join("config.json"), r#"{"node_id":"n_local_a"}"#).unwrap();
+        fs::write(nodes.join("d2").join("config.json"), r#"{"node_id":"n_local_a"}"#).unwrap();
+        fs::write(nodes.join("bad").join("config.json"), "not json").unwrap();
+        let mut ids = Vec::new();
+        collect_local_daemon_ids_in(&nodes, &mut ids);
+        assert_eq!(ids, vec!["n_local_a".to_string()]);
     }
 }

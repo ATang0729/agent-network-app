@@ -1097,6 +1097,8 @@ pub fn run() {
             local_hub::delete_local_hub_data,
             local_daemon_scan,
             local_daemon_install,
+            local_daemon_scan_for_hub,
+            local_daemon_install_for_hub,
             save_download,
             tray::tray_update,
             tray::tray_panel_model,
@@ -1187,6 +1189,40 @@ async fn local_daemon_install() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(|| -> Result<String, String> {
         let session = local_hub::local_daemon_session()?
             .ok_or_else(|| "本地 Hub 还没启动或没有会话;先切到 Local workspace 让本地 Hub 运行起来".to_string())?;
+        serde_json::to_string(&local_daemon::install(&session)?).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// #5997：支持任意已登录 Hub（云端/团队/本地 Hub）的本机 daemon 扫描。
+#[tauri::command]
+fn local_daemon_scan_for_hub(
+    server_url: Option<String>,
+    token: Option<String>,
+    network_id: Option<String>,
+) -> Result<String, String> {
+    let session = match local_daemon::session_from_hub_args(server_url, token, network_id)? {
+        Some(s) => Some(s),
+        None => local_hub::local_daemon_session()?,
+    };
+    serde_json::to_string(&local_daemon::scan(session.as_ref())?).map_err(|error| error.to_string())
+}
+
+/// #5997：支持任意已登录 Hub（云端/团队/本地 Hub）的本机 daemon 一键安装/启动，放入阻塞线程池。
+#[tauri::command]
+async fn local_daemon_install_for_hub(
+    server_url: Option<String>,
+    token: Option<String>,
+    network_id: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let session = match local_daemon::session_from_hub_args(server_url, token, network_id)? {
+            Some(s) => s,
+            None => local_hub::local_daemon_session()?.ok_or_else(|| {
+                "本地 Hub 还没启动或没有会话;请先登录后再开启本机服务".to_string()
+            })?,
+        };
         serde_json::to_string(&local_daemon::install(&session)?).map_err(|error| error.to_string())
     })
     .await

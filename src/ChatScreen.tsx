@@ -173,6 +173,15 @@ import { conversationGallery, imagePreviewSurface, imageWindowPayload } from './
 import { closeImageWindowFor, openImageWindow } from './image-window';
 import { selectedTextWithin } from './message-plain-text';
 import { cleanAttachmentDebugText, hideGridImageLines, parseAttachmentRefs, parseMetaAttachmentRefs, parseMetaReplyAttachmentRefs, stripAttachmentPlaceholder } from './attachment-display';
+import {
+  applyAttachmentMetadata,
+  attachmentMetadataScope,
+  getAttachmentMetadataVersion,
+  needsAttachmentMetadata,
+  prefetchAttachmentMetadata,
+  subscribeAttachmentMetadata,
+} from './attachment-metadata';
+import { appFetch } from './app-fetch';
 import { attachmentCacheScope } from './attach-download';
 import { fullTextTitleRef } from './full-text-title';
 import ActualRecipientNotice from './ActualRecipientNotice';
@@ -273,6 +282,10 @@ interface AttachmentView {
   needsAuth?: boolean;
   mime?: string;
   size?: number;
+  /** True when extracted from plain text / markdown rather than structured Hub `meta.attachments`. */
+  fromText?: boolean;
+  /** True when parsed from a bare `/api/files/<id>` reference without a user-supplied filename. */
+  bareRef?: boolean;
   /** Local echo only: index into the item's _imgs (upload state lookup). */
   localIndex?: number;
 }
@@ -287,7 +300,7 @@ const isVideoLike = (_name?: string, mime?: string) => (mime ?? '').startsWith('
 
 const makePusher = (serverUrl: string, out: AttachmentView[]) => {
   const seen = new Set<string>();
-  return (fileId: string, name: string, mime?: string, size?: number) => {
+  return (fileId: string, name: string, mime?: string, size?: number, fromText?: boolean, bareRef?: boolean) => {
     if (seen.has(fileId)) return;
     seen.add(fileId);
     // text refs carry no mime — derive it from the extension so the
@@ -303,15 +316,23 @@ const makePusher = (serverUrl: string, out: AttachmentView[]) => {
       needsAuth: true,
       mime: resolved,
       size,
+      fromText,
+      bareRef,
     });
   };
 };
 
 // Agents reference uploads in plain text, not meta (Vincent tg 765):
-// render any /api/files/<id> mention as an openable attachment —
-// markdown [name](…/api/files/id) keeps its name, bare refs get a stub.
-const pushTextRefs = (text: string, push: (id: string, name: string, mime?: string) => void) => {
-  for (const ref of parseAttachmentRefs(text)) push(ref.fileId, ref.name, ref.mime);
+// render any same-origin /api/files/<id> mention as an openable attachment —
+// markdown [name](…/api/files/id) keeps its name, bare refs get enriched via Hub metadata (#5916).
+const pushTextRefs = (
+  text: string,
+  serverUrl: string,
+  push: (id: string, name: string, mime?: string, size?: number, fromText?: boolean, bareRef?: boolean) => void,
+) => {
+  for (const ref of parseAttachmentRefs(text, serverUrl)) {
+    push(ref.fileId, ref.name, ref.mime, ref.size, ref.fromText ?? true, ref.bareRef);
+  }
 };
 
 /** Attachments belonging to the SENT bubble: local echo, meta, content refs. */
@@ -341,7 +362,7 @@ const sentAttachmentViews = (item: ChatItem, serverUrl: string): AttachmentView[
   for (const a of parseMetaAttachmentRefs((item as any).meta_json)) {
     push(a.fileId, a.name, a.mime, a.size);
   }
-  pushTextRefs(item.content ?? '', push);
+  pushTextRefs(item.content ?? '', serverUrl, push);
   return out;
 };
 
@@ -360,7 +381,7 @@ const replyAttachmentViews = (item: ChatItem, serverUrl: string): AttachmentView
   // #1823 —— hub ≥ 0.9.0-preview.50 把回复附件放在 meta_json.reply_attachments;
   // 旧 hub 把它们并进 attachments(会画到提问者气泡),这里不去猜,只认新键。
   for (const a of parseMetaReplyAttachmentRefs((item as any).meta_json)) push(a.fileId, a.name, a.mime, a.size);
-  pushTextRefs(item.result ?? (item as any).reply ?? '', push);
+  pushTextRefs(item.result ?? (item as any).reply ?? '', serverUrl, push);
   return out;
 };
 
@@ -1343,10 +1364,26 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
   }, [appendAttachments, desktop]);
   // 图片预览(ImageViewer.tsx):同一条消息的全部图片 + 当前第几张。null = 未打开。
   // 预览层带「下载原图」(多图方格里放不下那一行)。
+  // #5916 — 裸文件引用 / 缺失扩展名附件的 Hub 元数据解析（按账号/网络严格隔离，不下载文件体）
+  const attachmentMetaScope = attachmentMetadataScope({
+    serverUrl: cfg.serverUrl,
+    token: cfg.token,
+    networkId: cfg.networkId,
+    profileId: cfg.profileId,
+  });
+  const attachmentMetaVersion = useSyncExternalStore(
+    subscribeAttachmentMetadata,
+    getAttachmentMetadataVersion,
+    getAttachmentMetadataVersion,
+  );
+  const enrichAttachments = (views: AttachmentView[]): AttachmentView[] => {
+    void attachmentMetaVersion;
+    return applyAttachmentMetadata(views, attachmentMetaScope);
+  };
   const [viewer, setViewer] = useState<ViewerState | null>(null);
   const viewerEnv = { os: Platform.OS, tauri: !!(globalThis as any).__TAURI_INTERNALS__ };
   const galleryOf = (views: AttachmentView[]): ViewerImage[] =>
-    views.map(a => viewerImageFor(a, viewerEnv)).filter((v): v is ViewerImage => !!v);
+    enrichAttachments(views).map(a => viewerImageFor(a, viewerEnv)).filter((v): v is ViewerImage => !!v);
   // 2026-09-27 Vincent:桌面端点图不再盖住整个主窗口,开独立的「图片预览」窗口(image-window.ts),
   // ←/→ 走整个会话的图片;手机端和纯网页仍是上面的全屏 ImageViewer。开窗失败 → 退回 ImageViewer。
   const openViewer = (gallery: ViewerImage[], key: string, resolvedUri?: string) => {
@@ -1383,6 +1420,32 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
     shownAccount.current = { scope: credentialScope, profileId: cfg.profileId, serverUrl: cfg.serverUrl };
     void closeImageWindowFor(previous);
   }, [credentialScope]);
+  // #5916 — 为当前会话里缺文件名/缺扩展名/缺 MIME 的同源 Hub 裸文件引用做去重元数据补齐（/direct 优先，旧 Hub 回退 HEAD）
+  useEffect(() => {
+    const targets: Array<{ fileId: string; sourceUrl?: string }> = [];
+    for (const item of messages) {
+      const views = [
+        ...(item._proactive ? [] : sentAttachmentViews(item, cfg.serverUrl)),
+        ...replyAttachmentViews(item, cfg.serverUrl),
+      ];
+      for (const v of views) {
+        if (needsAttachmentMetadata(v)) {
+          targets.push({ fileId: v.key, sourceUrl: v.uri });
+        }
+      }
+    }
+    if (!targets.length) return;
+    void prefetchAttachmentMetadata({
+      cfg: {
+        serverUrl: cfg.serverUrl,
+        token: cfg.token,
+        networkId: cfg.networkId,
+        profileId: cfg.profileId,
+      },
+      items: targets,
+      fetchImpl: appFetch,
+    });
+  }, [messages, cfg.serverUrl, cfg.token, cfg.networkId, cfg.profileId]);
   // 更像微信·round-2: 长按气泡的动作菜单(引用/删除)。null = 未打开。
   const [menuFor, setMenuFor] = useState<MessageSelection | null>(null);
   // 0.2.78 Vincent:「右键的效果和微信对齐」—— 桌面端菜单落在光标处(微信桌面端就是这样),
@@ -2116,9 +2179,10 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
     );
   };
   const renderAttachments = (views: AttachmentView[], item?: ChatItem, mine = false) => {
-    const gridViews = views.filter(gridRenderable);
+    const resolvedViews = enrichAttachments(views);
+    const gridViews = resolvedViews.filter(gridRenderable);
     // 预览里左右滑 = 这条消息的全部图片(方格 + 单图同一套)。
-    const gallery = galleryOf(views);
+    const gallery = galleryOf(resolvedViews);
     const localFile = (a: AttachmentView) => {
       if (a.isImage || a.localIndex === undefined || !item) return null;
       // A restored Hub copy is already uploaded; settled echoes can download it.
@@ -2130,7 +2194,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
         onPress={item._failed ? () => retry(item) : undefined} testID="chat-local-file-card" />;
     };
     if (gridViews.length < 2) {
-      return views.map(a => {
+      return resolvedViews.map(a => {
         const file = localFile(a);
         if (file) return file;
         const state = a.localIndex !== undefined ? item?._uploads?.[a.localIndex] : undefined;
@@ -2145,7 +2209,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
         );
       });
     }
-    const rest = views.filter(a => !gridRenderable(a));
+    const rest = resolvedViews.filter(a => !gridRenderable(a));
     return (
       <>
         <View style={styles.imageGrid} testID="chat-image-grid">
@@ -3787,7 +3851,7 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
             const replyOutgoing = outgoing && !item._proactive;
             // 微信式引用条:开头的「@作者: 文本」不进气泡,渲染成气泡下方的灰条
             const sentQuoted = parseQuoted(item.content);
-            const sentGridNames = sentAttachmentViews(item, cfg.serverUrl).filter(gridRenderable).map(a => a.name);
+            const sentGridNames = enrichAttachments(sentAttachmentViews(item, cfg.serverUrl)).filter(gridRenderable).map(a => a.name);
             const replyQuoted = parseQuoted(item.result ?? item.reply ?? '');
             // #296 —— 主动消息的附件画在回复侧;先算出来,正文占位才有东西可压。
             const replyViews = replyAttachmentViews(item, cfg.serverUrl);

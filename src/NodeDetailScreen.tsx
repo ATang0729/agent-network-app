@@ -126,7 +126,9 @@ import { useScreenKeyboardInset } from './screen-keyboard-inset';
 import { filesTreeMode, nodePageColumnMaxWidth } from './node-files-tree';
 import NodeDepartmentPicker from './NodeDepartmentPicker';
 import { DEPARTMENT_ROW_TESTID, canEditDepartments, departmentDisplayLabel, type OrgLike } from './node-department-edit';
-import { NODE_PAGE_COMPACT_WIDTH, NODE_SECTIONS, factText, headerChips, leaveNeedsConfirm, modelSectionFacts, nodePageChrome, nodePageContentWidth, nodePageScrolls, overviewFactColumns, resolveActiveSection, splitOverviewFacts, visibleNodeSections, type NodeSectionKey } from './node-page-model';
+import { NODE_PAGE_COMPACT_WIDTH, NODE_SECTIONS, factText, headerChipItems, leaveNeedsConfirm, modelSectionFacts, nodePageChrome, nodePageContentWidth, nodePageScrolls, overviewFactColumns, resolveActiveSection, splitOverviewFacts, visibleNodeSections, type NodeSectionKey } from './node-page-model';
+import { resolveRuntimeBrand, runtimeBrandTooltip } from './runtime-brand';
+import RuntimeLogo from './RuntimeLogo';
 import { useModalSafePadding } from './safe-area-runtime';
 import { withBasePadding } from './modal-safe-area';
 import { PANE_BACK_TEST_ID, paneShowsBack } from './pane-header';
@@ -652,7 +654,7 @@ export default function NodeDetailScreen({
     { label: '配置版本', value: typeof node?.config_revision === 'number' ? String(node.config_revision) : undefined },
   ];
   const { primary, secondary } = splitOverviewFacts(facts);
-  const chips = headerChips(facts);
+  const chips = headerChipItems(facts);
   const skillsCapable = (s as Session & { skills_capable?: boolean }).skills_capable === true;
   const visibleSections = visibleNodeSections({ readOnly, hasRulesTarget: !!rulesTarget, skillsCapable, permissionsAllowed: canShowPermissionSection(node) });
   const section = resolveActiveSection(activeSection, visibleSections);
@@ -805,12 +807,30 @@ export default function NodeDetailScreen({
           <DegradedBadge info={nodeDegraded(s)} testID="node-degraded" size="header" />
         </View>
         {chips.length ? (
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-            {chips.map(chip => (
-              <View key={chip} style={[localStyles.chip, { backgroundColor: colors.subtleFill }]}>
-                <Text style={{ color: colors.textSecondary, fontSize: typeScale.small }} numberOfLines={1}>{chip}</Text>
-              </View>
-            ))}
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: spacing.xs }}>
+            {chips.map(chip => {
+              const brand = chip.kind === 'engine' ? resolveRuntimeBrand(chip.value) : null;
+              if (brand) {
+                const tooltip = runtimeBrandTooltip(chip.value);
+                return (
+                  <View
+                    key={`${chip.kind}:${chip.value}`}
+                    testID={`node-detail-runtime-logo-${brand}`}
+                    accessibilityRole="image"
+                    accessibilityLabel={tooltip}
+                    {...(Platform.OS === 'web' ? ({ title: tooltip } as any) : {})}
+                    style={[localStyles.runtimeLogoChip, { backgroundColor: colors.subtleFill }]}
+                  >
+                    <RuntimeLogo brand={brand} size={14} />
+                  </View>
+                );
+              }
+              return (
+                <View key={`${chip.kind}:${chip.value}`} style={[localStyles.chip, { backgroundColor: colors.subtleFill }]}>
+                  <Text style={{ color: colors.textSecondary, fontSize: typeScale.small }} numberOfLines={1}>{chip.value}</Text>
+                </View>
+              );
+            })}
           </View>
         ) : null}
       </View>
@@ -1345,6 +1365,15 @@ const makeLocalStyles = () => StyleSheet.create({
     paddingHorizontal: spacing.sm,
     paddingVertical: 3,
     maxWidth: 260,
+  },
+  runtimeLogoChip: {
+    borderRadius: radius.pill,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 3,
+    minHeight: 22,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   rail: {
     width: ds(200),

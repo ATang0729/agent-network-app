@@ -5,6 +5,13 @@
 export const BUNDLED_RELEASE_BODY: string = [
   "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.",
   "",
+  "What's new in 0.2.659:",
+  "- 修复：聊天里的裸文件引用不再显示成「文件 xxxx…」，自动补齐原文件名、类型/扩展名与大小；图片直接显示缩略图与「下载原图」。",
+  "- 修复：计划运行结果里的附件也走同一套元数据解析，不再退化成无后缀文件名。",
+  "- 改进：文件元数据只向当前 Hub 同源地址请求；外站链接零请求、零 token；切账号 / 切网络 / 登出清空缓存。旧 Hub 走同源 HEAD 兜底，不下载文件本体。",
+  "- 重新设计：手机端 Daemon / 宿主机设置页改为 Inset Grouped 圆角卡片分组，统一行高、分割线与主副文层级；顶栏改为返回 + 单行标题，消除截断与重复“设置”。桌面 split 布局保持不变。",
+  "- 修复：过程面板的停止按钮与输入栏停止共用同一条远程打断通道。",
+  "",
   "What's new in 0.2.658:",
   "- 新增：桌面端支持「本机」节点——同一台电脑上的节点可直接查看运行日志、规则、技能和项目文件；文件列表会隐藏 config.json、secrets.env、vault-grants.json、local-ipc.json 等凭据。",
   "- 新增：桌面端「一屏创建本机节点」——点「+」→ 回车即可在本机启动并进入聊天；支持原生目录选择与一键拉起本机 daemon。",

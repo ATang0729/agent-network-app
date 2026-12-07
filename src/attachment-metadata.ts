@@ -262,15 +262,9 @@ export async function fetchAttachmentMetadata(opts: {
     } else if (res.status === 401 || res.status === 403) {
       try { await res.body?.cancel?.(); } catch { /* ignore */ }
       return { fileId: cleanId, source: 'miss', notFound: true, resolvedAt: now() };
-    } else if (res.status === 404 && ct.includes('application/json')) {
-      const body: any = await res.json().catch(() => null);
-      if (body && body.error === 'not_found') {
-        return { fileId: cleanId, source: 'miss', notFound: true, resolvedAt: now() };
-      }
-      shouldFallbackToHead = true;
     } else {
       try { await res.body?.cancel?.(); } catch { /* ignore */ }
-      // 400 (老 Hub 把 `<id>/direct` 判 bad_file_id) / 404 (非 JSON) / 405 / 501 等回退 HEAD
+      // 400 (老 Hub 把 `<id>/direct` 判 bad_file_id) / 404 (含通用 JSON `{error:"not_found"}`，旧 Hub 无 `/direct` 路由) / 405 / 501 / 302 均回退同源 HEAD（绝不回落 GET 文件体）
       shouldFallbackToHead = res.status === 400 || res.status === 404 || res.status === 405 || res.status === 501 || res.status === 302;
     }
   } catch {

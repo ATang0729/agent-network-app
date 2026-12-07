@@ -146,8 +146,122 @@ async function main(): Promise<void> {
     assert.equal(requests[1].redirect, 'manual');
   });
 
-  await test('真 404 (not_found) 与 401/403 在 /direct 阶段立即终止，不发多余 HEAD', async () => {
-    for (const [status, body] of [[404, { ok: false, error: 'not_found' }], [401, { ok: false, error: 'unauthorized' }]] as const) {
+  await test('旧 Hub /direct 返回通用 404 {error:"not_found"} + HEAD 返回 200 时继续走 HEAD 兜底恢复原名或按 MIME 补后缀', async () => {
+    // 子用例 A：HEAD 带 Content-Disposition 中文原名
+    {
+      const requests: Array<{ url: string; method: string; redirect?: RequestRedirect }> = [];
+      const meta = await fetchAttachmentMetadata({
+        serverUrl: HUB,
+        token: CFG_A.token,
+        fileId: '404head0011223344',
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          const method = init?.method ?? 'GET';
+          requests.push({ url, method, redirect: init?.redirect });
+          if (url.endsWith('/direct')) {
+            return jsonResponse({ error: 'not_found' }, 404);
+          }
+          if (method === 'HEAD' && url === `${HUB}/api/files/404head0011223344`) {
+            return new Response(null, {
+              status: 200,
+              headers: {
+                'content-type': 'application/octet-stream',
+                'content-length': '8192',
+                'content-disposition': `attachment; filename="fallback.pptx"; filename*=UTF-8''${encodeURIComponent('旧Hub方案.pptx')}`,
+              },
+            });
+          }
+          throw new Error(`must never GET file body: ${method} ${url}`);
+        },
+      });
+      assert.ok(meta);
+      assert.equal(meta.source, 'head');
+      assert.equal(meta.name, '旧Hub方案.pptx');
+      assert.equal(meta.mime, 'application/vnd.openxmlformats-officedocument.presentationml.presentation');
+      assert.equal(meta.size, 8192);
+      assert.deepEqual(requests.map(r => r.method), ['GET', 'HEAD']);
+      assert.equal(requests[1].redirect, 'manual');
+    }
+
+    // 子用例 B：HEAD 无 Content-Disposition 仅带 Content-Type → 恢复 MIME 与大小，合并后按 MIME 补齐扩展名（文件.pdf）
+    {
+      const requests: Array<{ url: string; method: string; redirect?: RequestRedirect }> = [];
+      const meta = await fetchAttachmentMetadata({
+        serverUrl: HUB,
+        token: CFG_A.token,
+        fileId: '404head5566778899',
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          const method = init?.method ?? 'GET';
+          requests.push({ url, method, redirect: init?.redirect });
+          if (url.endsWith('/direct')) {
+            return jsonResponse({ ok: false, error: 'not_found' }, 404);
+          }
+          if (method === 'HEAD' && url === `${HUB}/api/files/404head5566778899`) {
+            return new Response(null, {
+              status: 200,
+              headers: {
+                'content-type': 'application/pdf',
+                'content-length': '4096',
+              },
+            });
+          }
+          throw new Error(`must never GET file body: ${method} ${url}`);
+        },
+      });
+      assert.ok(meta);
+      assert.equal(meta.source, 'head');
+      assert.equal(meta.name, undefined);
+      assert.equal(meta.mime, 'application/pdf');
+      assert.equal(meta.size, 4096);
+      assert.deepEqual(requests.map(r => r.method), ['GET', 'HEAD']);
+      assert.equal(requests[1].redirect, 'manual');
+
+      const merged = mergeAttachmentWithMetadata(makeBareView('404head5566778899'), meta);
+      assert.match(merged.name, /\.pdf$/i);
+      assert.equal(filePresentation(merged.name, merged.mime).badge, 'PDF');
+    }
+  });
+
+  await test('/direct 返回 404 {error:"not_found"} + HEAD 同样返回 404 时干净落入负缓存终态，绝不发 GET 文件体', async () => {
+    const requests: Array<{ url: string; method: string; redirect?: RequestRedirect }> = [];
+    const fetcher: MetadataFetchLike = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      requests.push({ url, method, redirect: init?.redirect });
+      if (url.endsWith('/direct')) {
+        return jsonResponse({ ok: false, error: 'not_found' }, 404);
+      }
+      if (method === 'HEAD' && url === `${HUB}/api/files/deadbeef12345678`) {
+        return jsonResponse({ ok: false, error: 'not_found' }, 404);
+      }
+      throw new Error(`must never GET file body: ${method} ${url}`);
+    };
+
+    const meta = await ensureAttachmentMetadata({
+      cfg: CFG_A,
+      fileId: 'deadbeef12345678',
+      fetchImpl: fetcher,
+    });
+    assert.ok(meta);
+    assert.equal(meta.source, 'miss');
+    assert.equal(meta.notFound, true);
+    assert.deepEqual(requests.map(r => r.method), ['GET', 'HEAD']);
+    assert.equal(requests[1].redirect, 'manual');
+
+    // 命中负缓存后二次查询不再发任何请求
+    const cachedMiss = await ensureAttachmentMetadata({
+      cfg: CFG_A,
+      fileId: 'deadbeef12345678',
+      fetchImpl: fetcher,
+    });
+    assert.equal(cachedMiss?.source, 'miss');
+    assert.equal(cachedMiss?.notFound, true);
+    assert.equal(requests.length, 2);
+  });
+
+  await test('401/403 在 /direct 阶段立即终止，不发多余 HEAD', async () => {
+    for (const [status, body] of [[401, { ok: false, error: 'unauthorized' }], [403, { ok: false, error: 'forbidden' }]] as const) {
       let calls = 0;
       const meta = await fetchAttachmentMetadata({
         serverUrl: HUB,

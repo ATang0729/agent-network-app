@@ -116,14 +116,16 @@ export interface RunAttachment {
   needsAuth: true;
   mime?: string;
   size?: number;
+  fromText?: boolean;
+  bareRef?: boolean;
 }
 
-/** 节点回复里的附件 —— 与聊天 replyAttachmentViews 同源:meta_json.reply_attachments + 正文 /api/files 链接。 */
+/** 节点回复里的附件 —— 与聊天 replyAttachmentViews 同源:meta_json.reply_attachments + 正文同源 /api/files 链接。 */
 export function runReplyAttachments(task: Pick<HubTask, 'result' | 'meta_json'> | null | undefined, serverUrl: string): RunAttachment[] {
   if (!task) return [];
   const out: RunAttachment[] = [];
   const seen = new Set<string>();
-  const push = (fileId: string, name: string, mime?: string, size?: number) => {
+  const push = (fileId: string, name: string, mime?: string, size?: number, fromText?: boolean, bareRef?: boolean) => {
     if (seen.has(fileId)) return;
     seen.add(fileId);
     const resolved = mime ?? mimeFromName(name);
@@ -137,9 +139,11 @@ export function runReplyAttachments(task: Pick<HubTask, 'result' | 'meta_json'> 
       needsAuth: true,
       mime: resolved,
       size,
+      fromText,
+      bareRef,
     });
   };
   for (const a of parseMetaReplyAttachmentRefs(task.meta_json)) push(a.fileId, a.name, a.mime, a.size);
-  for (const a of parseAttachmentRefs(task.result ?? '')) push(a.fileId, a.name, a.mime);
+  for (const a of parseAttachmentRefs(task.result ?? '', serverUrl)) push(a.fileId, a.name, a.mime, a.size, a.fromText ?? true, a.bareRef);
   return out;
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { ActivityIndicator, Platform, Pressable, StyleSheet, View } from 'react-native';
 import { Text } from './ui-text';
 import type { HubConfig, HubScheduledRun, HubTask } from './api';
@@ -13,6 +13,15 @@ import { openGallery, viewerImageFor, type ViewerImage, type ViewerState } from 
 import { attachmentCacheScope } from './attach-download';
 import { hasHarmonyFileBridge } from './harmony-bridge';
 import { cleanAttachmentDebugText } from './attachment-display';
+import {
+  applyAttachmentMetadata,
+  attachmentMetadataScope,
+  getAttachmentMetadataVersion,
+  needsAttachmentMetadata,
+  prefetchAttachmentMetadata,
+  subscribeAttachmentMetadata,
+} from './attachment-metadata';
+import { appFetch } from './app-fetch';
 import { runDisplay, runFailureText, runReplyAttachments, type RunAttachment } from './schedule-run-result';
 import { colors, radius, spacing, type as fontSize, weight } from './theme';
 
@@ -31,7 +40,38 @@ export default function ScheduleRunResult({ cfg, run, state, onRetry, onOpenChat
   const task = state?.task ?? null;
   const display = runDisplay(run, task);
   const failure = runFailureText(run, task);
-  const attachments = useMemo(() => runReplyAttachments(task, cfg.serverUrl), [task, cfg.serverUrl]);
+  const rawAttachments = useMemo(() => runReplyAttachments(task, cfg.serverUrl), [task, cfg.serverUrl]);
+  const metaScope = attachmentMetadataScope({
+    serverUrl: cfg.serverUrl,
+    token: cfg.token,
+    networkId: cfg.networkId,
+    profileId: cfg.profileId,
+  });
+  const metaVersion = useSyncExternalStore(
+    subscribeAttachmentMetadata,
+    getAttachmentMetadataVersion,
+    getAttachmentMetadataVersion,
+  );
+  const attachments = useMemo(() => {
+    void metaVersion;
+    return applyAttachmentMetadata(rawAttachments, metaScope);
+  }, [rawAttachments, metaScope, metaVersion]);
+  useEffect(() => {
+    const targets = rawAttachments
+      .filter(needsAttachmentMetadata)
+      .map(a => ({ fileId: a.key, sourceUrl: a.uri }));
+    if (!targets.length) return;
+    void prefetchAttachmentMetadata({
+      cfg: {
+        serverUrl: cfg.serverUrl,
+        token: cfg.token,
+        networkId: cfg.networkId,
+        profileId: cfg.profileId,
+      },
+      items: targets,
+      fetchImpl: appFetch,
+    });
+  }, [rawAttachments, cfg.serverUrl, cfg.token, cfg.networkId, cfg.profileId]);
   const reply = cleanAttachmentDebugText(task?.result ?? task?.reply ?? '');
   // 预览随凭据/Hub 切换关掉(与聊天同一条边界):旧凭据取到的图不留在屏上。
   const [viewer, setViewer] = useState<ViewerState | null>(null);

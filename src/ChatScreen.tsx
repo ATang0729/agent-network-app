@@ -2887,7 +2887,12 @@ export default function ChatScreen({ cfg: accountCfg, alias, networkId, onBack, 
       return () => { live = false; };
     }
     const wanted = wantedNodeId;
-    if (!wanted) { setSwitchState({ kind: 'unsupported', message: t('chat.forkNoNodeId') }); return () => { live = false; }; }
+    // 没有 node_id 的会话换模型必须拒绝：按 alias 或其它节点兜底会把别人的模型写进来。
+    // 但「查看」不能跟着一起失败 —— 面板会给一张只读卡，显示会话上报的模型和原因。
+    if (!wanted) {
+      setSwitchState({ kind: 'unsupported', message: t('chat.modelPicker.nodeUnregistered') });
+      return () => { live = false; };
+    }
     (async () => {
       try {
         const { nodes } = await fetchHubNodes(cfg);

@@ -577,6 +577,35 @@ export default function ComposerModelPalette({ cfg, node, targetError, onRetryTa
     return () => { alive = false; clearInterval(timer); };
   }, [pendingVariant, node?.node_id]);
 
+  // 2026-12-07 —— 旧版 dsh-anet 插件上报的会话没有 node_id：换模型本来就要拒绝（不能拿 alias 或别的节点
+  // 顶替，会把 A 节点的模型写进 B 节点），但「查看」不该只剩一段红字。这里给一张只读卡：会话上报的模型
+  // + 不能切的原因，不查目录、不猜节点。
+  if (!node) {
+    return (
+      <View style={styles.card} testID="composer-model-sheet">
+        <View style={styles.searchBar} testID="model-palette-unlinked">
+          <Ionicons name="cube-outline" size={16} color={colors.textMuted} />
+          <Text style={styles.searchInput} numberOfLines={1} testID="model-palette-unlinked-model">
+            {currentModel || t('chat.modelUnknown')}
+          </Text>
+          <Pressable
+            testID="model-palette-close"
+            accessibilityRole="button"
+            accessibilityLabel={t('chat.modelPicker.close')}
+            hitSlop={8}
+            onPress={() => closeRef.current()}
+            style={{ marginLeft: 8, padding: 2 }}
+          >
+            <Ionicons name="close" size={18} color={colors.textMuted} />
+          </Pressable>
+        </View>
+        <Text style={styles.source} testID="model-palette-unlinked-note">
+          {t('chat.modelPicker.nodeUnregistered')}
+        </Text>
+      </View>
+    );
+  }
+
   // admin 2026-11-13（营销神明等 claude-code 节点截图）：不是 OpenCode V2 的节点在聊天里切不了模型，
   // 以前照样弹出整个搜索面板，再给一段红字「不是 OpenCode V2」。现在只给一张说明卡：当前模型 + 原因，
   // 不出搜索框 / 列表 / 档位 / agent。

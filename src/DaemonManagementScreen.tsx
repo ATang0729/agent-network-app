@@ -36,7 +36,11 @@ import {
 import {
   actionReason,
   createAction,
+  daemonHeaderShowsDesktopActions,
   daemonMgmtLayout,
+  daemonMobileSectionScopeKey,
+  daemonMobileSectionTitleKey,
+  daemonMobileSummaryMeta,
   daemonPresence,
   isDaemonOffline,
   daemonNodeOf,
@@ -52,17 +56,18 @@ import {
   stackShowsSection,
   statusLabel,
   statusView,
+  type DaemonSectionId,
   type MgmtAction,
   type NodeActionId,
 } from './daemon-management';
-import { colors, onThemeChange, radius, spacing, statusColor, type, weight } from './theme';
-import { buttonStyle, buttonTextStyle } from './elevation';
+import { colors, onThemeChange, radius, spacing, statusColor, themeMode, type, weight } from './theme';
+import { buttonStyle, buttonTextStyle, elevated } from './elevation';
 import { nodeActionVisual, type NodeActionTone } from './node-action-visual';
 import { usePoll } from './usePoll';
 import { PANE_BACK_TEST_ID } from './pane-header';
 import { pointerUi } from './pointer-ui';
 import DialogFrame from './DialogFrame';
-import { SettingsGroup, SettingsRow } from './settings-kit';
+import { SETTINGS_GUTTER, SETTINGS_ROW_PAD_X, SettingsGroup, SettingsRow } from './settings-kit';
 import { canOpenDaemonSettingsWindow, openDaemonSettingsWindow } from './daemon-settings-window';
 import CloneNodeDialog, { CloneNodeButton } from './CloneNodeDialog';
 import { cloneNoticeMessage } from './node-clone';
@@ -92,7 +97,7 @@ const NODE_TONE: Record<NodeActionId, NodeActionTone> = {
   delete: 'danger',
 };
 
-type DaemonSection = 'overview' | 'nodes' | PendingTab;
+type DaemonSection = DaemonSectionId;
 
 const INTEGRATION_TITLE: Record<PendingTab, string> = {
   skills: 'server.pendingTitle.skills',
@@ -196,14 +201,37 @@ export default function DaemonManagementScreen({
     statusView(daemonSession, daemon?.lifecycle_state),
     lookup.kind === 'ready' ? lookup.daemon?.online : undefined,
   );
+  const hostName = daemon?.hostname?.trim() || (lookup.kind === 'ready' ? lookup.daemon?.hostname?.trim() : '') || '';
+  const daemonVer = daemonSession?.version?.trim() || '';
   const subtitle = [
     t('daemon.mgmt.kicker'),
     daemonStatus.kind === 'reported' ? daemonStatus.text : '',
-    daemon?.hostname?.trim() || (lookup.kind === 'ready' ? lookup.daemon?.hostname?.trim() : '') || '',
+    hostName,
   ].filter(Boolean).join(' · ');
 
   const openDomainSettings = useCallback(() => setSection('skills'), [setSection]);
   const domainSettingsActive = section !== 'nodes';
+  const desktopHeaderActions = daemonHeaderShowsDesktopActions(layout);
+  const mobileInSection = layout === 'stack' && !menuOpen;
+  const mobileSectionTitle = section === 'nodes'
+    ? t('daemon.mgmt.nodesCount', { count: rows.length })
+    : t(daemonMobileSectionTitleKey(section));
+  const mobileSectionScope = `${alias} · ${t(daemonMobileSectionScopeKey(section))}`;
+  const isDark = themeMode() === 'dark';
+  const mobileStatusText = daemonStatus.online === true
+    ? t('daemon.mobile.statusOnline')
+    : daemonStatus.online === false
+      ? t('daemon.mobile.statusOffline')
+      : t('daemon.mobile.statusUnknown');
+  const mobileStatusColor = daemonStatus.online === true ? colors.running : colors.textMuted;
+  const mobileStatusBg = daemonStatus.online === true
+    ? `${colors.running}${isDark ? '24' : '16'}`
+    : colors.subtleFill;
+  const mobileSummaryMeta = daemonMobileSummaryMeta({
+    hostname: hostName,
+    version: daemonVer,
+    managedCount: rows.length,
+  }).join(' · ');
 
   const run = async (id: NodeActionId) => {
     if (!selected || busy) return;
@@ -221,7 +249,7 @@ export default function DaemonManagementScreen({
     void load();
   };
 
-  const header = (
+  const header = desktopHeaderActions ? (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, paddingHorizontal: spacing.lg, paddingVertical: spacing.md, borderBottomWidth: 1, borderBottomColor: colors.border }}>
       {showBack ? (
         <Pressable
@@ -304,6 +332,70 @@ export default function DaemonManagementScreen({
         </Pressable>
       ) : null}
     </View>
+  ) : (
+    <View testID="daemon-mobile-header" style={screenStyles.mobileHeader}>
+      {mobileInSection ? (
+        <Pressable
+          testID="daemon-section-menu-back"
+          onPress={() => setMenuOpen(true)}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel={t('daemon.mgmt.backToMenu')}
+          style={({ pressed, hovered }: any) => [
+            screenStyles.mobileHeaderBtn,
+            { backgroundColor: pressed ? colors.rowActive : hovered ? colors.rowHover : 'transparent' },
+          ]}
+        >
+          <Ionicons name="chevron-back" size={20} color={colors.text} />
+        </Pressable>
+      ) : showBack ? (
+        <Pressable
+          testID={PANE_BACK_TEST_ID}
+          onPress={onBack}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel={t('chat.back')}
+          style={({ pressed, hovered }: any) => [
+            screenStyles.mobileHeaderBtn,
+            { backgroundColor: pressed ? colors.rowActive : hovered ? colors.rowHover : 'transparent' },
+          ]}
+        >
+          <Ionicons name="chevron-back" size={20} color={colors.text} />
+        </Pressable>
+      ) : null}
+      {!mobileInSection && !desktop && onToggleListPane ? (
+        <ListPaneToggleButton
+          testID="daemon-toggle-list-pane"
+          collapsed={listPaneCollapsed}
+          onPress={onToggleListPane}
+        />
+      ) : null}
+      <View style={screenStyles.mobileHeaderTitleWrap}>
+        <Text style={screenStyles.mobileHeaderTitle} numberOfLines={1} testID="daemon-mobile-header-title">
+          {mobileInSection ? mobileSectionTitle : alias}
+        </Text>
+        {mobileInSection ? (
+          <Text style={screenStyles.mobileHeaderScope} numberOfLines={1} testID="daemon-mobile-header-scope">
+            {mobileSectionScope}
+          </Text>
+        ) : null}
+      </View>
+      {onOpenLogs ? (
+        <Pressable
+          testID="daemon-mgmt-logs"
+          accessibilityRole="button"
+          accessibilityLabel={t('daemon.mgmt.logs')}
+          onPress={onOpenLogs}
+          hitSlop={6}
+          style={({ pressed, hovered }: any) => [
+            screenStyles.mobileHeaderBtn,
+            { backgroundColor: pressed ? colors.rowActive : hovered ? colors.rowHover : 'transparent' },
+          ]}
+        >
+          <Ionicons name="document-text-outline" size={19} color={colors.textSecondary} />
+        </Pressable>
+      ) : null}
+    </View>
   );
 
   if (nodes === null && !failed) {
@@ -334,25 +426,27 @@ export default function DaemonManagementScreen({
 
   const daemonActions = (
     <View style={{ gap: spacing.sm }}>
-      <SettingsGroup testID="daemon-mgmt-settings-card" title={t('daemon.mgmt.settingsSection')}>
-        <SettingsRow
-          testID="daemon-mgmt-settings-node"
-          icon="settings-outline"
-          label={t('daemon.mgmt.nodeSettings')}
-          subtitle={`${t('daemon.mgmt.levelNode')} · ${t('daemon.mgmt.nodeSettingsHint')}`}
-          value={t('daemon.mgmt.levelNode')}
-          onPress={onOpenNodeSettings}
-          disabled={!onOpenNodeSettings}
-        />
-        <SettingsRow
-          testID="daemon-mgmt-settings-domain"
-          icon="layers-outline"
-          label={t('daemon.mgmt.domainSettings')}
-          subtitle={`${t('daemon.mgmt.levelDomain')} · ${t('daemon.mgmt.domainSettingsHint')}`}
-          value={t('daemon.mgmt.levelDomain')}
-          onPress={openDomainSettings}
-        />
-      </SettingsGroup>
+      <View style={layout === 'stack' ? screenStyles.mobileBleedGroup : undefined}>
+        <SettingsGroup testID="daemon-mgmt-settings-card" title={layout === 'stack' ? t('daemon.mobile.groupConfig') : t('daemon.mgmt.settingsSection')}>
+          <SettingsRow
+            testID="daemon-mgmt-settings-node"
+            icon="settings-outline"
+            label={layout === 'stack' ? t('daemon.mobile.nodeSettings') : t('daemon.mgmt.nodeSettings')}
+            subtitle={layout === 'stack' ? t('daemon.mobile.nodeSettingsHint') : `${t('daemon.mgmt.levelNode')} · ${t('daemon.mgmt.nodeSettingsHint')}`}
+            value={layout === 'stack' ? undefined : t('daemon.mgmt.levelNode')}
+            onPress={onOpenNodeSettings}
+            disabled={!onOpenNodeSettings}
+          />
+          <SettingsRow
+            testID="daemon-mgmt-settings-domain"
+            icon="layers-outline"
+            label={layout === 'stack' ? t('daemon.mobile.hostSettings') : t('daemon.mgmt.domainSettings')}
+            subtitle={layout === 'stack' ? t('daemon.mobile.hostSettingsHint') : `${t('daemon.mgmt.levelDomain')} · ${t('daemon.mgmt.domainSettingsHint')}`}
+            value={layout === 'stack' ? undefined : t('daemon.mgmt.levelDomain')}
+            onPress={openDomainSettings}
+          />
+        </SettingsGroup>
+      </View>
       <Text style={{ color: colors.textSecondary, fontSize: type.body, lineHeight: 20 }}>{t('daemon.mgmt.intro')}</Text>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, alignItems: 'center' }}>
         <MgmtButton testID="daemon-mgmt-create" action={create} busy={busy} onPress={() => { if (lookup.kind === 'ready' && lookup.daemon && onCreate) onCreate(lookup.daemon); }} />
@@ -495,6 +589,117 @@ export default function DaemonManagementScreen({
     </View>
   );
 
+  const mobileMenu = (
+    <View testID="daemon-mobile-menu">
+      <View testID="daemon-mobile-summary-card" style={screenStyles.mobileSummaryWrap}>
+        <Pressable
+          testID="daemon-section-overview"
+          accessibilityRole="button"
+          accessibilityLabel={t('daemon.mobile.overviewTitle')}
+          onPress={() => setSection('overview')}
+          style={({ pressed }) => [screenStyles.mobileSummaryCard, pressed && screenStyles.mobileSummaryCardPressed]}
+        >
+          <View style={screenStyles.mobileSummaryTop}>
+            <View style={screenStyles.mobileSummaryIcon}>
+              <Ionicons name="server-outline" size={20} color={colors.accent} />
+            </View>
+            <View style={screenStyles.mobileSummaryCopy}>
+              <View style={screenStyles.mobileSummaryNameRow}>
+                <Text style={screenStyles.mobileSummaryName} numberOfLines={1}>{alias}</Text>
+                <View style={[screenStyles.mobileStatusPill, { backgroundColor: mobileStatusBg }]} testID="daemon-mobile-status-pill">
+                  <View style={[screenStyles.mobileStatusDot, { backgroundColor: mobileStatusColor }]} />
+                  <Text style={[screenStyles.mobileStatusText, { color: mobileStatusColor }]} numberOfLines={1}>{mobileStatusText}</Text>
+                </View>
+              </View>
+              <Text style={screenStyles.mobileSummaryMeta} numberOfLines={1}>{mobileSummaryMeta}</Text>
+            </View>
+            <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+          </View>
+          <View style={screenStyles.mobileSummaryDivider} />
+          <View style={screenStyles.mobileSummaryFoot}>
+            <Text style={screenStyles.mobileSummaryFootTitle} numberOfLines={1}>{t('daemon.mobile.overviewTitle')}</Text>
+            <Text style={screenStyles.mobileSummaryFootHint} numberOfLines={1}>{t('daemon.mobile.overviewHint')}</Text>
+          </View>
+        </Pressable>
+      </View>
+
+      <SettingsGroup testID="daemon-mobile-group-runtime" title={t('daemon.mobile.groupRuntime')}>
+        <SettingsRow
+          testID="daemon-section-nodes"
+          icon="git-network-outline"
+          label={t('daemon.mobile.managedNodes')}
+          subtitle={t('daemon.mobile.managedNodesHint')}
+          value={String(rows.length)}
+          onPress={() => setSection('nodes')}
+        />
+        {onOpenLogs ? (
+          <SettingsRow
+            testID="daemon-mobile-logs-row"
+            icon="document-text-outline"
+            label={t('daemon.mgmt.logs')}
+            subtitle={t('daemon.mobile.logsHint')}
+            onPress={onOpenLogs}
+          />
+        ) : null}
+      </SettingsGroup>
+
+      <SettingsGroup testID="daemon-mobile-group-config" title={t('daemon.mobile.groupConfig')}>
+        <SettingsRow
+          testID="daemon-section-node-settings"
+          icon="settings-outline"
+          label={t('daemon.mobile.nodeSettings')}
+          subtitle={t('daemon.mobile.nodeSettingsHint')}
+          onPress={onOpenNodeSettings}
+          disabled={!onOpenNodeSettings}
+        />
+        <SettingsRow
+          testID="daemon-section-domain-settings"
+          icon="layers-outline"
+          label={t('daemon.mobile.hostSettings')}
+          subtitle={t('daemon.mobile.hostSettingsHint')}
+          onPress={openDomainSettings}
+        />
+      </SettingsGroup>
+
+      <View style={screenStyles.mobileIntegrationsWrap}>
+        <Text style={screenStyles.mobileGroupTitle} testID="daemon-integrations-label">{t('daemon.mobile.groupIntegrations')}</Text>
+        <View style={screenStyles.mobileIntegrationsCard} testID="daemon-section-tabs">
+          <SettingsRow
+            testID="daemon-section-tabs-skills"
+            icon="extension-puzzle-outline"
+            label={t('daemon.mobile.tab.skills')}
+            subtitle={t('daemon.mobile.tab.skillsHint')}
+            onPress={() => setSection('skills')}
+          />
+          <View style={screenStyles.mobileInsetSeparator} />
+          <SettingsRow
+            testID="daemon-section-tabs-tokens"
+            icon="key-outline"
+            label={t('daemon.mobile.tab.tokens')}
+            subtitle={t('daemon.mobile.tab.tokensHint')}
+            onPress={() => setSection('tokens')}
+          />
+          <View style={screenStyles.mobileInsetSeparator} />
+          <SettingsRow
+            testID="daemon-section-tabs-provider"
+            icon="cube-outline"
+            label={t('daemon.mobile.tab.provider')}
+            subtitle={t('daemon.mobile.tab.providerHint')}
+            onPress={() => setSection('provider')}
+          />
+          <View style={screenStyles.mobileInsetSeparator} />
+          <SettingsRow
+            testID="daemon-section-tabs-runtime"
+            icon="terminal-outline"
+            label={t('daemon.mobile.tab.runtime')}
+            subtitle={t('daemon.mobile.tab.runtimeHint')}
+            onPress={() => setSection('runtime')}
+          />
+        </View>
+      </View>
+    </View>
+  );
+
   const overviewPage = (
     <DaemonOverviewSection
       cfg={cfg}
@@ -511,16 +716,20 @@ export default function DaemonManagementScreen({
   );
 
   const nodesPage = (
-    <ScrollView style={screenStyles.content} contentContainerStyle={screenStyles.contentInner} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} />}>
+    <ScrollView
+      style={screenStyles.content}
+      contentContainerStyle={[screenStyles.contentInner, layout === 'stack' && screenStyles.contentInnerStack]}
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} />}
+    >
       <View style={screenStyles.pageHeading}>
-        <Text style={screenStyles.pageTitle}>{t('daemon.mgmt.nodesCount', { count: rows.length })}</Text>
+        {layout === 'split' ? <Text style={screenStyles.pageTitle}>{t('daemon.mgmt.nodesCount', { count: rows.length })}</Text> : null}
         {daemonActions}
       </View>
       <View style={[screenStyles.nodeGrid, layout === 'stack' && screenStyles.nodeGridStack]}>
-        <PendingPanelCard testID="daemon-managed-list" style={screenStyles.nodeList}>
+        <PendingPanelCard testID="daemon-managed-list" style={layout === 'stack' ? screenStyles.nodeListStack : screenStyles.nodeList}>
           {list}
         </PendingPanelCard>
-        <PendingPanelCard testID="daemon-managed-detail" style={screenStyles.nodeDetail}>
+        <PendingPanelCard testID="daemon-managed-detail" style={layout === 'stack' ? screenStyles.nodeDetailStack : screenStyles.nodeDetail}>
           {detail}
         </PendingPanelCard>
       </View>
@@ -567,25 +776,20 @@ export default function DaemonManagementScreen({
   ) : null;
 
   return (
-    <View testID="daemon-management" style={{ flex: 1, backgroundColor: colors.bg }} onLayout={event => setWidth(event.nativeEvent.layout.width)}>
+    <View testID="daemon-management" style={{ flex: 1, backgroundColor: layout === 'stack' && menuOpen ? colors.groupedBg : colors.bg }} onLayout={event => setWidth(event.nativeEvent.layout.width)}>
       {header}
       {stackShowsMenu(layout, menuOpen) ? (
-        <ScrollView testID="daemon-section-menu" style={{ flex: 1 }}>{sectionNav}</ScrollView>
+        <ScrollView
+          testID="daemon-section-menu"
+          style={{ flex: 1, backgroundColor: colors.groupedBg }}
+          contentContainerStyle={screenStyles.mobileMenuContent}
+          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} />}
+        >
+          {mobileMenu}
+        </ScrollView>
       ) : (
         <View style={[screenStyles.body, layout === 'stack' && screenStyles.bodyStack]}>
-          {layout === 'stack' ? (
-            <Pressable
-              testID="daemon-section-menu-back"
-              accessibilityRole="button"
-              accessibilityLabel={t('daemon.mgmt.backToMenu')}
-              onPress={() => setMenuOpen(true)}
-              hitSlop={8}
-              style={({ pressed }) => [{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, paddingHorizontal: spacing.lg, paddingVertical: spacing.sm, borderBottomWidth: 1, borderBottomColor: colors.border }, pressed && { opacity: 0.6 }]}
-            >
-              <Ionicons name="chevron-back" size={16} color={colors.accent} />
-              <Text style={{ color: colors.accent, fontSize: type.body }}>{t('daemon.mgmt.backToMenu')}</Text>
-            </Pressable>
-          ) : sectionNav}
+          {layout === 'stack' ? null : sectionNav}
           {stackShowsSection(layout, menuOpen) ? (section === 'overview' ? overviewPage : section === 'nodes' ? nodesPage : integrationPage) : null}
         </View>
       )}
@@ -851,12 +1055,168 @@ const makeScreenStyles = () =>
     sectionItemLevel: { color: colors.accent, fontWeight: weight.strong },
     content: { flex: 1, minWidth: 0 },
     contentInner: { width: '100%', padding: spacing.xl, paddingBottom: spacing.xl * 2, gap: spacing.lg },
+    contentInnerStack: { padding: spacing.lg, paddingBottom: spacing.xl * 2, gap: spacing.md },
+    mobileHeader: {
+      minHeight: 54,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: spacing.sm,
+      paddingHorizontal: spacing.md,
+      paddingVertical: spacing.sm,
+      backgroundColor: colors.card,
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: colors.border,
+    },
+    mobileHeaderBtn: {
+      width: 34,
+      height: 34,
+      borderRadius: radius.item,
+      alignItems: 'center',
+      justifyContent: 'center',
+      flexShrink: 0,
+    },
+    mobileHeaderTitleWrap: {
+      flex: 1,
+      minWidth: 0,
+      gap: 1,
+    },
+    mobileHeaderTitle: {
+      color: colors.text,
+      fontSize: type.title,
+      fontWeight: weight.strong,
+    },
+    mobileHeaderScope: {
+      color: colors.textMuted,
+      fontSize: type.caption,
+    },
+    mobileMenuContent: {
+      paddingTop: spacing.md,
+      paddingBottom: spacing.xl * 2,
+    },
+    mobileSummaryWrap: {
+      marginHorizontal: SETTINGS_GUTTER,
+    },
+    mobileSummaryCard: {
+      borderRadius: radius.surface,
+      backgroundColor: colors.groupedRow,
+      paddingHorizontal: SETTINGS_ROW_PAD_X,
+      paddingVertical: spacing.md + 2,
+      overflow: 'hidden',
+      ...elevated('raised'),
+    },
+    mobileSummaryCardPressed: {
+      backgroundColor: colors.groupedRowPressed,
+    },
+    mobileSummaryTop: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: spacing.md,
+    },
+    mobileSummaryIcon: {
+      width: 40,
+      height: 40,
+      borderRadius: radius.control,
+      backgroundColor: colors.subtleFill,
+      alignItems: 'center',
+      justifyContent: 'center',
+      flexShrink: 0,
+    },
+    mobileSummaryCopy: {
+      flex: 1,
+      minWidth: 0,
+      gap: 4,
+    },
+    mobileSummaryNameRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: spacing.sm,
+      minWidth: 0,
+    },
+    mobileSummaryName: {
+      color: colors.text,
+      fontSize: 16,
+      fontWeight: weight.strong,
+      flexShrink: 1,
+      minWidth: 0,
+    },
+    mobileStatusPill: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 5,
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+      borderRadius: radius.pill,
+      flexShrink: 0,
+    },
+    mobileStatusDot: {
+      width: 6,
+      height: 6,
+      borderRadius: radius.pill,
+    },
+    mobileStatusText: {
+      fontSize: 11,
+      fontWeight: weight.strong,
+    },
+    mobileSummaryMeta: {
+      color: colors.textMuted,
+      fontSize: type.small,
+    },
+    mobileSummaryDivider: {
+      height: StyleSheet.hairlineWidth,
+      backgroundColor: colors.border,
+      marginTop: spacing.md,
+      marginBottom: spacing.sm + 2,
+    },
+    mobileSummaryFoot: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: spacing.sm,
+    },
+    mobileSummaryFootTitle: {
+      color: colors.text,
+      fontSize: type.small,
+      fontWeight: weight.medium,
+      flexShrink: 0,
+    },
+    mobileSummaryFootHint: {
+      color: colors.textMuted,
+      fontSize: type.caption,
+      flex: 1,
+      minWidth: 0,
+    },
+    mobileIntegrationsWrap: {
+      paddingTop: spacing.lg + spacing.xs,
+    },
+    mobileGroupTitle: {
+      color: colors.textMuted,
+      fontSize: 13,
+      paddingHorizontal: SETTINGS_GUTTER + SETTINGS_ROW_PAD_X,
+      paddingBottom: spacing.xs + 2,
+    },
+    mobileIntegrationsCard: {
+      marginHorizontal: SETTINGS_GUTTER,
+      borderRadius: radius.surface,
+      backgroundColor: colors.groupedRow,
+      overflow: 'hidden',
+      ...elevated('raised'),
+    },
+    mobileInsetSeparator: {
+      height: StyleSheet.hairlineWidth,
+      backgroundColor: colors.border,
+      marginLeft: SETTINGS_ROW_PAD_X,
+    },
+    mobileBleedGroup: {
+      marginHorizontal: -spacing.lg,
+      marginTop: -spacing.md,
+    },
     pageHeading: { gap: spacing.md },
     pageTitle: { color: colors.text, fontSize: type.title, fontWeight: weight.strong },
     nodeGrid: { flexDirection: 'row', alignItems: 'flex-start', gap: spacing.md },
-    nodeGridStack: { flexDirection: 'column' },
+    nodeGridStack: { flexDirection: 'column', alignItems: 'stretch' },
     nodeList: { flexGrow: 1, flexShrink: 1, flexBasis: 420, minWidth: 0, paddingHorizontal: 0, overflow: 'hidden' },
     nodeDetail: { flexGrow: 2, flexShrink: 1, flexBasis: 520, minWidth: 0 },
+    nodeListStack: { width: '100%', paddingHorizontal: 0, overflow: 'hidden' },
+    nodeDetailStack: { width: '100%' },
   });
 
 let screenStyles = makeScreenStyles();

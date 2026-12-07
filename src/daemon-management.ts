@@ -41,6 +41,51 @@ export const stackShowsMenu = (layout: DaemonMgmtLayout, menuOpen: boolean): boo
 export const stackShowsSection = (layout: DaemonMgmtLayout, menuOpen: boolean): boolean =>
   !stackShowsMenu(layout, menuOpen);
 
+export type DaemonSectionId = 'overview' | 'nodes' | 'skills' | 'tokens' | 'provider' | 'runtime';
+
+/** 仅桌面分栏顶栏保留长文字快捷动作；手机窄屏由顶栏单行标题 + 轻量图标入口承担，避免截断与重复导航。 */
+export const daemonHeaderShowsDesktopActions = (layout: DaemonMgmtLayout): boolean =>
+  layout === 'split';
+
+const MOBILE_SECTION_TITLE_KEY: Record<DaemonSectionId, string> = {
+  overview: 'daemon.mobile.overviewTitle',
+  nodes: 'daemon.mobile.managedNodes',
+  skills: 'daemon.mobile.tab.skills',
+  tokens: 'daemon.mobile.tab.tokens',
+  provider: 'daemon.mobile.tab.provider',
+  runtime: 'daemon.mobile.tab.runtime',
+};
+
+const MOBILE_SECTION_SCOPE_KEY: Record<DaemonSectionId, string> = {
+  overview: 'daemon.mobile.scopeOverview',
+  nodes: 'daemon.mobile.scopeNodes',
+  skills: 'daemon.mobile.scopeHost',
+  tokens: 'daemon.mobile.scopeHost',
+  provider: 'daemon.mobile.scopeHost',
+  runtime: 'daemon.mobile.scopeHost',
+};
+
+export const daemonMobileSectionTitleKey = (section: DaemonSectionId): string =>
+  MOBILE_SECTION_TITLE_KEY[section];
+
+export const daemonMobileSectionScopeKey = (section: DaemonSectionId): string =>
+  MOBILE_SECTION_SCOPE_KEY[section];
+
+/** 手机端顶部机器总览卡的紧凑事实行：只拼已上报项（主机名 / 版本 / 托管节点数），不虚构缺失字段。 */
+export function daemonMobileSummaryMeta(params: {
+  hostname?: string | null;
+  version?: string | null;
+  managedCount: number;
+}): string[] {
+  const parts: string[] = [];
+  const host = params.hostname?.trim();
+  if (host) parts.push(host);
+  const rawVer = params.version?.trim();
+  if (rawVer) parts.push(/^v/i.test(rawVer) ? rawVer : `v${rawVer}`);
+  parts.push(t('daemon.mobile.managedCountBadge', { count: Math.max(0, Math.floor(params.managedCount)) }));
+  return parts;
+}
+
 export type KnownNodeType = 'daemon' | 'agent' | 'worker' | 'skillsProvider';
 
 export interface NodeTypeView {
